@@ -5,6 +5,7 @@ import {
   type OIDNGPUBindGroup,
   type OIDNGPUBindGroupEntry,
   type OIDNGPUBuffer,
+  type OIDNGPUCommandEncoder,
   type OIDNGPUComputePipeline,
   type OIDNGPUDevice,
   type OIDNGPUQuerySet
@@ -15,6 +16,7 @@ import {
   planModelExecution,
   type ExecutableModelNode,
   type FusedUpsampleConcatConvNodeSpec,
+  type GraphOptimizationOptions,
   type ModelExecutionPlan,
   type ModelValueShape
 } from './graphOptimizer.js';
@@ -36,9 +38,10 @@ export type NativeUNetKernel =
   | 'direct'
   | 'implicit-gemm'
   | 'spatial'
+  | 'spatial-quad'
   | 'subgroup'
   | 'subgroup-matrix';
-export type NativeUNetKernelSetting = NativeUNetKernel | 'auto';
+export type NativeUNetKernelSetting = Exclude<NativeUNetKernel, 'spatial-quad'> | 'auto';
 export type NativeUNetGemmWorkgroup = readonly [4 | 8 | 16, 4 | 8];
 
 export interface NativeUNetGemmOptions {
@@ -104,8 +107,7 @@ export interface NativeUNetOptions {
   /** Experimental `subgroup-matrix` kernel tuning. */
   subgroupMatrix?: NativeSubgroupMatrixOptions;
   /**
-   * Convolution kernel selection. `auto` uses implicit GEMM for FP16/FP32
-   * convolutions and the direct kernel for the final output layer.
+   * Convolution kernel selection. `auto` selects kernels per layer.
    */
   kernel?: NativeUNetKernelSetting;
   /** Optional implicit-GEMM tuning; other convolution kernels ignore it. */
@@ -173,6 +175,16 @@ const WORKGROUP_SIZE = 8;
 const TILED_CONV_K_BLOCKS = 8;
 const SPATIAL_CONV_WORKGROUP = 8;
 const SPATIAL_CONV_PATCH = SPATIAL_CONV_WORKGROUP + 2;
+const QUAD_TILE_WIDTH = 16;
+const QUAD_TILE_HEIGHT = 8;
+const QUAD_PATCH_WIDTH = QUAD_TILE_WIDTH + 2;
+const QUAD_INPUT_BLOCKS = TILED_CONV_K_BLOCKS;
+const QUAD_OUTPUT_BLOCKS = 8;
+const QUAD_OUTPUT_PAIRS = QUAD_OUTPUT_BLOCKS / 2;
+
+function quadHaloBytes(inputBlocks: number, tileHeight: number) {
+  return QUAD_PATCH_WIDTH * (tileHeight + 2) * (inputBlocks + 1) * 8;
+}
 
 function gemmTile(options: Readonly<Required<NativeUNetGemmOptions>>) {
   const [workgroupX, workgroupY] = options.workgroupSize;
@@ -911,6 +923,221 @@ fn main(
   outputData[outputIndex] = ${stored};
 }
 `;
+}
+
+/**
+ * Four neighboring pixels reuse each output-major weight load. Keep the
+ * FP16 dot partials and FP32 folds used by GEMM (eight input blocks per fold).
+ */
+function createQuadConvShader(inputBlocks: number, pool: boolean, tileHeight: number) {
+  const outputBlocks = QUAD_OUTPUT_BLOCKS;
+  const outputPairs = QUAD_OUTPUT_PAIRS;
+  const workgroupThreads = QUAD_TILE_WIDTH * tileHeight / 4 * outputPairs;
+  const patchPixels = QUAD_PATCH_WIDTH * (tileHeight + 2);
+  // Padding separates neighboring quads' shared memory accesses.
+  const patchStride = inputBlocks + 1;
+  const chunks = inputBlocks / QUAD_INPUT_BLOCKS;
+  const quads = [0, 1, 2, 3];
+  const blocks = [0, 1];
+  const lanes = ['x', 'y', 'z', 'w'];
+  const accumulators = blocks.flatMap((block) => quads.map((quad) =>
+    `var acc${block}${quad} = bias[outputBlock + ${block}u];`
+  )).join('\n  ');
+  const partials = blocks.flatMap((block) => quads.map((quad) =>
+    `var partial${block}${quad} = vec4<f16>(0.0h);`
+  )).join('\n      ');
+  const inputs = quads.map((quad) =>
+    `let v${quad} = halo[patchBase + ${(quad % 2 + Math.floor(quad / 2) * QUAD_PATCH_WIDTH) * patchStride}u];`
+  ).join('\n        ');
+  const products = blocks.map((block) =>
+    `let weightBase${block} = ((outputBlock + ${block}u) * ${9 * inputBlocks}u + tap * ${inputBlocks}u + chunk * ${QUAD_INPUT_BLOCKS}u + b) * 4u;
+        ` +
+    lanes.map((lane, index) =>
+      `let w${block}${index} = weights[weightBase${block} + ${index}u];
+        ` +
+      quads.map((quad) =>
+        `partial${block}${quad} = fma(w${block}${index}, vec4<f16>(v${quad}.${lane}), partial${block}${quad});`
+      ).join('\n        ')
+    ).join('\n        ')
+  ).join('\n        ');
+  const folds = blocks.flatMap((block) => quads.map((quad) =>
+    `acc${block}${quad} += vec4f(partial${block}${quad});`
+  )).join('\n      ');
+  const stores = pool
+    ? /* wgsl */ `
+  let position = origin / 2u;
+  if (position.x < params.outputWidth && position.y < params.outputHeight) {
+    let index = (position.y * params.outputWidth + position.x) * ${outputBlocks}u + outputBlock;
+    let right = origin.x + 1u < params.inputWidth;
+    let bottom = origin.y + 1u < params.inputHeight;
+    ${blocks.map((b) => `outputData[index + ${b}u] = vec4<f16>(max(max(max(acc${b}0, vec4f(0.0)),
+      select(vec4f(0.0), acc${b}1, right)), max(select(vec4f(0.0), acc${b}2, bottom),
+      select(vec4f(0.0), acc${b}3, right && bottom))));`).join('\n    ')}
+  }`
+    : quads.map((quad) => /* wgsl */ `
+  let position${quad} = origin + vec2u(${quad % 2}u, ${Math.floor(quad / 2)}u);
+  if (position${quad}.x < params.outputWidth && position${quad}.y < params.outputHeight) {
+    let index = (position${quad}.y * params.outputWidth + position${quad}.x) * ${outputBlocks}u + outputBlock;
+    ${blocks.map((b) => `outputData[index + ${b}u] = vec4<f16>(max(acc${b}${quad}, vec4f(0.0)));`).join('\n    ')}
+  }`).join('');
+
+  return /* wgsl */ `enable f16;
+struct Params {
+  inputWidth: u32,
+  inputHeight: u32,
+  outputWidth: u32,
+  outputHeight: u32,
+}
+@group(0) @binding(0) var<storage, read> inputData: array<vec4<f16>>;
+@group(0) @binding(1) var<storage, read> weights: array<vec4<f16>>;
+@group(0) @binding(2) var<storage, read> bias: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> outputData: array<vec4<f16>>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+var<workgroup> halo: array<vec4<f16>, ${patchPixels * patchStride}>;
+
+@compute @workgroup_size(${QUAD_TILE_WIDTH / 2}, ${tileHeight / 2}, ${outputPairs})
+fn main(
+  @builtin(local_invocation_id) localId: vec3u,
+  @builtin(local_invocation_index) localIndex: u32,
+  @builtin(workgroup_id) groupId: vec3u,
+) {
+  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${tileHeight}u);
+  let localOrigin = localId.xy * 2u;
+  let origin = tile + localOrigin;
+  let outputBlock = localId.z * 2u;
+  ${accumulators}
+  for (var i = localIndex; i < ${patchPixels * inputBlocks}u; i += ${workgroupThreads}u) {
+    let pixel = i / ${inputBlocks}u;
+    let channel = i % ${inputBlocks}u;
+    let xy = vec2i(tile + vec2u(pixel % ${QUAD_PATCH_WIDTH}u, pixel / ${QUAD_PATCH_WIDTH}u)) - vec2i(1);
+    var value = vec4<f16>(0.0h);
+    if (all(xy >= vec2i(0)) && xy.x < i32(params.inputWidth) && xy.y < i32(params.inputHeight)) {
+      let offset = (u32(xy.y) * params.inputWidth + u32(xy.x)) * ${inputBlocks}u;
+      value = inputData[offset + channel];
+    }
+    halo[pixel * ${patchStride}u + channel] = value;
+  }
+  workgroupBarrier();
+  for (var tap = 0u; tap < 9u; tap++) {
+    let tapPosition = localOrigin + vec2u(tap % 3u, tap / 3u);
+    let patchStart = (tapPosition.y * ${QUAD_PATCH_WIDTH}u + tapPosition.x) * ${patchStride}u;
+    for (var chunk = 0u; chunk < ${chunks}u; chunk++) {
+      ${partials}
+      for (var b = 0u; b < ${QUAD_INPUT_BLOCKS}u; b++) {
+        let patchBase = patchStart + chunk * ${QUAD_INPUT_BLOCKS}u + b;
+        ${inputs}
+        ${products}
+      }
+      ${folds}
+    }
+  }
+  ${stores}
+}
+`;
+}
+
+/** Stages the quarter-resolution source and the full-resolution skip separately. */
+function createQuadDecoderShader(skipBlocks: number, upBlocks: number) {
+  const outputBlocks = QUAD_OUTPUT_BLOCKS;
+  const upWidth = QUAD_TILE_WIDTH / 2 + 2;
+  const upHeight = QUAD_TILE_HEIGHT / 2 + 2;
+  const skipWidth = QUAD_PATCH_WIDTH;
+  const skipHeight = QUAD_TILE_HEIGHT + 2;
+  const threads = QUAD_TILE_WIDTH * QUAD_TILE_HEIGHT / 4 * QUAD_OUTPUT_PAIRS;
+  const phases = [0, 1, 2, 3];
+  const blocks = [0, 1];
+  const lanes = ['x', 'y', 'z', 'w'];
+  const skipStride = skipBlocks + 1;
+  const upStride = upBlocks + 1;
+  const load = (up: boolean) => {
+    const width = up ? upWidth : skipWidth;
+    const height = up ? upHeight : skipHeight;
+    const blocks = up ? upBlocks : skipBlocks;
+    const stride = up ? upStride : skipStride;
+    const input = up ? 'up' : 'skip';
+    const out = up ? 'upHalo' : 'skipHalo';
+    return `
+      for (var i = localIndex; i < ${width * height * blocks}u; i += ${threads}u) {
+        let pixel = i / ${blocks}u;
+        let block = i % ${blocks}u;
+        let xy = vec2i(tile${up ? ' / 2u' : ''} + vec2u(pixel % ${width}u, pixel / ${width}u)) - vec2i(1);
+        var v = vec4<f16>(0.0h);
+        if (all(xy >= vec2i(0)) && xy.x < i32(params.${input}Width) && xy.y < i32(params.${input}Height)) {
+          v = ${input}Input[(u32(xy.y) * params.${input}Width + u32(xy.x)) * ${blocks}u + block];
+        }
+        ${out}[pixel * ${stride}u + block] = v;
+      }`;
+  };
+  // Keep the original subpixel GEMM's four phase-specific upsampling weights
+  // and reduction order. The skip weights are shared across the quad.
+  const reduce = (up: boolean) => {
+    const inBlocks = up ? upBlocks : skipBlocks;
+    const totalK = (up ? 4 : 9) * inBlocks;
+    const phaseStride = 4 * upBlocks * outputBlocks * 4;
+    const weightOffset = up ? 0 : SUBPIXEL_MATRICES * upBlocks * outputBlocks * 4;
+    const offsets = phases.map((p) => {
+      const x = p % 2;
+      const y = Math.floor(p / 2);
+      return up
+        ? `let v${p} = upHalo[((localId.y + tap / 2u + ${y}u) * ${upWidth}u + localId.x + tap % 2u + ${x}u) * ${upStride}u + channel];`
+        : `let v${p} = skipHalo[((localId.y * 2u + tap / 3u + ${y}u) * ${skipWidth}u + localId.x * 2u + tap % 3u + ${x}u) * ${skipStride}u + channel];`;
+    }).join('\n        ');
+    const multiply = blocks.map((b) => lanes.map((lane, l) => {
+      const base = `weightBase${b}`;
+      const statements = phases.map((phase) => {
+        const weight = up ? `weights[${base} + ${l + phase * phaseStride}u]` : `w${b}${l}`;
+        return `partial${b}${phase} = fma(${weight}, vec4<f16>(v${phase}.${lane}), partial${b}${phase});`;
+      }).join('\n        ');
+      return up ? statements : `let w${b}${l} = weights[${base} + ${l}u];\n        ${statements}`;
+    }).join('\n        ')).join('\n        ');
+    return `
+      for (var kBase = 0u; kBase < ${totalK}u; kBase += ${TILED_CONV_K_BLOCKS}u) {
+        ${blocks.flatMap((b) => phases.map((p) => `var partial${b}${p} = vec4<f16>(0.0h);`)).join('\n        ')}
+        for (var k = kBase; k < min(kBase + ${TILED_CONV_K_BLOCKS}u, ${totalK}u); k++) {
+          let tap = k / ${inBlocks}u;
+          let channel = k % ${inBlocks}u;
+          ${offsets}
+          let weightBase0 = (k * ${outputBlocks}u + outputBlock) * 4u + ${weightOffset}u;
+          let weightBase1 = weightBase0 + 4u;
+          ${multiply}
+        }
+        ${blocks.flatMap((b) => phases.map((p) => `acc${b}${p} += vec4f(partial${b}${p});`)).join('\n        ')}
+      }`;
+  };
+  const stores = phases.map((p) => `
+    let p${p} = xy + vec2u(${p % 2}u, ${Math.floor(p / 2)}u);
+    if (p${p}.x < params.outputWidth && p${p}.y < params.outputHeight) {
+      let dst = (p${p}.y * params.outputWidth + p${p}.x) * ${outputBlocks}u + outputBlock;
+      ${blocks.map((b) => `outData[dst + ${b}u] = vec4<f16>(max(acc${b}${p}, vec4f(0.0)));`).join('\n      ')}
+    }`).join('');
+  return /* wgsl */ `enable f16;
+struct Params {
+  outputWidth: u32, outputHeight: u32, outputBlocks: u32, inputBlocks: u32,
+  upWidth: u32, upHeight: u32, skipWidth: u32, skipHeight: u32,
+}
+@group(0) @binding(0) var<storage, read> upInput: array<vec4<f16>>;
+@group(0) @binding(1) var<storage, read> skipInput: array<vec4<f16>>;
+@group(0) @binding(2) var<storage, read> weights: array<vec4<f16>>;
+@group(0) @binding(3) var<storage, read> bias: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> outData: array<vec4<f16>>;
+@group(0) @binding(5) var<uniform> params: Params;
+var<workgroup> upHalo: array<vec4<f16>, ${upWidth * upHeight * upStride}>;
+var<workgroup> skipHalo: array<vec4<f16>, ${skipWidth * skipHeight * skipStride}>;
+@compute @workgroup_size(${QUAD_TILE_WIDTH / 2}, ${QUAD_TILE_HEIGHT / 2}, ${outputBlocks / 2})
+fn main(@builtin(local_invocation_id) localId: vec3u, @builtin(local_invocation_index) localIndex: u32,
+        @builtin(workgroup_id) groupId: vec3u) {
+  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${QUAD_TILE_HEIGHT}u);
+  let xy = tile + localId.xy * 2u;
+  let outputBlock = 2u * localId.z;
+  ${load(true)}
+  ${load(false)}
+  workgroupBarrier();
+  ${blocks.flatMap((b) => phases.map((p) => `var acc${b}${p} = bias[outputBlock + ${b}u];`)).join('\n  ')}
+  ${reduce(true)}
+  ${reduce(false)}
+  ${stores}
+}`;
 }
 
 /** Precompute spatial predicates once, then advance the original flattened K order. */
@@ -2620,6 +2847,8 @@ export class NativeUNetCore {
   readonly subgroupMatrixSubPixel: boolean;
   readonly subgroupMatrixDoubleBuffer: boolean;
   private _subgroupMatrixFixedFragments: boolean;
+  private _quadConvEnabled: boolean;
+  private _quadConvLayers = new Set<string>();
 
   protected _model: UNetModelGraph;
   private _gemmByOutputBlocks = new Map<number, Readonly<Required<NativeUNetGemmOptions>>>();
@@ -2637,7 +2866,8 @@ export class NativeUNetCore {
   constructor(
     protected _device: OIDNGPUDevice,
     model: ValidatedUNetModel,
-    options: NativeUNetOptions = {}
+    options: NativeUNetOptions = {},
+    enableQuadConv = false
   ) {
     this._pipelineCache = sharedPipelineCache(_device);
     this.precision = resolveNativeUNetPrecision(
@@ -2707,6 +2937,15 @@ export class NativeUNetCore {
     this.subgroupsAvailable = _device.features.has(
       'subgroups'
     );
+    const limits = _device.limits;
+    this._quadConvEnabled =
+      enableQuadConv && this.kernelSetting === 'auto' && !options.gemm &&
+      this.precision === 'fp16' && this.subgroupsAvailable &&
+      model.spec.family === 'oidn-unet-small' &&
+      limits.maxComputeWorkgroupSizeX >= QUAD_TILE_WIDTH / 2 &&
+      limits.maxComputeWorkgroupSizeY >= QUAD_TILE_HEIGHT / 2 &&
+      limits.maxComputeInvocationsPerWorkgroup >= QUAD_TILE_WIDTH * QUAD_TILE_HEIGHT / 4 * QUAD_OUTPUT_PAIRS &&
+      limits.maxComputeWorkgroupStorageSize >= quadHaloBytes(QUAD_INPUT_BLOCKS, QUAD_TILE_HEIGHT);
     const matrixOptions = options.subgroupMatrix ?? {};
     const matrixConfig = this.kernelSetting === 'subgroup-matrix'
       ? selectSubgroupMatrixConfig(_device, matrixOptions.accumulation)
@@ -2763,10 +3002,26 @@ export class NativeUNetCore {
       channelsByValue: new Map(model.channelsByValue),
       convChannels: new Map(model.convChannels)
     };
+    const graph = optimizeModelGraph(this._model, { fuseConvPool: false });
+    if (this._quadConvEnabled) {
+      // These are the measured narrow convolutions in the Small and Base
+      // models, which share a graph descriptor.
+      for (const node of graph.nodes) {
+        if (node.op !== 'conv2d' || node.activation !== 'relu' || node.id === this._model.spec.output) continue;
+        const { inputChannels, outputChannels } = this._model.convChannels.get(node.id)!;
+        if (outputChannels !== QUAD_OUTPUT_BLOCKS * 4 ||
+            limits.maxComputeWorkgroupStorageSize < quadHaloBytes(blocksForChannels(inputChannels), QUAD_TILE_HEIGHT / 2)) continue;
+        const encoder = node.id === 'enc_conv1' || node.id === 'enc_conv2' ||
+          node.id === 'enc_conv3' || node.id === 'enc_conv4';
+        if ((encoder && inputChannels === 32) ||
+            (node.id === 'dec_conv1b' && (inputChannels === 32 || inputChannels === 64)) ||
+            (node.id === 'dec_conv2b' && inputChannels === 64)) {
+          this._quadConvLayers.add(node.id);
+        }
+      }
+    }
     const subPixelDecoders = new Map<string, { sourceBlocks: number[]; upsampledSource: 0 | 1 }>();
-    for (const node of optimizeModelGraph(this._model, {
-      fuseConvPool: this._matrixPool()
-    }).nodes) {
+    for (const node of graph.nodes) {
       if (node.op === 'fusedUpsampleConcatConv2d') {
         const decoder = this._subPixelDecoder(node);
         if (decoder) subPixelDecoders.set(node.conv.id, decoder);
@@ -2774,7 +3029,6 @@ export class NativeUNetCore {
       if (
         node.op !== 'conv2d' &&
         node.op !== 'maxPool2d' &&
-        node.op !== 'fusedConvReluMaxPool2d' &&
         node.op !== 'fusedUpsampleConcatConv2d'
       ) {
         throw new Error(
@@ -2789,7 +3043,7 @@ export class NativeUNetCore {
         // for this executor, keeping direct/spatial/subgroup and final weights
         // in their original ABI without duplicating GPU allocations.
         const kernel = this._selectConvKernel(
-          blocksForChannels(tensors.inputChannels), id === model.spec.output
+          blocksForChannels(tensors.inputChannels), id === model.spec.output, id
         );
         const weightLayout = kernel === 'implicit-gemm'
           ? this.gemm.weightLayout
@@ -2853,7 +3107,7 @@ export class NativeUNetCore {
         this._model.convChannels.get(node.id)!.outputChannels
       );
       const gemm = this._gemmForOutput(outputBlocks);
-      const kernel = this._selectConvKernel(inputBlocks, isFinal);
+      const kernel = this._selectConvKernel(inputBlocks, isFinal, node.id);
       const cacheFinalWeights = gemm.finalLayer === 'shared-input-weights' ||
         (gemm.finalLayer === 'shared-auto' &&
           finalRgbSharedMemoryBytes(this.precision, inputBlocks, true) <=
@@ -2876,6 +3130,7 @@ export class NativeUNetCore {
           code: createFinalRgbShader(this.precision, node.activation, inputBlocks, cacheFinalWeights)
         };
       }
+      if (kernel === 'spatial-quad') return this._quadPipelineSpec(inputBlocks, false);
       if (kernel === 'subgroup-matrix') {
         return this._subgroupMatrixSpec(
           `conv/${node.activation}/in${inputBlocks}/out${outputBlocks}`,
@@ -2950,6 +3205,7 @@ export class NativeUNetCore {
       const outputBlocks = blocksForChannels(
         this._model.convChannels.get(node.conv.id)!.outputChannels
       );
+      if (this._quadConvLayers.has(node.conv.id)) return this._quadPipelineSpec(inputBlocks, true);
       if (this._matrixPool()) {
         return this._subgroupMatrixSpec(
           `conv-pool/${node.conv.activation}/in${inputBlocks}/out${outputBlocks}`,
@@ -2992,6 +3248,17 @@ export class NativeUNetCore {
       const outputBlocks = blocksForChannels(
         this._model.convChannels.get(node.conv.id)!.outputChannels
       );
+      // The final upsampling stage of Small has eight low-resolution blocks
+      // and only the raw RGB features on the skip. Reuse the subpixel weights.
+      if (this._quadConvEnabled && node.id === 'dec_conv1a' && node.conv.activation === 'relu' &&
+          upsampledSource === 0 && sourceBlocks[0] === 8 && sourceBlocks[1] <= 3 &&
+          outputBlocks === QUAD_OUTPUT_BLOCKS && this._subPixelDecoder(node)) {
+        return {
+          key: `decoder-spatial-quad/in${sourceBlocks.join('+')}`,
+          kernel: 'spatial-quad',
+          code: createQuadDecoderShader(sourceBlocks[1], sourceBlocks[0])
+        };
+      }
       if (kernel === 'subgroup-matrix' && this._subPixelDecoder(node)) {
         const config = this.subgroupMatrix!;
         return {
@@ -3166,12 +3433,33 @@ export class NativeUNetCore {
   }
 
   // Keep fusion on the Large native 8x8 mixed-precision configuration measured
-  // on Metal. Other matrix shapes and browser kernels retain separate pooling.
+  // on Metal. Other matrix shapes retain separate pooling.
   private _matrixPool() {
     const config = this.subgroupMatrix;
     return this._model.spec.family === 'oidn-unet-large' && this.precision === 'fp16' &&
       config?.dialect === 'naga' && config.size === 8 && config.subgroupSize === 32 &&
       config.componentType === 'f16' && config.resultType === 'f32';
+  }
+
+  protected _convPoolOptions(): GraphOptimizationOptions {
+    return this._matrixPool()
+      ? { fuseConvPool: true }
+      : { fuseConvPool: this._quadConvLayers.size > 0, fuseConvPoolLayers: this._quadConvLayers };
+  }
+
+  private _quadTileHeight(inputBlocks: number) {
+    return this._device.limits.maxComputeWorkgroupStorageSize >= quadHaloBytes(inputBlocks, QUAD_TILE_HEIGHT)
+      ? QUAD_TILE_HEIGHT
+      : QUAD_TILE_HEIGHT / 2;
+  }
+
+  private _quadPipelineSpec(inputBlocks: number, pool: boolean): NativePipelineSpec {
+    const tileHeight = this._quadTileHeight(inputBlocks);
+    return {
+      key: `conv-spatial-quad/in${inputBlocks}/${pool ? 'pool' : 'relu'}/h${tileHeight}`,
+      kernel: 'spatial-quad',
+      code: createQuadConvShader(inputBlocks, pool, tileHeight)
+    };
   }
 
   private _coalescedPool() {
@@ -3182,7 +3470,8 @@ export class NativeUNetCore {
 
   private _selectConvKernel(
     inputBlocks: number,
-    isFinal: boolean
+    isFinal: boolean,
+    id?: string
   ): NativeUNetKernel {
     const spatialFits =
       this.precision === 'fp16' &&
@@ -3203,7 +3492,7 @@ export class NativeUNetCore {
       if (isFinal) return this.subgroupMatrix?.dialect === 'naga' ? 'subgroup-matrix' : 'direct';
       return this.subgroupMatrix ? 'subgroup-matrix' : 'implicit-gemm';
     }
-    if (!isFinal) return 'implicit-gemm';
+    if (!isFinal) return id && this._quadConvLayers.has(id) ? 'spatial-quad' : 'implicit-gemm';
     return 'direct';
   }
 
@@ -3213,8 +3502,8 @@ export class NativeUNetCore {
   }
 
   private _createExecution(width: number, height: number): CachedExecution {
-    const fuseConvPool = this._matrixPool();
-    const plan = planModelExecution(this._model, width, height, { fuseConvPool });
+    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
+    const hasFusedPool = plan.nodes.some((node) => node.op === 'fusedConvReluMaxPool2d');
     const valueBuffers = new Map<string, OIDNGPUBuffer>();
     const slots: ActivationSlot[] = [];
     const plannedSlots: { capacity: number; lastUse: number; values: string[] }[] = [];
@@ -3244,7 +3533,7 @@ export class NativeUNetCore {
         // Plan lifetimes before creating GPU buffers. A retired small slot can
         // grow for the decoder after encoder pool fusion. Other paths keep
         // their previous slot selection.
-        if (!slot && fuseConvPool) slot = free.sort((a, b) => b.capacity - a.capacity)[0];
+        if (!slot && hasFusedPool) slot = free.sort((a, b) => b.capacity - a.capacity)[0];
         if (!slot) {
           slot = { capacity: 0, lastUse: -2, values: [] };
           plannedSlots.push(slot);
@@ -3495,7 +3784,14 @@ export class NativeUNetCore {
     return this._execute(inputBuffers, width, height, false);
   }
 
-  private _execute(inputBuffers: readonly OIDNGPUBuffer[], width: number, height: number, packedInput: boolean) {
+  protected _execute(
+    inputBuffers: readonly OIDNGPUBuffer[],
+    width: number,
+    height: number,
+    packedInput: boolean,
+    tileEncoder?: OIDNGPUCommandEncoder,
+    encodeOutput?: (buffer: OIDNGPUBuffer) => OIDNGPUBuffer
+  ) {
     const sourceCount = this._model.inputChannels / 3;
     if (!packedInput && inputBuffers.length !== sourceCount) {
       throw new Error(
@@ -3503,9 +3799,14 @@ export class NativeUNetCore {
       );
     }
     const execution = this._execution(width, height);
+    const output = execution.valueBuffers.get(execution.plan.spec.output)!;
     const profileLabels = [
       ...(packedInput ? [] : ['input-pack']),
-      ...execution.plan.nodes.map((node) => node.id)
+      ...execution.plan.nodes.map((node) =>
+        node.op === 'fusedConvReluMaxPool2d' && this._quadConvLayers.has(node.conv.id)
+          ? `${node.conv.id}+${node.id}`
+          : node.id
+      )
     ];
     const shouldProfile =
       this._profileNextExecution &&
@@ -3560,8 +3861,9 @@ export class NativeUNetCore {
           }
         : {})
     });
+    let result = output;
     try {
-      const encoder = this._device.createCommandEncoder({
+      const encoder = tileEncoder ?? this._device.createCommandEncoder({
         label: `oidn/native/${width}x${height}`
       });
 
@@ -3621,6 +3923,18 @@ export class NativeUNetCore {
               (execution.nodeFragments[index] * this.subgroupMatrix!.size / 4)
           )
         );
+      } else if (execution.nodeKernels[index] === 'spatial-quad') {
+        const pool = node.op === 'fusedConvReluMaxPool2d';
+        const convId = pool ? node.conv.id : node.id;
+        const inputBlocks = blocksForChannels(this._model.convChannels.get(convId)!.inputChannels);
+        const scale = pool ? 2 : 1;
+        const tileHeight = node.op === 'fusedUpsampleConcatConv2d'
+          ? QUAD_TILE_HEIGHT
+          : this._quadTileHeight(inputBlocks);
+        pass.dispatchWorkgroups(
+          Math.ceil(outputShape.width * scale / QUAD_TILE_WIDTH),
+          Math.ceil(outputShape.height * scale / tileHeight)
+        );
       } else if (execution.nodeKernels[index] === 'implicit-gemm') {
         const tile = gemmTile(this._gemmForOutput(blocksForChannels(outputShape.channels)));
         const subPixel = node.op === 'fusedUpsampleConcatConv2d' && this._subPixelDecoder(node) !== undefined;
@@ -3661,6 +3975,7 @@ export class NativeUNetCore {
       );
     }
 
+      if (encodeOutput) result = encodeOutput(output);
       this._device.queue.submit([encoder.finish()]);
     } catch (error) {
       this._releaseBuffer(queryReadbackBuffer);
@@ -3672,7 +3987,7 @@ export class NativeUNetCore {
       this._profileOperations++;
       this._readProfile(querySet, queryResolveBuffer!, queryReadbackBuffer!, profileLabels);
     }
-    return execution.valueBuffers.get(execution.plan.spec.output)!;
+    return result;
   }
 
   /**

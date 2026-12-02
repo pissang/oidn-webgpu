@@ -393,7 +393,7 @@ test('activation slots grow for retired values and never alias overlapping lifet
   for (const weights of ['rt_hdr_alb_nrm_small.tza', 'rt_hdr_alb_nrm.tza', 'rt_hdr_calb_cnrm_large.tza']) {
     const bytes = readFileSync(new URL(`../weights/${weights}`, import.meta.url));
     const model = validateUNetModel(parseTZA(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
-    for (const [precision, kernel] of [['fp16', 'implicit-gemm'], ['fp32', 'implicit-gemm'], ['fp16', 'subgroup-matrix']]) {
+    for (const [precision, kernel] of [['fp16', 'auto'], ['fp16', 'implicit-gemm'], ['fp32', 'implicit-gemm'], ['fp16', 'subgroup-matrix']]) {
       const device = fakeDevice();
       device.features.add('subgroups');
       device.features.add('wgpu-cooperative-matrix');
@@ -432,5 +432,38 @@ test('activation slots grow for retired values and never alias overlapping lifet
       executor.dispose();
       assert.ok(device.buffers.every((buffer) => buffer.destroyCalls === 1));
     }
+  }
+});
+
+test('browser auto selects only measured quad layers and respects the device halo limit', async () => {
+  const bytes = readFileSync(new URL('../weights/rt_hdr_alb_nrm_small.tza', import.meta.url));
+  const model = validateUNetModel(parseTZA(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
+  for (const [storage, useSubgroups, gemm, expectedHeight] of [
+    [32768, true, undefined, 8],
+    [16384, true, undefined, 4],
+    [16384, false, undefined, undefined],
+    [32768, true, { decoderSubPixel: false }, undefined]
+  ]) {
+    const device = fakeDevice({ maxComputeWorkgroupStorageSize: storage });
+    const prepared = new Set();
+    const originalPrepare = device.createComputePipelineAsync;
+    device.createComputePipelineAsync = async (descriptor) => {
+      prepared.add(descriptor.label);
+      return originalPrepare.call(device, descriptor);
+    };
+    if (useSubgroups) device.features.add('subgroups');
+    const executor = new NativeUNetExecutor(device, model, { precision: 'fp16', gemm });
+    await executor.prepare();
+    const { plan, nodeKernels } = executor._execution(80, 48);
+    const quadLayers = plan.nodes.filter((_, i) => nodeKernels[i] === 'spatial-quad').map((node) => node.id);
+    assert.deepEqual(quadLayers, expectedHeight ? [
+      'pool1', 'pool2', 'pool3', 'pool4', 'dec_conv2b', 'dec_conv1a', 'dec_conv1b'
+    ] : []);
+    if (expectedHeight) {
+      assert.ok(prepared.has(`oidn/conv-spatial-quad/in16/relu/h${expectedHeight}`));
+      assert.ok(prepared.has('oidn/conv-spatial-quad/in8/pool/h8'));
+      assert.ok(prepared.has('oidn/decoder-spatial-quad/in8+3'));
+    }
+    executor.dispose();
   }
 });

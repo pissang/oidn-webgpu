@@ -21,7 +21,8 @@ API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](.
   | --- | --- |
   | `shader-f16` | FP16 activations and weights (default when present) |
   | `timestamp-query` | Per-layer GPU profiling |
-  | `subgroups`, `chromium-experimental-subgroup-matrix` | Experimental `kernel: 'subgroup-matrix'` |
+  | `subgroups` | Enables faster kernels for selected layers with OIDN Small and Standard FP16 weights |
+  | `chromium-experimental-subgroup-matrix` | Enables `kernel: 'subgroup-matrix'` together with `subgroups` |
 
 Without a `device`, the library requests a high-performance adapter, every feature above that the adapter supports, and the adapter's buffer and workgroup limits. With your own `device`, request these features and limits when you create it; WebGPU cannot enable them later.
 
@@ -63,10 +64,9 @@ All images are RGBA, row-major, top row first, with the same width and height.
 - CPU 8-bit values are divided by 255. Float32 albedo and normal values are used directly in [0, 1]; each guide can independently use either format. Albedo is linear RGB in [0, 1] after normalization.
 - Normals use [0, 1] encoding (`n * 0.5 + 0.5`) on both CPU and GPU. OIDN and the [native API](../native/README.md#image-contract) instead take signed [-1, 1] normals.
 - CPU HDR color is scaled per tile by its average log luminance before the HDR transfer, and the scale is undone on output.
-- GPU buffers hold tightly packed `vec4<f32>` pixels (16 bytes per pixel) with `STORAGE` usage. Textures are read with `textureLoad` from a float `texture_2d`.
+- GPU buffers hold tightly packed `vec4<f32>` pixels (16 bytes per pixel) with `STORAGE` usage. Multi-tile runs also require `COPY_SRC` on the color buffer for the progressive preview. Textures are read with `textureLoad` from a float `texture_2d`.
 - GPU HDR color is used at scale 1. Pre-scale the whole image yourself (for example by exposure) if its values are far from 1.
 - The GPU output buffer is reused by the next execution and freed by `dispose()`. Copy it if you need it longer.
-- GPU inputs are supported with `hdr: true` and `aux: true` models.
 - Inputs are sanitized like OIDN: NaN becomes 0, then color is clamped to [0, 1] (LDR) or [0, FLT_MAX] after scaling (HDR), and albedo and normals to [0, 1]. The network output is sanitized the same way before the inverse transfer, so output is never NaN or negative and LDR output is at most 1. Extreme HDR input (for example +inf) can still produce +inf output.
 
 ## Run: `tileExecute`
@@ -78,8 +78,8 @@ const abort: () => void = unet.tileExecute({ color, albedo, normal, done, progre
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `color`, `albedo`, `normal` | see [Input formats](#input-formats) | | `albedo` and `normal` are required exactly when the model was loaded with `aux: true`. |
-| `done(output)` | callback, may return a promise | required | Called once with the full denoised image. |
-| `progress(output, tileData, tile, index, count)` | callback, may return a promise | | Called after each tile. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
+| `done(output)` | callback, may return a promise | required | Called once with the full denoised image after inference completes. |
+| `progress(output, tileData, tile, index, count)` | callback, may return a promise | | Called after each tile is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
 | `error(reason)` | callback | logs to console | Asynchronous failures: GPU errors, device loss, and exceptions thrown by `progress` or `done`. |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between tiles; see [Tiling](#tiling-and-scheduling). |
 | `wholeImage` | `boolean` | `false` | Run the image as one tile, ignoring `maxTileSize`. The image must fit the device's buffer and dispatch limits. |
@@ -90,7 +90,8 @@ Contract:
 
 - Input validation errors throw synchronously: missing or unexpected `albedo`/`normal`, and mismatched sizes of CPU images.
 - Unless `abort()` is called first, every execution ends with exactly one call to `done` or `error`. After `abort()`, no further callbacks run.
-- At most one tile is in flight on the GPU, so `abort()` takes effect after the current tile.
+- At most one denoising tile is in flight on the GPU. A submitted tile may finish after `abort()`.
+- For a display or upscaling pass on the same GPU queue, submit the pass from `progress`. The final tile is submitted when `index === count - 1`.
 - To restart with new input, call the previous execution's `abort()` first, as the examples do.
 
 ## Recipes
@@ -218,7 +219,7 @@ if (unet.profileNextExecution()) {
 }
 ```
 
-Timings cover the network only: they exclude image preprocessing, output conversion and CPU waits.
+Timings cover the network and exclude image preprocessing, output conversion and CPU waits. Fused layers share one timing entry.
 
 ## Experimental options
 
@@ -227,9 +228,9 @@ These options exist for benchmarking and hardware experiments. They may change o
 | Option | Values | Meaning |
 | --- | --- | --- |
 | `engine` | `'auto'`, `'wgsl'`, `'webnn'` | `auto` and `wgsl` use the WGSL runtime. `webnn` uses WebNN where the browser provides it. |
-| `kernel` | `'auto'`, `'implicit-gemm'`, `'direct'`, `'spatial'`, `'subgroup'`, `'subgroup-matrix'` | Convolution kernel. `auto` uses implicit GEMM, with a direct kernel for the final layer. `direct` reproduces the 0.4.0 FP16 path. |
-| `gemm` | `NativeUNetGemmOptions` | Implicit-GEMM tuning. `{ decoderSubPixel: false }` restores the 0.5.0 FP16 decoder calculation. |
-| `subgroupMatrix` | `NativeSubgroupMatrixOptions` | Tuning for `kernel: 'subgroup-matrix'`, which needs `subgroups` and `chromium-experimental-subgroup-matrix` on the device (Chrome with `--enable-unsafe-webgpu`). |
+| `kernel` | `'auto'`, `'implicit-gemm'`, `'direct'`, `'spatial'`, `'subgroup'`, `'subgroup-matrix'` | Convolution kernel. `auto` selects per layer. `implicit-gemm` forces GEMM for hidden convolutions. `direct` reproduces the 0.4.0 FP16 path. |
+| `gemm` | `NativeUNetGemmOptions` | Implicit-GEMM tuning. Passing `gemm` with `kernel: 'auto'` uses GEMM for the hidden convolutions. `{ decoderSubPixel: false }` restores the 0.5.0 FP16 decoder calculation. |
+| `subgroupMatrix` | `NativeSubgroupMatrixOptions` | Tuning for `kernel: 'subgroup-matrix'`. See [device requirements](#requirements). Chrome exposes the matrix feature with `--enable-unsafe-webgpu`. |
 
 Field-level documentation is in the type definitions in [`src/nativeUNetCore.ts`](../src/nativeUNetCore.ts).
 

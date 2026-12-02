@@ -4,6 +4,11 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced FP16 inference latency for OIDN Small and Standard on WebGPU devices with `shader-f16` and `subgroups`.
+- Reduced latency and temporary GPU memory use for GPU-buffer input.
+
 ## [0.6.1] - 2026-11-25
 
 ### Fixed

@@ -4,6 +4,7 @@ import {
   MapMode,
   type OIDNGPUAsyncDevice,
   type OIDNGPUBuffer,
+  type OIDNGPUCommandEncoder,
   type OIDNGPUComputePipeline,
   type OIDNGPUDevice,
   type OIDNGPUMappableBuffer,
@@ -65,7 +66,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
     model: ValidatedUNetModel,
     options?: NativeUNetOptions
   ) {
-    super(asOIDNDevice(device), model, options);
+    super(asOIDNDevice(device), model, options, true);
   }
 
   // Inputs and outputs are buffers of the browser device, so they are GPUBuffers.
@@ -75,6 +76,28 @@ export class NativeUNetExecutor extends NativeUNetCore {
     height: number
   ): GPUBuffer {
     return super.execute(inputBuffers, width, height) as unknown as GPUBuffer;
+  }
+
+  override packedInputBuffer(width: number, height: number): GPUBuffer {
+    return super.packedInputBuffer(width, height) as unknown as GPUBuffer;
+  }
+
+  /** Appends the network and output conversion, then submits the whole tile. */
+  executeTile(
+    encoder: GPUCommandEncoder,
+    inputBuffers: readonly GPUBuffer[] | undefined,
+    width: number,
+    height: number,
+    encodeOutput: (buffer: GPUBuffer) => GPUBuffer
+  ): GPUBuffer {
+    return this._execute(
+      inputBuffers ?? [],
+      width,
+      height,
+      inputBuffers === undefined,
+      encoder as unknown as OIDNGPUCommandEncoder,
+      (buffer) => encodeOutput(buffer as unknown as GPUBuffer) as unknown as OIDNGPUBuffer
+    ) as unknown as GPUBuffer;
   }
 
   private get _asyncDevice() {
@@ -136,7 +159,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
   /** Compiles all shape-independent kernels before the model reports ready. */
   async prepare() {
     if (this._disposed) throw new Error('Native OIDN executor is disposed');
-    const graph = optimizeModelGraph(this._model, { fuseConvPool: false });
+    const graph = optimizeModelGraph(this._model, this.subgroupMatrix ? { fuseConvPool: false } : this._convPoolOptions());
     const sourceCount = this._model.inputChannels / 3;
     const specs: NativePipelineSpec[] = [
       {

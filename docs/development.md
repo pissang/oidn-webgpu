@@ -66,6 +66,14 @@ Consequences:
 | `native/src/bin/oidn-webgpu-bench.rs` | Native network benchmark |
 | `scripts/native-*.mjs` | Core build, C package build, package identity, package checks |
 
+### Browser FP16 narrow kernels and single-submit tiles
+
+The browser runtime (`NativeUNetExecutor`) opts into an internal `spatial-quad` kernel path (`enableQuadConv = true` in `NativeUNetCore`; the native core leaves it disabled). It activates only when `kernel` is `'auto'`, `gemm` is omitted, precision is `'fp16'`, `subgroups` is enabled on the device, the model uses the `oidn-unet-small` descriptor family (OIDN Small and Standard weights), and device workgroup and shared-memory limits fit the halo tile.
+
+- **Narrow convolutions and fused pooling (`createQuadConvShader`)**: Each workgroup covers a 16×8 output tile (falling back to 16×4 when shared memory is limited to 16 KiB), loads an 18×(tileHeight + 2) spatial halo with `inputBlocks + 1` stride padding, and computes 2×2 output quads across 8 output channels per thread using the GEMM path's FP16 grouped dot-product and FP32 accumulation order. `optimizeModelGraph` receives `fuseConvPoolLayers` so `enc_conv1`–`enc_conv4` (32→32) fuse ReLU and 2×2 max pooling in registers; `dec_conv1b` (32/64→32) and `dec_conv2b` (64→32) use the unpooled variant.
+- **Final Small decoder (`createQuadDecoderShader`)**: Applied to `dec_conv1a` when `upsampledSource === 0`, `sourceBlocks[0] === 8`, `sourceBlocks[1] <= 3`, and `outputBlocks === 8` (OIDN Small), reusing the packed subpixel decoder weights across the four quad phases. Wider decoder stages (`dec_conv2a` and Standard's `dec_conv1a`) stay on subpixel implicit GEMM.
+- **Single-submit GPU tile path (`UNet.ts`, `process.ts`, `nativeUNet.ts`)**: For GPU-buffer inputs, `UNet` records optional multi-tile preview initialization (`copyInputDataToOutput`, skipped on single-tile runs), `GPUDataProcess.forwardPacked()` directly into `NativeUNetExecutor.packedInputBuffer()` (eliminating intermediate FP32 buffers and the separate `input-pack` pass), the network dispatches, and `GPUDataProcess.inverse()` into one `GPUCommandEncoder` with one `queue.submit()` per tile. `progress` runs after submission so callers can enqueue same-queue display or upscaling passes on `index === count - 1`; `done` resolves after GPU completion.
+
 ## Commands
 
 Run from the repository root. Requirements: Node 22+; for native work also stable Rust and a C toolchain (on Windows also Zig 0.16.0 on `PATH`). Building or checking C packages also needs CMake 3.20+.

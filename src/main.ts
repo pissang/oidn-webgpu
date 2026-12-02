@@ -73,7 +73,7 @@ export interface UNetOptions {
   engine?: UNetEngineSetting;
   /** `auto` selects FP16 when shader-f16 was enabled on the GPUDevice. */
   precision?: NativeUNetPrecisionSetting;
-  /** `auto` uses implicit GEMM for FP16/FP32 convolutions, except the direct output layer. */
+  /** `auto` selects convolution kernels per layer. */
   kernel?: NativeUNetKernelSetting;
   /**
    * Experimental implicit-GEMM tuning for native WGSL execution. These knobs

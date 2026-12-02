@@ -1,4 +1,4 @@
-import { WGPUComputePass } from './WGPUComputePass';
+import { WORKGROUP_SIZE, WGPUComputePass } from './WGPUComputePass';
 import {
   hdrForwardWGSL,
   hdrInverseWGSL,
@@ -7,6 +7,7 @@ import {
   type HDRTransfer
 } from './hdrTransfer';
 import { sanitizeWGSL } from './sanitize';
+import type { NativeUNetPrecision } from './nativeUNet';
 export { avgLogLum, hdrTransferFuncCPU, hdrTransferFuncInverseCPU } from './hdrTransfer';
 export type { HDRTransfer } from './hdrTransfer';
 
@@ -19,11 +20,25 @@ export class Tile {
   ) {}
 }
 
+function colorInputCode(isHDR: boolean, denoiseAlpha: boolean, inputScale: string) {
+  if (denoiseAlpha) {
+    // Invert alpha before denoising to avoid darkening antialiased edges.
+    return 'let color = sanitize(vec3f(1.0 - col.a), 0.0, 1.0);';
+  }
+  if (isHDR) {
+    return `let scaled = sanitize(col.rgb * ${inputScale}, 0.0, FLT_MAX);
+let color = vec3f(HDRForward(scaled.r), HDRForward(scaled.g), HDRForward(scaled.b));`;
+  }
+  return 'let color = sanitize(col.rgb, 0.0, 1.0);';
+}
+
 export class GPUDataProcess {
   private _inputPassAux;
   private _inputPassColor;
   private _outputPass;
   private _copyPass;
+  private _packedInputPipelines = new Map<string, GPUComputePipeline>();
+  private _packedInputUniform?: GPUBuffer;
 
   private _isInputTexture?: boolean;
   private _denoiseAlpha?: boolean;
@@ -177,17 +192,8 @@ if (any(inputPosition < vec2i(0)) || any(inputPosition >= inputSize)) {
 let inIdx = inputPosition.y * inputSize.x + inputPosition.x;
 let col = ${readInputCode('color')};
 
-if (${denoiseAlpha}) {
-  // Denoise the inversed alpha. Or the anti aliased edge will be too dark after denoised
-  out_color[outIdx] = sanitize(vec3f(1.0 - col.a), 0.0, 1.0);
-}
-else if (${isHDR}) {
-  let scaled = sanitize(col.rgb * inputScale, 0.0, FLT_MAX);
-  out_color[outIdx] = vec3f(HDRForward(scaled.r), HDRForward(scaled.g), HDRForward(scaled.b));
-}
-else {
-  out_color[outIdx] = sanitize(col.rgb, 0.0, 1.0);
-}
+${colorInputCode(isHDR, denoiseAlpha, 'inputScale')}
+out_color[outIdx] = color;
 `;
     this._inputPassAux.setCSCode({
       csDefine: commonCSDefine,
@@ -246,8 +252,6 @@ else {
   }
 
   setImageSize(w: number, h: number) {
-    this._inputPassAux.setUniform('inputSize', new Int32Array([w, h]));
-    this._inputPassColor.setUniform('inputSize', new Int32Array([w, h]));
     this._outputPass.setUniform('imageSize', new Int32Array([w, h]));
     this._outputPass.setSize(w, h);
     this._copyPass.setSize(w, h);
@@ -256,12 +260,6 @@ else {
 
   setInputTile(tile: Tile) {
     const size = new Int32Array([tile.width, tile.height]);
-    [this._inputPassAux, this._inputPassColor].forEach((inputPass) => {
-      inputPass.setUniform('inputOffset', new Int32Array([tile.x, tile.y]));
-      inputPass.setUniform('outputSize', size);
-      inputPass.setSize(size[0], size[1]);
-    });
-
     this._outputPass.setUniform('inputSize', size);
   }
 
@@ -280,19 +278,26 @@ else {
   }
 
   forward(
+    imageWidth: number,
+    imageHeight: number,
+    tile: Tile,
     colorBuffer: GPUBuffer | GPUTexture,
     // TODO optional albedo and normal.
     albedoBuffer: GPUBuffer | GPUTexture | undefined,
     normalBuffer: GPUBuffer | GPUTexture | undefined,
 
-    denoiseAlpha: boolean | undefined
+    denoiseAlpha: boolean | undefined,
+    encoder?: GPUCommandEncoder
   ) {
     const isInputTexture = colorBuffer instanceof GPUTexture;
     this._updatePasses(isInputTexture, denoiseAlpha);
 
-    const inputPassAux = this._inputPassAux;
-    const inputPassColor = this._inputPassColor;
-    const commandEncoder = this._device.createCommandEncoder();
+    const inputPass = albedoBuffer && normalBuffer ? this._inputPassAux : this._inputPassColor;
+    inputPass.setUniform('inputSize', new Int32Array([imageWidth, imageHeight]));
+    inputPass.setUniform('inputOffset', new Int32Array([tile.x, tile.y]));
+    inputPass.setUniform('outputSize', new Int32Array([tile.width, tile.height]));
+    inputPass.setSize(tile.width, tile.height);
+    const commandEncoder = encoder ?? this._device.createCommandEncoder();
 
     function createInput(bufferOrTex: GPUBuffer | GPUTexture) {
       return bufferOrTex instanceof GPUTexture
@@ -306,33 +311,117 @@ else {
           };
     }
     if (albedoBuffer && normalBuffer) {
-      inputPassAux.createPass(commandEncoder, {
+      this._inputPassAux.createPass(commandEncoder, {
         color: createInput(colorBuffer),
         albedo: createInput(albedoBuffer),
         normal: createInput(normalBuffer)
       });
     } else {
-      inputPassColor.createPass(commandEncoder, {
+      this._inputPassColor.createPass(commandEncoder, {
         color: createInput(colorBuffer)
       });
     }
-    this._device.queue.submit([commandEncoder.finish()]);
+    if (!encoder) this._device.queue.submit([commandEncoder.finish()]);
 
     return albedoBuffer && normalBuffer
       ? {
-          color: inputPassAux.getOutput('color'),
-          albedo: inputPassAux.getOutput('albedo'),
-          normal: inputPassAux.getOutput('normal')
+          color: this._inputPassAux.getOutput('color'),
+          albedo: this._inputPassAux.getOutput('albedo'),
+          normal: this._inputPassAux.getOutput('normal')
         }
       : {
-          color: inputPassColor.getOutput('color')
+          color: this._inputPassColor.getOutput('color')
         };
   }
 
-  inverse(buffer: GPUBuffer, raw: GPUBuffer | GPUTexture) {
+  forwardPacked(
+    encoder: GPUCommandEncoder,
+    inputBuffers: readonly GPUBuffer[],
+    packed: GPUBuffer,
+    precision: NativeUNetPrecision,
+    imageWidth: number,
+    imageHeight: number,
+    tile: Tile,
+    denoiseAlpha = false
+  ) {
+    const device = this._device;
+    this._updatePasses(false, denoiseAlpha);
+    const key = `${precision}/${inputBuffers.length}/${denoiseAlpha}`;
+    let pipeline = this._packedInputPipelines.get(key);
+    if (!pipeline) {
+      const names = ['color', 'albedo', 'normal'].slice(0, inputBuffers.length);
+      const channels = names.flatMap((name) => ['r', 'g', 'b'].map((channel) => `${name}.${channel}`));
+      const blocks = Math.ceil(channels.length / 4);
+      const type = precision === 'fp16' ? 'vec4<f16>' : 'vec4f';
+      const code = /* wgsl */ `
+${precision === 'fp16' ? 'enable f16;' : ''}
+${hdrForwardWGSL(this._hdrTransfer)}
+${sanitizeWGSL}
+struct Params {
+  imageSize: vec2i,
+  tileSize: vec2i,
+  tileOffset: vec2i,
+}
+${names.map((name, binding) =>
+  `@group(0) @binding(${binding}) var<storage, read> in_${name}: array<vec4f>;`
+).join('\n')}
+@group(0) @binding(${names.length}) var<storage, read_write> outData: array<${type}>;
+@group(0) @binding(${names.length + 1}) var<uniform> params: Params;
+
+@compute @workgroup_size(${WORKGROUP_SIZE}, ${WORKGROUP_SIZE})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let xy = vec2i(gid.xy);
+  if (any(xy >= params.tileSize)) { return; }
+  let outIdx = (xy.y * params.tileSize.x + xy.x) * ${blocks};
+  let position = xy + params.tileOffset;
+  if (any(position < vec2i(0)) || any(position >= params.imageSize)) {
+    ${Array.from({ length: blocks }, (_, block) => `outData[outIdx + ${block}] = ${type}(0.0);`).join('\n    ')}
+    return;
+  }
+  let inIdx = position.y * params.imageSize.x + position.x;
+  let col = in_color[inIdx];
+  ${colorInputCode(this._isHDR, denoiseAlpha, '1.0')}
+  ${names.slice(1).map((name) => `let ${name} = sanitize(in_${name}[inIdx].rgb, 0.0, 1.0);`).join('\n  ')}
+  ${Array.from({ length: blocks }, (_, block) => {
+    const lanes = [0, 1, 2, 3].map((lane) => channels[block * 4 + lane] ?? '0.0');
+    return `outData[outIdx + ${block}] = ${type}(vec4f(${lanes.join(', ')}));`;
+  }).join('\n  ')}
+}`;
+      pipeline = device.createComputePipeline({
+        label: 'oidn/forward-packed',
+        layout: 'auto',
+        compute: { module: device.createShaderModule({ code }), entryPoint: 'main' }
+      });
+      this._packedInputPipelines.set(key, pipeline);
+    }
+    const params = this._packedInputUniform ??= device.createBuffer({
+      label: 'oidn/forward-packed/params',
+      size: 6 * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(params, 0, new Int32Array([
+      imageWidth, imageHeight, tile.width, tile.height, tile.x, tile.y
+    ]));
+    const bindings = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [...inputBuffers, packed, params].map((buffer, binding) => ({
+        binding, resource: { buffer }
+      }))
+    });
+    const pass = encoder.beginComputePass({ label: 'oidn/forward-packed' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindings);
+    pass.dispatchWorkgroups(
+      Math.ceil(tile.width / WORKGROUP_SIZE),
+      Math.ceil(tile.height / WORKGROUP_SIZE)
+    );
+    pass.end();
+  }
+
+  inverse(buffer: GPUBuffer, raw: GPUBuffer | GPUTexture, encoder?: GPUCommandEncoder) {
     const device = this._device;
 
-    const commandEncoder = device.createCommandEncoder();
+    const commandEncoder = encoder ?? device.createCommandEncoder();
     const outputGPUPass = this._outputPass;
 
     outputGPUPass.createPass(commandEncoder, {
@@ -342,13 +431,13 @@ else {
           ? { buffer: raw, channels: 4 }
           : { texture: raw, channels: 4 }
     });
-    this._device.queue.submit([commandEncoder.finish()]);
+    if (!encoder) this._device.queue.submit([commandEncoder.finish()]);
 
     return outputGPUPass.getOutput('color');
   }
 
-  copyInputDataToOutput(inputColorBuffer: GPUBuffer | GPUTexture) {
-    const encoder = this._device.createCommandEncoder();
+  copyInputDataToOutput(inputColorBuffer: GPUBuffer | GPUTexture, commandEncoder?: GPUCommandEncoder) {
+    const encoder = commandEncoder ?? this._device.createCommandEncoder();
     const outputGPUPass = this._outputPass;
     const colorBuffer = outputGPUPass.getOutput('color');
     const copyPass = this._copyPass;
@@ -370,10 +459,12 @@ else {
       );
     }
 
-    this._device.queue.submit([encoder.finish()]);
+    if (!commandEncoder) this._device.queue.submit([encoder.finish()]);
   }
 
   dispose() {
+    this._packedInputUniform?.destroy();
+    this._packedInputPipelines.clear();
     this._outputPass.dispose();
     this._inputPassAux.dispose();
     this._inputPassColor.dispose();

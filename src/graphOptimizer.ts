@@ -33,6 +33,8 @@ export type ExecutableModelNode =
 
 export interface GraphOptimizationOptions {
   fuseConvPool?: boolean;
+  /** Optional allowlist of convolution IDs for Conv+ReLU+MaxPool. */
+  fuseConvPoolLayers?: ReadonlySet<string>;
   fuseUpsampleConcatConv?: boolean;
 }
 
@@ -93,6 +95,8 @@ export function optimizeModelGraph(
       if (node.op !== 'conv2d' || node.activation !== 'relu') continue;
       const pool = onlyConsumer(consumers, node.id, 'maxPool2d');
       if (!pool || pool.op !== 'maxPool2d' || pool.size !== 2 || pool.stride !== 2) continue;
+
+      if (options.fuseConvPoolLayers && !options.fuseConvPoolLayers.has(node.id)) continue;
 
       eliminated.add(node.id);
       fusedAt.set(pool.id, {

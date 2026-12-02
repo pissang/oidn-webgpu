@@ -271,6 +271,27 @@ test('wholeImage executes an unaligned image as a single tile', async () => {
   assert.deepEqual(tiles[0].output, { x: 0, y: 0, width: 40, height: 24 });
 });
 
+test('final GPU progress can queue a consumer before denoising completes', async () => {
+  const denoise = deferred();
+  const consumer = deferred();
+  let queueTail = denoise.promise;
+  let complete = false;
+  const unet = createUNet(async () => new GPUBuffer(), () => queueTail);
+  const result = run(unet, {
+    color: { data: new GPUBuffer(), width: 32, height: 16 },
+    wholeImage: true,
+    progress(output) {
+      assert.ok(output.data instanceof GPUBuffer);
+      assert.equal(complete, false);
+      queueTail = consumer.promise;
+      complete = true;
+      denoise.resolve();
+    }
+  });
+  assert.equal((await result).type, 'done');
+  assert.equal(unet._lastExecution.tileCount, 1);
+});
+
 test('routes queue and callback failures through the error callback', async () => {
   const queueFailure = new Error('queue failed');
   const queue = await run(createUNet(

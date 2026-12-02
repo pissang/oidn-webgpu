@@ -123,7 +123,7 @@ class UNet {
       engine?: UNetEngineSetting;
       /** Arithmetic/storage precision used by the native WGSL executor. */
       precision?: NativeUNetPrecisionSetting;
-      /** Model-independent convolution kernel selection. */
+      /** Convolution kernel selection for the WGSL runtime. */
       kernel?: NativeUNetKernelSetting;
       gemm?: NativeUNetGemmOptions;
       subgroupMatrix?: NativeSubgroupMatrixOptions;
@@ -450,7 +450,7 @@ class UNet {
     outputTileData: ImageData | HDRImageData | undefined,
     outputImageData: ImageData | HDRImageData | undefined,
     tile: PlannedTile,
-    isFirstTile: boolean,
+    copyInput: boolean,
     width: number,
     height: number,
     isHDR: boolean,
@@ -472,86 +472,97 @@ class UNet {
     const srcTileWidth = srcTile.width;
     const srcTileHeight = srcTile.height;
 
-    let nativeOutputBuffer: GPUBuffer | undefined;
-    let denoisedData: Float32Array | undefined;
-    let inputScale = 1;
     const device = this._device;
-    let dataProcessGPU = this._dataProcessGPU;
 
-    if (inputData instanceof Float32Array) {
-      const prepared = this._processCPUTile(inputData, channels, srcTile, width, height, isHDR);
-      inputScale = prepared.inputScale;
-      denoisedData = await (this._webNNExecutor ?? this._nativeExecutor!).executeCPU(
-        prepared.tileData,
-        srcTileWidth,
-        srcTileHeight
+    if (!(inputData instanceof Float32Array)) {
+      const dataProcessGPU = this._dataProcessGPU ??= new GPUDataProcess(
+        device,
+        isHDR,
+        this._hdrTransfer
       );
-    } else {
-      if (!dataProcessGPU) {
-        dataProcessGPU = this._dataProcessGPU = new GPUDataProcess(
-          device,
-          isHDR,
-          this._hdrTransfer
-        );
-      }
+      const nativeExecutor = this._nativeExecutor;
+      const encoder = nativeExecutor ? device.createCommandEncoder({ label: 'oidn/tile' }) : undefined;
+      const { color, albedo, normal } = inputData;
       dataProcessGPU.setImageSize(width, height);
       dataProcessGPU.setInputTile(srcTile);
-      // Display the noisy input instead of prev denoised result
-      if (isFirstTile) {
-        dataProcessGPU.copyInputDataToOutput(inputData.color);
+      if (copyInput) {
+        // Initialize the areas that later tiles will replace.
+        dataProcessGPU.copyInputDataToOutput(color, encoder);
       }
-      const { color, albedo, normal } = dataProcessGPU.forward(
-        inputData.color,
-        this._aux ? inputData.albedo : undefined,
-        this._aux ? inputData.normal : undefined,
-        denoiseAlpha
-      );
 
-      nativeOutputBuffer = await (this._webNNExecutor ?? this._nativeExecutor!).execute(
-        this._aux ? [color, albedo!, normal!] : [color],
-        srcTileWidth,
-        srcTileHeight
-      );
+      let inputBuffers: GPUBuffer[] | undefined;
+      if (nativeExecutor && encoder && color instanceof GPUBuffer &&
+          (!this._aux || (albedo instanceof GPUBuffer && normal instanceof GPUBuffer))) {
+        dataProcessGPU.forwardPacked(
+          encoder,
+          this._aux ? [color, albedo as GPUBuffer, normal as GPUBuffer] : [color],
+          nativeExecutor.packedInputBuffer(srcTileWidth, srcTileHeight),
+          nativeExecutor.precision,
+          width,
+          height,
+          srcTile,
+          denoiseAlpha
+        );
+      } else {
+        const processed = dataProcessGPU.forward(
+          width, height, srcTile, color,
+          this._aux ? albedo : undefined,
+          this._aux ? normal : undefined,
+          denoiseAlpha,
+          encoder
+        );
+        inputBuffers = this._aux
+          ? [processed.color, processed.albedo!, processed.normal!]
+          : [processed.color];
+      }
+
+      if (nativeExecutor && encoder) {
+        dataProcessGPU.setOutputTile(dstTile, srcTile);
+        return nativeExecutor.executeTile(
+          encoder, inputBuffers, srcTileWidth, srcTileHeight,
+          (networkOutput) => dataProcessGPU.inverse(networkOutput, color, encoder)
+        );
+      }
+
+      const networkOutput = await this._webNNExecutor!.execute(inputBuffers!, srcTileWidth, srcTileHeight);
+      dataProcessGPU.setOutputTile(dstTile, srcTile);
+      return dataProcessGPU.inverse(networkOutput, color);
     }
 
-    let outBuffer: GPUBuffer;
+    const { tileData, inputScale } = this._processCPUTile(inputData, channels, srcTile, width, height, isHDR);
+    let denoisedData = await (this._webNNExecutor ?? this._nativeExecutor!).executeCPU(
+      tileData,
+      srcTileWidth,
+      srcTileHeight
+    );
+    if (isHDR) {
+      denoisedData = hdrTransferFuncInverseCPU({
+        data: denoisedData,
+        channels: 3,
+        inputScale,
+        transfer: this._hdrTransfer
+      });
+    }
 
-    if (inputData instanceof Float32Array) {
-      if (isHDR) {
-        denoisedData = hdrTransferFuncInverseCPU({
-          data: denoisedData!,
-          channels: 3,
-          inputScale,
-          transfer: this._hdrTransfer
-        });
-      }
+    this._writeTile(
+      outputImageData!,
+      srcTile,
+      dstTile,
+      denoisedData,
+      srcTile.width,
+      isHDR
+    );
 
-      this._writeTile(
-        outputImageData!,
-        srcTile,
-        dstTile,
-        denoisedData!,
-        srcTile.width,
-        isHDR
-      );
-
-      for (let y = 0; y < dstTile.height; y++) {
-        for (let x = 0; x < dstTile.width; x++) {
-          const i1 = (y * dstTile.width + x) * 4;
-          const i2 = ((y + dstTile.y) * width + (x + dstTile.x)) * 4;
-          for (let c = 0; c < 4; c++) {
-            outputTileData!.data[i1 + c] = outputImageData!.data[i2 + c];
-          }
+    for (let y = 0; y < dstTile.height; y++) {
+      for (let x = 0; x < dstTile.width; x++) {
+        const i1 = (y * dstTile.width + x) * 4;
+        const i2 = ((y + dstTile.y) * width + (x + dstTile.x)) * 4;
+        for (let c = 0; c < 4; c++) {
+          outputTileData!.data[i1 + c] = outputImageData!.data[i2 + c];
         }
       }
-    } else {
-      dataProcessGPU!.setOutputTile(dstTile, srcTile);
-      outBuffer = dataProcessGPU!.inverse(
-        nativeOutputBuffer!,
-        inputData.color
-      );
     }
-    return outBuffer!;
+    return undefined;
   }
 
   tileExecute<T extends ImageData | HDRImageData | GPUImageData>({
@@ -633,7 +644,7 @@ class UNet {
       requestedTileSize,
       resolvedTileOverlap
     );
-    const shouldAdaptTileSize = plan.tiles.length > 1;
+    const shouldAdaptTileSize = plan.tiles.length > 1 && this._dynamicTileController.enabled;
 
     // TODO should fixed to be hdr when UNet is created.
     // weights of hdr and ldr is different
@@ -751,12 +762,17 @@ class UNet {
         outputTileData,
         outputImageData,
         tile,
-        tileIndex === 0,
+        tileIndex === 0 && plan.tiles.length > 1,
         width,
         height,
         hdr,
         denoiseAlpha
       );
+      if (state !== 'active') return;
+      // Fence this tile before progress can submit work that consumes its
+      // output. That work can stay queued while denoising completes.
+      const gpuDone = this._device.queue.onSubmittedWorkDone().then(now);
+      void gpuDone.catch(() => undefined);
       if (profileImage) {
         const profile = await this._nativeExecutor!.getLastExecutionProfile();
         for (const layer of profile?.layers ?? []) {
@@ -787,62 +803,58 @@ class UNet {
       if (state !== 'active') return;
 
       const hasNextTile = tileIndex + 1 < plan.tiles.length;
-      await this._device.queue.onSubmittedWorkDone();
+      const gpuDoneTime = await gpuDone;
+      tileTimesMs.push(gpuDoneTime - tileStartTime);
       if (state !== 'active') return;
-      const continueAfterGPUWork = async () => {
-        tileTimesMs.push(now() - tileStartTime);
-        if (state !== 'active') return;
 
-        if (hasNextTile) {
-          scheduleNextTile(() => {
-            if (state !== 'active') return;
-            void executeTile(tileIndex + 1).catch(settleError);
-          });
-        } else {
-          const sortedTileTimes = [...tileTimesMs].sort((a, b) => a - b);
-          const middle = Math.floor(sortedTileTimes.length / 2);
-          const medianTileTime = sortedTileTimes.length % 2
-            ? sortedTileTimes[middle]
-            : (sortedTileTimes[middle - 1] + sortedTileTimes[middle]) / 2;
-          this._lastExecution = {
-            width,
-            height,
-            tileCount: plan.tiles.length,
-            tileColumns: plan.columns,
-            tileRows: plan.rows,
-            tileOverlap: plan.overlap,
-            inputPixelCount: plan.inputPixelCount,
-            inputShapeCount: plan.inputShapeCount,
-            durationMs: now() - executionStartTime,
-            tileTimeMs: {
-              min: sortedTileTimes[0],
-              median: medianTileTime,
-              mean:
-                sortedTileTimes.reduce((sum, value) => sum + value, 0) /
-                sortedTileTimes.length,
-              max: sortedTileTimes[sortedTileTimes.length - 1]
-            }
-          };
-          // Adapt only from complete executions. Cancelled work is commonly
-          // contending with interactive rendering and is not representative.
-          if (shouldAdaptTileSize) {
-            this._dynamicTileController.observe(tileTimesMs);
+      if (hasNextTile) {
+        scheduleNextTile(() => {
+          if (state !== 'active') return;
+          void executeTile(tileIndex + 1).catch(settleError);
+        });
+      } else {
+        const sortedTileTimes = [...tileTimesMs].sort((a, b) => a - b);
+        const middle = Math.floor(sortedTileTimes.length / 2);
+        const medianTileTime = sortedTileTimes.length % 2
+          ? sortedTileTimes[middle]
+          : (sortedTileTimes[middle - 1] + sortedTileTimes[middle]) / 2;
+        this._lastExecution = {
+          width,
+          height,
+          tileCount: plan.tiles.length,
+          tileColumns: plan.columns,
+          tileRows: plan.rows,
+          tileOverlap: plan.overlap,
+          inputPixelCount: plan.inputPixelCount,
+          inputShapeCount: plan.inputShapeCount,
+          durationMs: now() - executionStartTime,
+          tileTimeMs: {
+            min: sortedTileTimes[0],
+            median: medianTileTime,
+            mean:
+              sortedTileTimes.reduce((sum, value) => sum + value, 0) /
+              sortedTileTimes.length,
+            max: sortedTileTimes[sortedTileTimes.length - 1]
           }
-          // GPU inference is complete; device loss can no longer affect this
-          // execution. Deregister before the user callback resolves so a
-          // completed execution never remains retained by the device watcher.
-          unregisterDeviceLoss();
-          if (profileImage) {
-            const layers = [...layerTimes].map(([id, durationMs]) => ({ id, durationMs }));
-            this._lastImageProfile = { totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers };
-          }
-          await done(output as any);
-          if (state === 'active') {
-            state = 'settled';
-          }
+        };
+        // Adapt only from complete executions. Cancelled work is commonly
+        // contending with interactive rendering and is not representative.
+        if (shouldAdaptTileSize) {
+          this._dynamicTileController.observe(tileTimesMs);
         }
-      };
-      await continueAfterGPUWork();
+        // GPU inference is complete; device loss can no longer affect this
+        // execution. Deregister before the user callback resolves so a
+        // completed execution never remains retained by the device watcher.
+        unregisterDeviceLoss();
+        if (profileImage) {
+          const layers = [...layerTimes].map(([id, durationMs]) => ({ id, durationMs }));
+          this._lastImageProfile = { totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers };
+        }
+        await done(output as any);
+        if (state === 'active') {
+          state = 'settled';
+        }
+      }
     };
 
     unregisterDeviceLoss = this._registerExecutionFailure(settleError);

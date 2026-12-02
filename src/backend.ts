@@ -18,7 +18,7 @@ export async function initWebGPUBackend() {
   if (adapter.features.has('shader-f16')) {
     requiredFeatures.push('shader-f16');
   }
-  // Experimental: only exposed by Chrome with unsafe WebGPU features enabled.
+  // Chrome exposes the experimental matrix feature with unsafe WebGPU enabled.
   for (const feature of ['subgroups', 'chromium-experimental-subgroup-matrix']) {
     if (adapter.features.has(feature)) {
       requiredFeatures.push(feature as GPUFeatureName);
