@@ -8,9 +8,22 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Changed
 
-- Reduced FP16 inference latency for OIDN Small and Standard on WebGPU devices with `shader-f16` and `subgroups`.
+- Reduced FP16 inference latency for OIDN Small and Standard on WebGPU devices with `shader-f16` and `subgroups`. See [FP16 denoising performance](#fp16-denoising-performance).
 - Reduced latency and temporary GPU memory use for GPU-buffer input.
 - GPU timing profiles report fused layers in a single entry.
+
+### FP16 denoising performance
+
+Cells show median end-to-end latency in milliseconds for 0.6.1 → 0.6.2. Measurements use Chrome 158 on an Apple M4 Max with standard WebGPU (`shader-f16` and `subgroups`) and a single HDR tile with GPU-resident color, albedo and normal buffers.
+
+| Resolution | Small | Standard | Large |
+| --- | ---: | ---: | ---: |
+| 640 × 360 | 4.10 → 3.40 | 6.50 → 6.00 | 30.40 → 27.90 |
+| 960 × 540 | 7.90 → 6.50 | 13.50 → 12.40 | 49.30 → 47.30 |
+| 1280 × 720 | 18.80 → 14.10 | 25.70 → 23.00 | 77.30 → 77.80 |
+| 1920 × 1080 | 46.20 → 30.90 | 69.20 → 61.80 | 179.10 → 177.90 |
+
+Small ran about 1.2–1.5× as fast across these resolutions. The difference for Large at 1280 × 720 falls within run-to-run variation.
 
 ## [0.6.1] - 2026-11-25
 
