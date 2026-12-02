@@ -454,11 +454,12 @@ test('browser auto selects only measured quad layers and respects the device hal
     if (useSubgroups) device.features.add('subgroups');
     const executor = new NativeUNetExecutor(device, model, { precision: 'fp16', gemm });
     await executor.prepare();
-    const { plan, nodeKernels } = executor._execution(80, 48);
-    const quadLayers = plan.nodes.filter((_, i) => nodeKernels[i] === 'spatial-quad').map((node) => node.id);
+    const { plan, nodeKernels, nodeQuads } = executor._execution(80, 48);
+    const quadLayers = plan.nodes.filter((_, i) => nodeQuads[i]).map((node) => node.id);
     assert.deepEqual(quadLayers, expectedHeight ? [
       'pool1', 'pool2', 'pool3', 'pool4', 'dec_conv2b', 'dec_conv1a', 'dec_conv1b'
     ] : []);
+    assert.ok(nodeKernels.every((kernel, i) => !nodeQuads[i] || kernel === 'spatial'));
     if (expectedHeight) {
       assert.ok(prepared.has(`oidn/conv-spatial-quad/in16/relu/h${expectedHeight}`));
       assert.ok(prepared.has('oidn/conv-spatial-quad/in8/pool/h8'));

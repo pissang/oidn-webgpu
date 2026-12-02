@@ -6,6 +6,7 @@ import {
   resolveNativeUNetPrecision,
   selectSubgroupMatrixConfig,
   type NativeSubgroupMatrixConfig,
+  type NativeUNetKernel,
   type NativeUNetPrecision,
   type ValidatedUNetModel
 } from '../../lib/main.js';
@@ -15,6 +16,14 @@ declare const model: ValidatedUNetModel;
 declare const color: GPUBuffer;
 
 const executor = new NativeUNetExecutor(device, model, { kernel: 'auto' });
+const kernelLabels = {
+  direct: 'Direct',
+  'implicit-gemm': 'GEMM',
+  spatial: 'Spatial',
+  subgroup: 'Subgroup',
+  'subgroup-matrix': 'Subgroup matrix'
+} satisfies Record<NativeUNetKernel, string>;
+executor.usedKernels.forEach((kernel) => kernelLabels[kernel]);
 const output: GPUBuffer = executor.execute([color], 64, 64);
 const precision: NativeUNetPrecision = resolveNativeUNetPrecision(device, 'auto');
 const matrix: NativeSubgroupMatrixConfig | undefined = selectSubgroupMatrixConfig(device);

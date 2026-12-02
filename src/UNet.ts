@@ -496,7 +496,7 @@ class UNet {
         dataProcessGPU.forwardPacked(
           encoder,
           this._aux ? [color, albedo as GPUBuffer, normal as GPUBuffer] : [color],
-          nativeExecutor.packedInputBuffer(srcTileWidth, srcTileHeight),
+          nativeExecutor.packedInputBuffer(srcTileWidth, srcTileHeight) as unknown as GPUBuffer,
           nativeExecutor.precision,
           width,
           height,

@@ -4,10 +4,13 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-02
+
 ### Changed
 
 - Reduced FP16 inference latency for OIDN Small and Standard on WebGPU devices with `shader-f16` and `subgroups`.
 - Reduced latency and temporary GPU memory use for GPU-buffer input.
+- GPU timing profiles report fused layers in a single entry.
 
 ## [0.6.1] - 2026-11-25
 
@@ -189,7 +192,9 @@ oidn-web 0.4.0 replaces the TensorFlow.js inference stack with a purpose-built, 
 - When supplying an existing `GPUDevice`, request `shader-f16` before creating the device if FP16 inference is desired.
 - Set `dynamicTile: false` to restore fixed-size tiling.
 
-[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/pissang/oidn-webgpu/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/pissang/oidn-webgpu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/pissang/oidn-webgpu/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/pissang/oidn-webgpu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/pissang/oidn-webgpu/compare/v0.3.5...v0.4.0

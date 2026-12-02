@@ -38,10 +38,9 @@ export type NativeUNetKernel =
   | 'direct'
   | 'implicit-gemm'
   | 'spatial'
-  | 'spatial-quad'
   | 'subgroup'
   | 'subgroup-matrix';
-export type NativeUNetKernelSetting = Exclude<NativeUNetKernel, 'spatial-quad'> | 'auto';
+export type NativeUNetKernelSetting = NativeUNetKernel | 'auto';
 export type NativeUNetGemmWorkgroup = readonly [4 | 8 | 16, 4 | 8];
 
 export interface NativeUNetGemmOptions {
@@ -136,6 +135,8 @@ export interface NativePipelineSpec {
   key: string;
   code: string;
   kernel?: NativeUNetKernel;
+  /** Quad workgroup geometry for the spatial kernel variants that use it. */
+  quad?: boolean;
 }
 
 interface ActivationSlot {
@@ -150,6 +151,7 @@ export interface CachedExecution {
   nodeBindings: OIDNGPUBindGroup[];
   nodePipelines: OIDNGPUComputePipeline[];
   nodeKernels: NativeUNetKernel[];
+  nodeQuads?: boolean[];
   /** Subgroup-matrix output fragments per node (0 for other kernels). */
   nodeFragments: number[];
   inputPipeline: OIDNGPUComputePipeline;
@@ -3130,7 +3132,7 @@ export class NativeUNetCore {
           code: createFinalRgbShader(this.precision, node.activation, inputBlocks, cacheFinalWeights)
         };
       }
-      if (kernel === 'spatial-quad') return this._quadPipelineSpec(inputBlocks, false);
+      if (this._quadConvLayers.has(node.id)) return this._quadPipelineSpec(inputBlocks, false);
       if (kernel === 'subgroup-matrix') {
         return this._subgroupMatrixSpec(
           `conv/${node.activation}/in${inputBlocks}/out${outputBlocks}`,
@@ -3255,7 +3257,8 @@ export class NativeUNetCore {
           outputBlocks === QUAD_OUTPUT_BLOCKS && this._subPixelDecoder(node)) {
         return {
           key: `decoder-spatial-quad/in${sourceBlocks.join('+')}`,
-          kernel: 'spatial-quad',
+          kernel: 'spatial',
+          quad: true,
           code: createQuadDecoderShader(sourceBlocks[1], sourceBlocks[0])
         };
       }
@@ -3457,7 +3460,8 @@ export class NativeUNetCore {
     const tileHeight = this._quadTileHeight(inputBlocks);
     return {
       key: `conv-spatial-quad/in${inputBlocks}/${pool ? 'pool' : 'relu'}/h${tileHeight}`,
-      kernel: 'spatial-quad',
+      kernel: 'spatial',
+      quad: true,
       code: createQuadConvShader(inputBlocks, pool, tileHeight)
     };
   }
@@ -3492,7 +3496,7 @@ export class NativeUNetCore {
       if (isFinal) return this.subgroupMatrix?.dialect === 'naga' ? 'subgroup-matrix' : 'direct';
       return this.subgroupMatrix ? 'subgroup-matrix' : 'implicit-gemm';
     }
-    if (!isFinal) return id && this._quadConvLayers.has(id) ? 'spatial-quad' : 'implicit-gemm';
+    if (!isFinal) return id && this._quadConvLayers.has(id) ? 'spatial' : 'implicit-gemm';
     return 'direct';
   }
 
@@ -3576,6 +3580,7 @@ export class NativeUNetCore {
     );
     const nodePipelines: OIDNGPUComputePipeline[] = [];
     const nodeKernels: NativeUNetKernel[] = [];
+    const nodeQuads: boolean[] = [];
     const nodeFragments: number[] = [];
     const nodeBindings: OIDNGPUBindGroup[] = [];
     const ownedBuffers: OIDNGPUBuffer[] = [];
@@ -3588,6 +3593,7 @@ export class NativeUNetCore {
       const pipeline = this._pipeline(pipelineSpec.key, pipelineSpec.code);
       nodePipelines.push(pipeline);
       nodeKernels.push(pipelineSpec.kernel ?? 'direct');
+      nodeQuads.push(pipelineSpec.quad ?? false);
       nodeFragments.push(pipelineSpec.kernel === 'subgroup-matrix' ? fragments : 0);
       const output = valueBuffers.get(node.id)!;
       let entries: OIDNGPUBindGroupEntry[];
@@ -3714,6 +3720,7 @@ export class NativeUNetCore {
         nodeBindings,
         nodePipelines,
         nodeKernels,
+        nodeQuads,
         nodeFragments,
         inputPipeline,
         inputUniform,
@@ -3923,7 +3930,7 @@ export class NativeUNetCore {
               (execution.nodeFragments[index] * this.subgroupMatrix!.size / 4)
           )
         );
-      } else if (execution.nodeKernels[index] === 'spatial-quad') {
+      } else if (execution.nodeQuads?.[index]) {
         const pool = node.op === 'fusedConvReluMaxPool2d';
         const convId = pool ? node.conv.id : node.id;
         const inputBlocks = blocksForChannels(this._model.convChannels.get(convId)!.inputChannels);

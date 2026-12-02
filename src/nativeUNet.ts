@@ -78,10 +78,6 @@ export class NativeUNetExecutor extends NativeUNetCore {
     return super.execute(inputBuffers, width, height) as unknown as GPUBuffer;
   }
 
-  override packedInputBuffer(width: number, height: number): GPUBuffer {
-    return super.packedInputBuffer(width, height) as unknown as GPUBuffer;
-  }
-
   /** Appends the network and output conversion, then submits the whole tile. */
   executeTile(
     encoder: GPUCommandEncoder,
