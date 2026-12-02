@@ -45,6 +45,7 @@ The browser and native runtimes share one TypeScript core. The native build comp
 Consequences:
 
 - A change to a shared file changes native output too. Run the native checks below.
+- `NativeUNetExecutor` enables the browser-only FP16 `spatial-quad` path (`enableQuadConv = true`; native core leaves it off) and submits GPU-buffer preprocessing, inference and output conversion in one command encoder per tile.
 - Shared code must compile with scriptc: no DOM or browser globals, and GPU access only through the `OIDNGPU*` types in `src/gpuTypes.ts`. Async GPU work belongs in browser-only code.
 - `native/build.rs` watches `src/native/`, the shared source files listed in `src/native/core-inputs.json`, and the native build/toolchain scripts. Browser-only changes do not rebuild the core. When shared imports change, update the list; `tests/buildInputs.test.mjs` checks it against the transitive imports of the profile's entry, including type-only imports.
 - The program format between `src/native/program.ts` and `native/src/lib.rs` is versioned (documented at the top of `program.ts`). Change both sides together.
@@ -65,14 +66,6 @@ Consequences:
 | `native/cuda/`, `native/include/oidn_webgpu_cuda.hpp` | Optional Windows CUDA/DX12 adapter, built separately from the core DLL; CUDA stream ordering, shared-image leases and bounded resource pool |
 | `native/src/bin/oidn-webgpu-bench.rs` | Native network benchmark |
 | `scripts/native-*.mjs` | Core build, C package build, package identity, package checks |
-
-### Browser FP16 narrow kernels and single-submit tiles
-
-The browser runtime (`NativeUNetExecutor`) opts into an internal `spatial-quad` kernel path (`enableQuadConv = true` in `NativeUNetCore`; the native core leaves it disabled). It activates only when `kernel` is `'auto'`, `gemm` is omitted, precision is `'fp16'`, `subgroups` is enabled on the device, the model uses the `oidn-unet-small` descriptor family (OIDN Small and Standard weights), and device workgroup and shared-memory limits fit the halo tile.
-
-- **Narrow convolutions and fused pooling (`createQuadConvShader`)**: Each workgroup covers a 16×8 output tile (falling back to 16×4 when shared memory is limited to 16 KiB), loads an 18×(tileHeight + 2) spatial halo with `inputBlocks + 1` stride padding, and computes 2×2 output quads across 8 output channels per thread using the GEMM path's FP16 grouped dot-product and FP32 accumulation order. `optimizeModelGraph` receives `fuseConvPoolLayers` so `enc_conv1`–`enc_conv4` (32→32) fuse ReLU and 2×2 max pooling in registers; `dec_conv1b` (32/64→32) and `dec_conv2b` (64→32) use the unpooled variant.
-- **Final Small decoder (`createQuadDecoderShader`)**: Applied to `dec_conv1a` when `upsampledSource === 0`, `sourceBlocks[0] === 8`, `sourceBlocks[1] <= 3`, and `outputBlocks === 8` (OIDN Small), reusing the packed subpixel decoder weights across the four quad phases. Wider decoder stages (`dec_conv2a` and Standard's `dec_conv1a`) stay on subpixel implicit GEMM.
-- **Single-submit GPU tile path (`UNet.ts`, `process.ts`, `nativeUNet.ts`)**: For GPU-buffer inputs, `UNet` records optional multi-tile preview initialization (`copyInputDataToOutput`, skipped on single-tile runs), `GPUDataProcess.forwardPacked()` directly into `NativeUNetExecutor.packedInputBuffer()` (eliminating intermediate FP32 buffers and the separate `input-pack` pass), the network dispatches, and `GPUDataProcess.inverse()` into one `GPUCommandEncoder` with one `queue.submit()` per tile. `progress` runs after submission so callers can enqueue same-queue display or upscaling passes on `index === count - 1`; `done` resolves after GPU completion.
 
 ## Commands
 
