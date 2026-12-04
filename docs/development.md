@@ -144,6 +144,7 @@ Browser scripts drive headless Chrome through `playwright-core`. All of them hon
 | Script | Purpose |
 | --- | --- |
 | `npm run benchmark -- --width 512 --height 512 --runs 5` | Current WGSL runtime (FP32/FP16) vs. the nearest ancestor commit that still used TensorFlow.js, built in a temporary worktree. Writes `benchmarks/results/latest.{json,md}`. `--help` lists options (`--baseline`, `--kernels`, `--weights`, ...). |
+| `node benchmarks/small-layer-profile.mjs` | Per-layer GPU time and effective TFLOPS for the default Small FP16 path at 360p, 720p and 1080p, one tile per image. Requires `shader-f16`, `subgroups` and `timestamp-query`. Writes `benchmarks/results/small-layer-profile.json`. |
 | `node benchmarks/native-compare.mjs` | Native network vs. browser on the same input; expects bit-identical output for the same kernel and precision. Needs the native crate built. |
 | `node benchmarks/native-denoise-compare.mjs --denoise <denoise binary>` | Native C API end to end vs. browser on `examples/test`. `--denoise` is the compiled `native/examples/denoise.c`; needs `npm run build:lib` and `npm run native:build`. |
 | `node benchmarks/subgroup-matrix.mjs` | Probes `chromium-experimental-subgroup-matrix` configurations and peak throughput. |

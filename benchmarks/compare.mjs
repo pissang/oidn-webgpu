@@ -355,10 +355,12 @@ async function benchmarkVariant(browser, origin, options, variant) {
         (config.precision === 'fp16' || config.precision === 'auto') && supportsFP16
           ? ['shader-f16']
           : [];
-      if (config.kernel === 'subgroup') {
-        if (!adapter.features.has('subgroups')) {
-          return { skipped: 'subgroups is unavailable' };
-        }
+      const supportsSubgroups = adapter.features.has('subgroups');
+      if (config.kernel === 'subgroup' && !supportsSubgroups) {
+        return { skipped: 'subgroups is unavailable' };
+      }
+      const automaticFP16 = (config.kernel ?? 'auto') === 'auto' && requiredFeatures.includes('shader-f16');
+      if (supportsSubgroups && (config.kernel === 'subgroup' || automaticFP16)) {
         requiredFeatures.push('subgroups');
       }
       if (config.kernel === 'subgroup-matrix') {
@@ -485,10 +487,10 @@ async function benchmarkVariant(browser, origin, options, variant) {
       for (let index = 0; index < config.warmup; index++) await execute();
       const timesMs = [];
       for (let index = 0; index < config.runs; index++) timesMs.push(await execute());
-      let executionProfile;
-      if (unet.profileNextExecution?.()) {
+      const executionProfiles = [];
+      for (let index = 0; index < (config.profileRuns ?? 1) && unet.profileNextExecution?.(); index++) {
         await execute();
-        executionProfile = await unet.getLastExecutionProfile?.();
+        executionProfiles.push(await unet.getLastExecutionProfile?.());
       }
       if (!lastOutput?.data) throw new Error('OIDN did not return an output buffer');
       const outputReadback = device.createBuffer({
@@ -525,7 +527,8 @@ async function benchmarkVariant(browser, origin, options, variant) {
       return {
         initializationMs,
         timesMs,
-        executionProfile,
+        executionProfile: executionProfiles[0],
+        ...(config.profileRuns === undefined ? {} : { executionProfiles }),
         outputSamples,
         runtimeInfo,
         supportsFP16,
@@ -557,6 +560,7 @@ async function benchmarkVariant(browser, origin, options, variant) {
       tileSize: options.tileSize,
       warmup: options.warmup,
       runs: options.runs,
+      profileRuns: options.profileRuns,
       inputUrl: options.inputHDR ? `${origin}/input.bin` : null
     });
     if (result.skipped) return { ...variant, skipped: result.skipped, messages };
