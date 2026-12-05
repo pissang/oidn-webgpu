@@ -454,16 +454,23 @@ test('browser auto selects only measured quad layers and respects the device hal
     if (useSubgroups) device.features.add('subgroups');
     const executor = new NativeUNetExecutor(device, model, { precision: 'fp16', gemm });
     await executor.prepare();
-    const { plan, nodeKernels, nodeQuads } = executor._execution(80, 48);
+    const { plan, nodeKernels, nodeQuads, nodeDispatches } = executor._execution(80, 48);
     const quadLayers = plan.nodes.filter((_, i) => nodeQuads[i]).map((node) => node.id);
     assert.deepEqual(quadLayers, expectedHeight ? [
-      'pool1', 'pool2', 'pool3', 'pool4', 'dec_conv2b', 'dec_conv1a', 'dec_conv1b'
+      'pool1', 'pool2', 'pool3', 'pool4', 'dec_conv3a', 'dec_conv3b',
+      'dec_conv2a', 'dec_conv2b', 'dec_conv1a', 'dec_conv1b'
     ] : []);
     assert.ok(nodeKernels.every((kernel, i) => !nodeQuads[i] || kernel === 'spatial'));
     if (expectedHeight) {
-      assert.ok(prepared.has(`oidn/conv-spatial-quad/in16/relu/h${expectedHeight}`));
-      assert.ok(prepared.has('oidn/conv-spatial-quad/in8/pool/h8'));
-      assert.ok(prepared.has('oidn/decoder-spatial-quad/in8+3'));
+      assert.ok(prepared.has(`oidn/conv-spatial-quad/in16/out8/relu/h${expectedHeight}`));
+      assert.ok(prepared.has(`oidn/conv-spatial-quad/in16/out16/relu/h${expectedHeight}`));
+      assert.ok(prepared.has('oidn/conv-spatial-quad/in8/out8/pool/h8'));
+      assert.ok(prepared.has('oidn/decoder-spatial-quad/in8+3/out8/h8'));
+      assert.ok(prepared.has(`oidn/decoder-spatial-quad/in16+8/out16/h${expectedHeight}`));
+      for (const [id, width, height] of [['dec_conv2a', 40, 24], ['dec_conv3a', 20, 12], ['dec_conv3b', 20, 12]]) {
+        assert.deepEqual(nodeDispatches[plan.nodes.findIndex((node) => node.id === id)],
+          [Math.ceil(width / 16), Math.ceil(height / expectedHeight), 1]);
+      }
     }
     executor.dispose();
   }

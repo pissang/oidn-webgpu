@@ -136,7 +136,7 @@ export interface NativePipelineSpec {
   code: string;
   kernel?: NativeUNetKernel;
   /** Quad workgroup geometry for the spatial kernel variants that use it. */
-  quad?: boolean;
+  quadHeight?: number;
 }
 
 interface ActivationSlot {
@@ -187,6 +187,11 @@ const QUAD_OUTPUT_PAIRS = QUAD_OUTPUT_BLOCKS / 2;
 
 function quadHaloBytes(inputBlocks: number, tileHeight: number) {
   return QUAD_PATCH_WIDTH * (tileHeight + 2) * (inputBlocks + 1) * 8;
+}
+
+function quadDecoderHaloBytes(upBlocks: number, skipBlocks: number, tileHeight: number) {
+  const upPixels = (QUAD_TILE_WIDTH / 2 + 2) * (tileHeight / 2 + 2);
+  return upPixels * (upBlocks + 1) * 8 + quadHaloBytes(skipBlocks, tileHeight);
 }
 
 function gemmTile(options: Readonly<Required<NativeUNetGemmOptions>>) {
@@ -932,9 +937,8 @@ fn main(
  * Four neighboring pixels reuse each output-major weight load. Keep the
  * FP16 dot partials and FP32 folds used by GEMM (eight input blocks per fold).
  */
-function createQuadConvShader(inputBlocks: number, pool: boolean, tileHeight: number) {
-  const outputBlocks = QUAD_OUTPUT_BLOCKS;
-  const outputPairs = QUAD_OUTPUT_PAIRS;
+function createQuadConvShader(inputBlocks: number, outputBlocks: number, pool: boolean, tileHeight: number) {
+  const outputPairs = outputBlocks / 2;
   const workgroupThreads = QUAD_TILE_WIDTH * tileHeight / 4 * outputPairs;
   const patchPixels = QUAD_PATCH_WIDTH * (tileHeight + 2);
   // Padding separates neighboring quads' shared memory accesses.
@@ -1041,13 +1045,12 @@ fn main(
 }
 
 /** Stages the quarter-resolution source and the full-resolution skip separately. */
-function createQuadDecoderShader(skipBlocks: number, upBlocks: number) {
-  const outputBlocks = QUAD_OUTPUT_BLOCKS;
+function createQuadDecoderShader(skipBlocks: number, upBlocks: number, outputBlocks: number, tileHeight: number) {
   const upWidth = QUAD_TILE_WIDTH / 2 + 2;
-  const upHeight = QUAD_TILE_HEIGHT / 2 + 2;
+  const upHeight = tileHeight / 2 + 2;
   const skipWidth = QUAD_PATCH_WIDTH;
-  const skipHeight = QUAD_TILE_HEIGHT + 2;
-  const threads = QUAD_TILE_WIDTH * QUAD_TILE_HEIGHT / 4 * QUAD_OUTPUT_PAIRS;
+  const skipHeight = tileHeight + 2;
+  const threads = QUAD_TILE_WIDTH * tileHeight / 4 * (outputBlocks / 2);
   const phases = [0, 1, 2, 3];
   const blocks = [0, 1];
   const lanes = ['x', 'y', 'z', 'w'];
@@ -1127,10 +1130,10 @@ struct Params {
 @group(0) @binding(5) var<uniform> params: Params;
 var<workgroup> upHalo: array<vec4<f16>, ${upWidth * upHeight * upStride}>;
 var<workgroup> skipHalo: array<vec4<f16>, ${skipWidth * skipHeight * skipStride}>;
-@compute @workgroup_size(${QUAD_TILE_WIDTH / 2}, ${QUAD_TILE_HEIGHT / 2}, ${outputBlocks / 2})
+@compute @workgroup_size(${QUAD_TILE_WIDTH / 2}, ${tileHeight / 2}, ${outputBlocks / 2})
 fn main(@builtin(local_invocation_id) localId: vec3u, @builtin(local_invocation_index) localIndex: u32,
         @builtin(workgroup_id) groupId: vec3u) {
-  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${QUAD_TILE_HEIGHT}u);
+  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${tileHeight}u);
   let xy = tile + localId.xy * 2u;
   let outputBlock = 2u * localId.z;
   ${load(true)}
@@ -3012,8 +3015,13 @@ export class NativeUNetCore {
       for (const node of graph.nodes) {
         if (node.op !== 'conv2d' || node.activation !== 'relu' || node.id === this._model.spec.output) continue;
         const { inputChannels, outputChannels } = this._model.convChannels.get(node.id)!;
-        if (outputChannels !== QUAD_OUTPUT_BLOCKS * 4 ||
-            limits.maxComputeWorkgroupStorageSize < quadHaloBytes(blocksForChannels(inputChannels), QUAD_TILE_HEIGHT / 2)) continue;
+        const inputBlocks = blocksForChannels(inputChannels);
+        const outputBlocks = blocksForChannels(outputChannels);
+        if (!this._quadTileHeight(inputBlocks, outputBlocks)) continue;
+        if (node.id === 'dec_conv3b' && inputChannels === 64 && outputChannels === 64) {
+          this._quadConvLayers.add(node.id);
+        }
+        if (outputChannels !== QUAD_OUTPUT_BLOCKS * 4) continue;
         const encoder = node.id === 'enc_conv1' || node.id === 'enc_conv2' ||
           node.id === 'enc_conv3' || node.id === 'enc_conv4';
         if ((encoder && inputChannels === 32) ||
@@ -3133,7 +3141,7 @@ export class NativeUNetCore {
           code: createFinalRgbShader(this.precision, node.activation, inputBlocks, cacheFinalWeights)
         };
       }
-      if (this._quadConvLayers.has(node.id)) return this._quadPipelineSpec(inputBlocks, false);
+      if (this._quadConvLayers.has(node.id)) return this._quadPipelineSpec(inputBlocks, outputBlocks, false);
       if (kernel === 'subgroup-matrix') {
         return this._subgroupMatrixSpec(
           `conv/${node.activation}/in${inputBlocks}/out${outputBlocks}`,
@@ -3208,7 +3216,7 @@ export class NativeUNetCore {
       const outputBlocks = blocksForChannels(
         this._model.convChannels.get(node.conv.id)!.outputChannels
       );
-      if (this._quadConvLayers.has(node.conv.id)) return this._quadPipelineSpec(inputBlocks, true);
+      if (this._quadConvLayers.has(node.conv.id)) return this._quadPipelineSpec(inputBlocks, outputBlocks, true);
       if (this._matrixPool()) {
         return this._subgroupMatrixSpec(
           `conv-pool/${node.conv.activation}/in${inputBlocks}/out${outputBlocks}`,
@@ -3251,17 +3259,22 @@ export class NativeUNetCore {
       const outputBlocks = blocksForChannels(
         this._model.convChannels.get(node.conv.id)!.outputChannels
       );
-      // The final upsampling stage of Small has eight low-resolution blocks
-      // and only the raw RGB features on the skip. Reuse the subpixel weights.
-      if (this._quadConvEnabled && node.id === 'dec_conv1a' && node.conv.activation === 'relu' &&
-          upsampledSource === 0 && sourceBlocks[0] === 8 && sourceBlocks[1] <= 3 &&
-          outputBlocks === QUAD_OUTPUT_BLOCKS && this._subPixelDecoder(node)) {
-        return {
-          key: `decoder-spatial-quad/in${sourceBlocks.join('+')}`,
-          kernel: 'spatial',
-          quad: true,
-          code: createQuadDecoderShader(sourceBlocks[1], sourceBlocks[0])
-        };
+      const [upBlocks, skipBlocks] = sourceBlocks;
+      const narrowQuad = node.id === 'dec_conv1a' && upBlocks === 8 && skipBlocks <= 3 &&
+        outputBlocks === QUAD_OUTPUT_BLOCKS;
+      const wideQuad = (node.id === 'dec_conv2a' || node.id === 'dec_conv3a') &&
+        upBlocks === 16 && skipBlocks === 8 && outputBlocks === 16;
+      if (this._quadConvEnabled && (narrowQuad || wideQuad) && node.conv.activation === 'relu' &&
+          upsampledSource === 0 && this._subPixelDecoder(node)) {
+        const quadHeight = this._quadTileHeight(skipBlocks, outputBlocks, upBlocks);
+        if (quadHeight) {
+          return {
+            key: `decoder-spatial-quad/in${upBlocks}+${skipBlocks}/out${outputBlocks}/h${quadHeight}`,
+            kernel: 'spatial',
+            quadHeight,
+            code: createQuadDecoderShader(skipBlocks, upBlocks, outputBlocks, quadHeight)
+          };
+        }
       }
       if (kernel === 'subgroup-matrix' && this._subPixelDecoder(node)) {
         const config = this.subgroupMatrix!;
@@ -3451,19 +3464,26 @@ export class NativeUNetCore {
       : { fuseConvPool: this._quadConvLayers.size > 0, fuseConvPoolLayers: this._quadConvLayers };
   }
 
-  private _quadTileHeight(inputBlocks: number) {
-    return this._device.limits.maxComputeWorkgroupStorageSize >= quadHaloBytes(inputBlocks, QUAD_TILE_HEIGHT)
-      ? QUAD_TILE_HEIGHT
-      : QUAD_TILE_HEIGHT / 2;
+  private _quadTileHeight(inputBlocks: number, outputBlocks: number, upBlocks?: number) {
+    const limits = this._device.limits;
+    for (const height of [QUAD_TILE_HEIGHT, QUAD_TILE_HEIGHT / 2]) {
+      const bytes = upBlocks === undefined ? quadHaloBytes(inputBlocks, height)
+        : quadDecoderHaloBytes(upBlocks, inputBlocks, height);
+      const invocations = QUAD_TILE_WIDTH * height / 4 * (outputBlocks / 2);
+      if (bytes <= limits.maxComputeWorkgroupStorageSize && invocations <= limits.maxComputeInvocationsPerWorkgroup) {
+        return height;
+      }
+    }
+    return undefined;
   }
 
-  private _quadPipelineSpec(inputBlocks: number, pool: boolean): NativePipelineSpec {
-    const tileHeight = this._quadTileHeight(inputBlocks);
+  private _quadPipelineSpec(inputBlocks: number, outputBlocks: number, pool: boolean): NativePipelineSpec {
+    const quadHeight = this._quadTileHeight(inputBlocks, outputBlocks)!;
     return {
-      key: `conv-spatial-quad/in${inputBlocks}/${pool ? 'pool' : 'relu'}/h${tileHeight}`,
+      key: `conv-spatial-quad/in${inputBlocks}/out${outputBlocks}/${pool ? 'pool' : 'relu'}/h${quadHeight}`,
       kernel: 'spatial',
-      quad: true,
-      code: createQuadConvShader(inputBlocks, pool, tileHeight)
+      quadHeight,
+      code: createQuadConvShader(inputBlocks, outputBlocks, pool, quadHeight)
     };
   }
 
@@ -3585,10 +3605,10 @@ export class NativeUNetCore {
       const pipeline = this._pipeline(pipelineSpec.key, pipelineSpec.code);
       nodePipelines.push(pipeline);
       nodeKernels.push(pipelineSpec.kernel ?? 'direct');
-      nodeQuads.push(pipelineSpec.quad ?? false);
+      nodeQuads.push(pipelineSpec.quadHeight !== undefined);
       nodeFragments.push(pipelineSpec.kernel === 'subgroup-matrix' ? fragments : 0);
       nodeDispatches.push(this._nodeDispatchGroups(
-        node, outputShape, nodeKernels[index], nodeQuads[index], nodeFragments[index]
+        node, outputShape, nodeKernels[index], pipelineSpec.quadHeight, nodeFragments[index]
       ));
       const output = valueBuffers.get(node.id)!;
       let entries: OIDNGPUBindGroupEntry[];
@@ -3791,7 +3811,7 @@ export class NativeUNetCore {
     node: ExecutableModelNode,
     outputShape: ModelValueShape,
     kernel: NativeUNetKernel,
-    quad: boolean,
+    quadHeight: number | undefined,
     fragments: number
   ): [number, number, number] {
     const outputBlocks = blocksForChannels(outputShape.channels);
@@ -3808,16 +3828,10 @@ export class NativeUNetCore {
         Math.ceil(outputShape.height * scale / SUBGROUP_MATRIX_TILE_HEIGHT),
         Math.ceil(outputBlocks / (fragments * this.subgroupMatrix!.size / 4))];
     }
-    if (quad) {
-      const pool = node.op === 'fusedConvReluMaxPool2d';
-      const convId = pool ? node.conv.id : node.id;
-      const inputBlocks = blocksForChannels(this._model.convChannels.get(convId)!.inputChannels);
-      const scale = pool ? 2 : 1;
-      const tileHeight = node.op === 'fusedUpsampleConcatConv2d'
-        ? QUAD_TILE_HEIGHT
-        : this._quadTileHeight(inputBlocks);
+    if (quadHeight) {
+      const scale = node.op === 'fusedConvReluMaxPool2d' ? 2 : 1;
       return [Math.ceil(outputShape.width * scale / QUAD_TILE_WIDTH),
-        Math.ceil(outputShape.height * scale / tileHeight), 1];
+        Math.ceil(outputShape.height * scale / quadHeight), 1];
     }
     if (kernel === 'implicit-gemm') {
       const tile = gemmTile(this._gemmForOutput(outputBlocks));
