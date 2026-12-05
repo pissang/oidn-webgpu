@@ -9,24 +9,31 @@ import { chromium } from 'playwright-core';
 import { defaultChrome, startServer, summarize } from './compare.mjs';
 
 const standard = ['rt_hdr', 'rt_ldr', 'rt_hdr_alb_nrm', 'rt_ldr_alb_nrm', 'rt_hdr_calb_cnrm'];
+const small = 'rt_hdr_alb_nrm_small';
 const large = 'rt_hdr_calb_cnrm_large';
-const sizes = { '360p': [640, 360], '540p': [960, 540], '720p': [1280, 720], '1080p': [1920, 1080], odd: [643, 363] };
+const sizes = { '360p': [640, 360], '540p': [960, 540], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], odd: [643, 363] };
 const { values: options } = parseArgs({ options: {
   models: { type: 'string', default: [...standard, large].join(',') },
   sizes: { type: 'string', default: '360p,540p,720p,1080p' },
   runs: { type: 'string', default: '21' },
+  layout: { type: 'string', default: 'whole' },
   output: { type: 'string', default: 'benchmarks/results/winograd-f23.json' },
   tiles: { type: 'string', default: '4' },
   chunks: { type: 'string', default: '4' },
   'output-blocks': { type: 'string', default: '8' },
   mixed: { type: 'boolean', default: false },
+  'layer-plan': { type: 'string' },
+  'require-vendor': { type: 'string' },
+  headed: { type: 'boolean', default: false },
   'verify-only': { type: 'boolean', default: false },
   chrome: { type: 'string' },
   help: { type: 'boolean' }
 } });
 if (options.help) {
-  console.log(`Usage: node benchmarks/winograd-probe.mjs [--models MODEL,MODEL] [--sizes 360p,540p,720p,1080p,odd]
-  [--output FILE] [--runs 21] [--tiles 4] [--chunks 4] [--output-blocks 8] [--mixed] [--verify-only] [--chrome PATH]`);
+  console.log(`Usage: node benchmarks/winograd-probe.mjs [--models MODEL,MODEL] [--sizes 360p,540p,720p,1080p,1440p,odd]
+  [--layout whole|default] [--output FILE] [--runs 21] [--tiles 4] [--chunks 4] [--output-blocks 8] [--mixed]
+  [--layer-plan FILE] [--require-vendor nvidia] [--verify-only] [--headed] [--chrome PATH]
+  Layer plans map MODEL:SIZE to arrays of convolution IDs. An empty array keeps the baseline kernels.`);
   process.exit(0);
 }
 const selectedModels = options.models.split(',');
@@ -35,11 +42,21 @@ const settings = {
   tiles: Number(options.tiles), chunkBlocks: Number(options.chunks), outputPerGroup: Number(options['output-blocks']), mixed: options.mixed
 };
 const runs = Number(options.runs);
-if (selectedModels.some((model) => ![...standard, large].includes(model)) ||
-    selectedSizes.some((size) => !(size in sizes)) || !Number.isInteger(runs) || runs < 1 ||
+if (selectedModels.some((model) => ![...standard, small, large].includes(model)) ||
+    selectedSizes.some((size) => !(size in sizes)) || !['whole', 'default'].includes(options.layout) || !Number.isInteger(runs) || runs < 1 ||
     ![1, 2, 4, 6, 8].includes(settings.tiles) || ![1, 2, 4, 8].includes(settings.chunkBlocks) ||
     ![2, 4, 8].includes(settings.outputPerGroup)) {
   throw new Error('Invalid model, resolution, or Winograd configuration');
+}
+const layerPlan = options['layer-plan'] ? JSON.parse(await readFile(options['layer-plan'], 'utf8')) : undefined;
+if (layerPlan !== undefined) {
+  for (const size of selectedSizes) for (const model of selectedModels) {
+    const key = `${model}:${size}`;
+    const selected = layerPlan?.[key];
+    if (!Array.isArray(selected) || selected.some((id) => typeof id !== 'string') || new Set(selected).size !== selected.length) {
+      throw new Error(`Expected an array of unique convolution IDs for ${key}`);
+    }
+  }
 }
 
 const lease = process.env.OIDN_BENCH_LOCK_PID;
@@ -65,14 +82,15 @@ const server = await startServer(new Map([
 const report = {
   revision: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
   bundleSha256: hash(await readFile(bundle)), prototypeSha256: hash(await readFile(source)),
-  settings, runs, warmup: 8, blockWarmup: 4, cases: []
+  settings, layout: options.layout, runs, warmup: 8, blockWarmup: 4, layerPlan,
+  requiredVendor: options['require-vendor'], headed: options.headed, cases: []
 };
 const executablePath = options.chrome ?? defaultChrome();
 if (!executablePath) throw new Error('Chrome/Chromium not found; pass --chrome or CHROME_PATH');
 
 let browser;
 try {
-  browser = await chromium.launch({ executablePath, headless: true, args: ['--disable-dawn-features=timestamp_quantization'] });
+  browser = await chromium.launch({ executablePath, headless: !options.headed, args: ['--disable-dawn-features=timestamp_quantization'] });
   report.chrome = browser.version();
   for (const size of selectedSizes) for (const model of selectedModels) {
     await assertLease();
@@ -80,10 +98,18 @@ try {
     const page = await browser.newPage();
     try {
       await page.goto(server.origin);
-      const result = await page.evaluate(async ({model, width, height, runs, warmup, blockWarmup, settings, verifyOnly}) => {
+      const result = await page.evaluate(async ({model, width, height, runs, warmup, blockWarmup, settings, verifyOnly, requiredVendor, selectedLayers, layout}) => {
         const { initUNetFromBuffer, parseTZA, validateUNetModel } = await import('/oidn.js');
         const { createWinogradShader, transformWinogradWeights } = await import('/winograd.js');
         const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        if (!adapter) throw new Error('No WebGPU adapter');
+        const {vendor, architecture, description, device: deviceID, isFallbackAdapter} = adapter.info;
+        const actualVendor = vendor.toLowerCase().replace(/^0x/, '');
+        const expectedVendor = requiredVendor?.toLowerCase();
+        if (isFallbackAdapter || (expectedVendor && actualVendor !== expectedVendor &&
+            !(expectedVendor === 'nvidia' && actualVendor === '10de'))) {
+          throw new Error(`Unexpected WebGPU adapter: ${JSON.stringify({vendor, architecture, description, deviceID, isFallbackAdapter})}`);
+        }
         const requested = ['maxStorageBufferBindingSize','maxBufferSize','maxComputeWorkgroupStorageSize',
           'maxComputeInvocationsPerWorkgroup','maxComputeWorkgroupsPerDimension'];
         const device = await adapter.requestDevice({
@@ -92,7 +118,7 @@ try {
         });
         const errors = [];
         device.addEventListener('uncapturederror', ({error}) => errors.push(error.message));
-        const {vendor,architecture,description} = adapter.info;
+        const limits = Object.fromEntries(requested.map((key) => [key, device.limits[key]]));
         const pixels = width * height;
         const hdr = model.startsWith('rt_hdr'), aux = model.includes('alb_');
         const tza = await fetch(`/weights/${model}.tza`).then((response) => response.arrayBuffer());
@@ -109,80 +135,154 @@ try {
             }
             values[4*i+3] = random();
           }
-          const data = device.createBuffer({size: values.byteLength,usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+          const data = device.createBuffer({size: values.byteLength,usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
           device.queue.writeBuffer(data,0,values);
           return {data, width, height};
         });
-        const makeNet = async (precision) => {
+        const wholeImage = layout === 'whole' ? true : undefined;
+        const makeNet = async (precision, whole) => {
           const net = await initUNetFromBuffer(tza, {device}, {precision, hdr, aux});
-          await net.prepareForImage(width, height, {wholeImage: true});
+          await net.prepareForImage(width, height, {wholeImage: whole});
           return net;
         };
-        const before = await makeNet('fp16');
-        const after = await makeNet('fp16');
-        const execute = (net) => new Promise((done, error) => net.tileExecute({
-          color: inputs[0], albedo: inputs[1], normal: inputs[2], wholeImage: true, done, error
+        const before = await makeNet('fp16', wholeImage);
+        const after = await makeNet('fp16', wholeImage);
+        const execute = (net, whole = wholeImage) => new Promise((done, error) => net.tileExecute({
+          color: inputs[0], albedo: inputs[1], normal: inputs[2], wholeImage: whole, done, error
         }));
-        const [paddedWidth, paddedHeight] = [width, height].map((value) => Math.ceil(value / 16) * 16);
         const executor = after._nativeExecutor;
-        // Use the usual browser tile path with one prepared activation layout.
-        // Only this benchmark instance gets alternate convolution pipelines.
-        const ex = executor._execution(paddedWidth, paddedHeight);
-        const weights = [];
-        const uniforms = [];
-        const variants = new Map();
         const baselineExecutor = before._nativeExecutor;
-        const layers = await Promise.all(ex.plan.plannedNodes.map(async ({node, outputShape}, index) => {
-          // In particular, keep the existing upsample/concat convolution.
+        const {plan} = executor._executionCache.values().next().value;
+        const weights = [];
+        const variants = new Map();
+        const candidates = new Map();
+        const layers = await Promise.all(plan.plannedNodes.map(async ({node}) => {
+          // Keep the existing upsample/concat convolution. Only same-padded
+          // 3x3 convolutions with a single input have a Winograd candidate.
           if (node.op !== 'conv2d' && node.op !== 'fusedConvReluMaxPool2d') {
             return {id: node.id, op: node.op, changed: false};
           }
           const pool = node.op === 'fusedConvReluMaxPool2d';
           const conv = pool ? node.conv : node;
           const {inputChannels, outputChannels, weight, kernelHeight, kernelWidth} = tensors.get(conv.id);
-          if (kernelHeight !== 3 || kernelWidth !== 3) return {id: conv.id, op: node.op, changed: false};
-          const inputShape = ex.plan.valueShapes.get(node.input);
-          const isFinal = node.id === ex.plan.spec.output;
+          const isFinal = node.id === plan.spec.output;
           const baseline = baselineExecutor._nodePipelineSpec(node, isFinal);
-          const shader = createWinogradShader({
-            inputChannels, outputChannels, outputFP32: isFinal,
-            relu: conv.activation === 'relu', pool, ...settings
-          });
-          let pending = variants.get(shader.code);
-          if (!pending) {
-            const module = device.createShaderModule({label: `oidn/winograd/${conv.id}`, code: shader.code});
-            pending = (async () => {
-              const { messages } = await module.getCompilationInfo();
-              const failures = messages.filter(({type}) => type === 'error');
-              if (failures.length) throw new Error(failures.map(m => `WGSL ${m.lineNum}:${m.linePos} ${m.message}`).join('\n'));
-              return device.createComputePipelineAsync({layout: 'auto', compute: {module, entryPoint:'main'}});
-            })();
-            variants.set(shader.code, pending);
+          const profileId = pool ? `${conv.id}+${node.id}` : conv.id;
+          const layer = {id: conv.id, profileId, inputChannels, outputChannels, pool, op: node.op, baselineKernel: baseline.key};
+          if (kernelHeight !== 3 || kernelWidth !== 3 || (selectedLayers && !selectedLayers.includes(conv.id))) {
+            return {...layer, changed: false};
           }
-          const pipeline = await pending;
-          const coeffs = transformWinogradWeights(weight,inputChannels,outputChannels);
+          const compile = async (strips) => {
+            const shader = createWinogradShader({
+              inputChannels, outputChannels, outputFP32: isFinal, relu: conv.activation === 'relu', pool, strips, ...settings
+            });
+            let pending = variants.get(shader.code);
+            if (!pending) {
+              const module = device.createShaderModule({label: `oidn/winograd/${conv.id}`, code: shader.code});
+              pending = (async () => {
+                const { messages } = await module.getCompilationInfo();
+                const failures = messages.filter(({type}) => type === 'error');
+                if (failures.length) throw new Error(failures.map(m => `WGSL ${m.lineNum}:${m.linePos} ${m.message}`).join('\n'));
+                return device.createComputePipelineAsync({layout: 'auto', compute: {module, entryPoint:'main'}});
+              })();
+              variants.set(shader.code, pending);
+            }
+            return {...shader, pipeline: await pending};
+          };
+          const tile = await compile(false);
+          const strips = layout === 'default' ? await compile(true) : undefined;
+          const coeffs = transformWinogradWeights(weight, inputChannels, outputChannels);
           const transformed = settings.mixed ? new Float16Array(coeffs) : coeffs;
           const weightBuffer = device.createBuffer({size: transformed.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
           weights.push(weightBuffer);
-          device.queue.writeBuffer(weightBuffer,0,transformed);
-          const uniform = device.createBuffer({size:16,usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
-          uniforms.push(uniform);
-          device.queue.writeBuffer(uniform,0,new Uint32Array([inputShape.width,inputShape.height,outputShape.width,outputShape.height]));
-          ex.nodePipelines[index] = pipeline;
-          ex.nodeBindings[index] = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
-            entries:[ex.valueBuffers.get(node.input),weightBuffer,executor._packedConvs.get(conv.id).bias,ex.valueBuffers.get(node.id),uniform]
-              .map((buffer,binding)=>({binding,resource:{buffer}}))});
-          ex.nodeDispatches[index] = [Math.ceil(inputShape.width / (2 * shader.tiles)), Math.ceil(inputShape.height / 2),
-            Math.ceil(outputChannels / (4 * shader.outputPerGroup))];
-          return {
-            id: conv.id, profileId: pool ? `${conv.id}+${node.id}` : conv.id,
-            inputChannels, outputChannels, pool, op: node.op, changed: true, baselineKernel: baseline.key
-          };
+          device.queue.writeBuffer(weightBuffer, 0, transformed);
+          candidates.set(node.id, {tile, strips, weights: weightBuffer, bias: executor._packedConvs.get(conv.id).bias, pool, outputChannels});
+          return {...layer, changed: true};
         }));
-        if (!layers.some(({changed})=>changed)) throw new Error('No eligible convolution in the model');
+        if (selectedLayers ? layers.filter(({changed}) => changed).length !== selectedLayers.length : !layers.some(({changed}) => changed)) {
+          throw new Error('Layer selection contains a convolution that is unavailable in this execution');
+        }
+        if (model === 'rt_hdr_alb_nrm_small' && !layers.some(({baselineKernel}) => baselineKernel?.startsWith('conv-spatial-quad/'))) {
+          throw new Error('Expected the Small spatial-quad baseline');
+        }
+
+        const makeUniform = (words) => {
+          const data = new Uint32Array(Math.ceil(words.length / 4) * 4);
+          data.set(words);
+          const buffer = device.createBuffer({size: data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+          device.queue.writeBuffer(buffer, 0, data);
+          return buffer;
+        };
+        const bindings = (pipeline, resources) => device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: resources.map((resource, binding) => ({binding, resource}))
+        });
+        const dimensions = ({width, height}, {width: outWidth, height: outHeight}) => [width, height, outWidth, outHeight];
+        const dispatch = (shader, candidate, width, rows) => [
+          Math.ceil(width / (2 * shader.tiles)), candidate.pool ? rows : Math.ceil(rows / 2),
+          Math.ceil(candidate.outputChannels / (4 * shader.outputPerGroup))
+        ];
+        const patchedTiles = new WeakSet();
+        const originalExecution = executor._execution.bind(executor);
+        executor._execution = (width, height) => {
+          const ex = originalExecution(width, height);
+          if (patchedTiles.has(ex)) return ex;
+          for (const [index, {node, outputShape}] of ex.plan.plannedNodes.entries()) {
+            const candidate = candidates.get(node.id);
+            if (!candidate) continue;
+            const inputShape = ex.plan.valueShapes.get(node.input);
+            const uniform = makeUniform(dimensions(inputShape, outputShape));
+            ex.ownedBuffers.push(executor._resources.track('gpu-buffer', uniform));
+            ex.nodePipelines[index] = candidate.tile.pipeline;
+            ex.nodeBindings[index] = bindings(candidate.tile.pipeline, [
+              ex.valueBuffers.get(node.input), candidate.weights, candidate.bias, ex.valueBuffers.get(node.id), uniform
+            ].map((buffer) => ({buffer})));
+            ex.nodeDispatches[index] = dispatch(candidate.tile, candidate, inputShape.width, outputShape.height);
+          }
+          patchedTiles.add(ex);
+          return ex;
+        };
+        if (layout === 'default') {
+          const originalPrepare = executor.prepareLayered.bind(executor);
+          const patchedStrips = new WeakSet();
+          const patch = (layered) => {
+            if (!layered || patchedStrips.has(layered)) return layered;
+            const uniforms = [];
+            const originalDispose = layered.dispose.bind(layered);
+            layered.dispose = () => {
+              originalDispose();
+              for (const uniform of uniforms) uniform.destroy();
+            };
+            for (const task of layered._jobs) {
+              const {job} = task.spec;
+              const candidate = candidates.get(job.node?.node.id);
+              if (!candidate) continue;
+              const {node, outputShape} = job.node;
+              const inputShape = layered.plan.image.valueShapes.get(node.input);
+              const {start, end} = job.rows;
+              const [input] = job.inputs;
+              const uniform = makeUniform([
+                ...dimensions(inputShape, outputShape), start, end, input.origin, input.ring, job.output.origin, job.output.ring
+              ]);
+              uniforms.push(uniform);
+              task.pipeline = candidate.strips.pipeline;
+              task.group = bindings(task.pipeline, [
+                task.inputs[0].resource, {buffer: candidate.weights}, {buffer: candidate.bias},
+                task.inputs[3].resource, {buffer: uniform}
+              ]);
+              task.spec.groups = dispatch(candidate.strips, candidate, inputShape.width, end - start);
+            }
+            patchedStrips.add(layered);
+            return layered;
+          };
+          executor.prepareLayered = (...args) => {
+            const workspace = originalPrepare(...args);
+            return workspace instanceof Promise ? workspace.then(patch) : patch(workspace);
+          };
+        }
         const mapped = device.createBuffer({size:pixels*16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
-        const read = async (net) => {
-          const {data} = await execute(net);
+        const read = async (net, whole) => {
+          const {data} = await execute(net, whole);
           const encoder = device.createCommandEncoder();
           encoder.copyBufferToBuffer(data,0,mapped,0,pixels*16);
           device.queue.submit([encoder.finish()]);
@@ -191,11 +291,20 @@ try {
           mapped.unmap();
           return result;
         };
+        const nets={before,after};
+        const executionLayout = (net) => {
+          const {tileColumns, tileRows, tileCount} = net.getRuntimeInfo().lastExecution;
+          const band = net._nativeExecutor._layered?.plan.band;
+          return {path: band ? 'strips' : 'tiles', tileColumns, tileRows, tileCount, band};
+        };
+        for(let i=0;i<warmup && !verifyOnly;i++) for(const net of Object.values(nets)) await execute(net);
         const beforeOutput = await read(before), afterOutput = await read(after);
-        const fp32 = await makeNet('fp32');
-        const reference = await read(fp32);
+        const accuracyLayouts = {before: executionLayout(before), after: executionLayout(after)};
+        const fp32 = await makeNet('fp32', true);
+        const reference = await read(fp32, true);
         fp32.dispose();
         mapped.destroy();
+        if (errors.length) throw new Error(errors.join('\n'));
         const compare = (actual) => {
           let sum=0, max=0, maxRelative=0, nonFinite=0, alphaMismatches=0;
           for (let i=0;i<reference.length;i++) {
@@ -213,19 +322,18 @@ try {
           throw new Error(JSON.stringify(accuracy));
         }
         const blocks=[];
-        const nets={before,after};
-        for(let i=0;i<warmup && !verifyOnly;i++) for(const net of Object.values(nets)) await execute(net);
         if(!verifyOnly) for(const [round,order] of [['before','after','after','before'],['after','before','before','after']].entries()){
           for(const name of order){
             const net=nets[name];
             for(let i=0;i<blockWarmup;i++)await execute(net);
-            const samples=[];
+            const samples=[], layouts=[];
             for(let i=0;i<runs;i++){
               const start=performance.now();
               await execute(net);
               samples.push(performance.now()-start);
+              layouts.push(executionLayout(net));
             }
-            blocks.push({round,name,samples,profiles:[]});
+            blocks.push({round,name,samples,layouts,profiles:[],profileLayouts:[]});
           }
         }
         // Run separate timestamp samples in the same balanced order, after wall time has been collected.
@@ -234,17 +342,19 @@ try {
           if(!net.profileNextExecution())throw new Error('Expected GPU timestamp support');
           await execute(net);
           const profile=await net.getLastExecutionProfile();
-          if(!profile || profile.layers.length !== ex.plan.plannedNodes.length || profile.layers.some(({durationMs})=>!Number.isFinite(durationMs)||durationMs<0)) throw new Error('Invalid timestamps');
+          if(!profile || profile.layers.length !== plan.plannedNodes.length || profile.layers.some(({durationMs})=>!Number.isFinite(durationMs)||durationMs<0)) throw new Error('Invalid timestamps');
           block.profiles.push(Object.fromEntries(profile.layers.map(({id,durationMs})=>[id,durationMs])));
+          block.profileLayouts.push(executionLayout(net));
         }
         for(const net of Object.values(nets)) net.dispose();
         inputs.forEach(({data})=>data.destroy());
-        [...weights,...uniforms].forEach((buffer)=>buffer.destroy());
+        weights.forEach((buffer)=>buffer.destroy());
         device.destroy();
         if(errors.length)throw new Error(errors.join('\n'));
-        return {width,height,adapter:{vendor,architecture,description},hdr,aux,layers,blocks,accuracy,
+        return {width,height,adapter:{vendor,architecture,description,deviceID,isFallbackAdapter},limits,hdr,aux,layers,blocks,accuracy,accuracyLayouts,
           transformedWeightsBytes:weights.reduce((sum,buffer)=>sum+buffer.size,0)};
-      },{model,width,height,runs,warmup:report.warmup,blockWarmup:report.blockWarmup,settings,verifyOnly:options['verify-only']});
+      },{model,width,height,runs,warmup:report.warmup,blockWarmup:report.blockWarmup,settings,verifyOnly:options['verify-only'],
+        requiredVendor:options['require-vendor'],layout:options.layout,selectedLayers:layerPlan?.[`${model}:${size}`]});
       await assertLease();
       report.cases.push({model,size,...result});
       await writeFile(options.output,JSON.stringify(report,null,2)+'\n');

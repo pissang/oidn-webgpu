@@ -145,6 +145,7 @@ Browser scripts drive headless Chrome through `playwright-core`. All of them hon
 | --- | --- |
 | `npm run benchmark -- --width 512 --height 512 --runs 5` | Current WGSL runtime (FP32/FP16) vs. the nearest ancestor commit that still used TensorFlow.js, built in a temporary worktree. Writes `benchmarks/results/latest.{json,md}`. `--help` lists options (`--baseline`, `--kernels`, `--weights`, ...). |
 | `node benchmarks/small-layer-profile.mjs` | Per-layer GPU time and effective TFLOPS for the default Small FP16 path at 360p, 720p and 1080p, one tile per image. Requires `shader-f16`, `subgroups` and `timestamp-query`. Writes `benchmarks/results/small-layer-profile.json`. |
+| `node benchmarks/winograd-probe.mjs` | Compare Winograd to FP16 auto kernels with alternating end-to-end and per-layer timing, plus error against FP32. Supports whole-image and default tiling. See [Winograd verification on NVIDIA](#winograd-verification-on-nvidia). |
 | `node benchmarks/native-compare.mjs` | Native network vs. browser on the same input; expects bit-identical output for the same kernel and precision. Needs the native crate built. |
 | `node benchmarks/native-denoise-compare.mjs --denoise <denoise binary>` | Native C API end to end vs. browser on `examples/test`. `--denoise` is the compiled `native/examples/denoise.c`; needs `npm run build:lib` and `npm run native:build`. |
 | `node benchmarks/subgroup-matrix.mjs` | Probes `chromium-experimental-subgroup-matrix` configurations and peak throughput. |
@@ -170,6 +171,28 @@ OIDN_LIBRARY=/absolute/path/to/libOpenImageDenoise.dylib node benchmarks/mac-per
 ```
 
 When one case is slower in every column, OIDN Metal included, remeasure only that case, for example `--models large --sizes 720p`.
+
+### Winograd verification on NVIDIA
+
+Run from the repository root on Windows with NVIDIA, Chrome and Node.js 22 or newer. The probe screens all five Standard weights and Large at 360p, 540p, 720p and 1080p. The vendor guard checks the actual WebGPU adapter. Record the GPU model, driver, Chrome version and graphics backend from `chrome://gpu` alongside the report.
+
+```powershell
+npm ci
+npm run build
+node benchmarks/winograd-probe.mjs --require-vendor nvidia --tiles 8 --runs 21 --layout whole --output benchmarks/results/nvidia-wg-whole.json
+```
+
+Save the matching Apple M4 Max FP32-coefficient whole-image report as `benchmarks/results/m4-wg-whole.json`. Generate the candidate layer plan and rerun the selected combination with the normal layout for each size.
+
+```powershell
+node benchmarks/winograd-screen.mjs benchmarks/results/m4-wg-whole.json benchmarks/results/nvidia-wg-whole.json --output benchmarks/results/winograd-layers.json
+node benchmarks/winograd-probe.mjs --require-vendor nvidia --tiles 8 --runs 21 --layout default --layer-plan benchmarks/results/winograd-layers.json --output benchmarks/results/nvidia-wg-selected.json
+node benchmarks/winograd-screen.mjs --check --per-layer benchmarks/results/nvidia-wg-selected.json
+```
+
+Screen by weight, measured image size and convolution. A layer must improve in both ABBA and BAAB on both adapters. Its median improvement must also clear 5% and the spread of the four baseline block medians. Keep the existing kernels for 32→32, 64→32, `dec_conv0`, upsample/concat convolutions, and cases outside the measured plan. To extend coverage, include the added sizes in both whole-image reports and the default-layout run.
+
+Before using a selected plan by default, check end-to-end P50 and P95 in the normal layout, including any row-strip execution. For a plan shared by NVIDIA and Apple, also run the selected default-layout comparison on M4 Max with `--require-vendor apple`. Repeat a pair when the difference is within baseline variation. Compare per-layer GPU medians at matching layouts and remove any selected layer that slows down. Check that `avgerror` decreases against FP32, and review maximum absolute error, non-finite values and alpha differences. Keep the benchmark reports together so each ratio can be traced to its own run.
 
 ### Native Metal interoperability checks
 

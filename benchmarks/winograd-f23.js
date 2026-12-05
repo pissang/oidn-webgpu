@@ -51,12 +51,15 @@ function inputTransform() {
   return array<vec4f, 16>(${row.join(', ')});`;
 }
 
-export function createWinogradShader({ inputChannels, outputChannels, outputFP32, relu, pool, tiles, chunkBlocks, outputPerGroup, mixed = false }) {
+export function createWinogradShader({ inputChannels, outputChannels, outputFP32, relu, pool, tiles, chunkBlocks, outputPerGroup, mixed = false, strips = false }) {
   const input = roundChannels(inputChannels), inBlocks = input / 4, outBlocks = roundChannels(outputChannels) / 4;
   const workgroup = Math.min(outputPerGroup, outBlocks);
   const storage = outputFP32 ? 'vec4f' : 'vec4<f16>';
   const coefficientType = mixed ? 'vec4<f16>' : 'vec4f';
   const round = relu ? 'max(value, vec4f(0))' : 'value';
+  const scale = pool ? 2 : 1;
+  const outputTileRow = strips ? 'params.firstRow + group.y' + (pool ? '' : ' * 2u') : pool ? 'group.y' : 'group.y * 2u';
+  const inputTileRow = pool ? 'outputTileRow * 2u' : 'outputTileRow';
   const ts = Array.from({ length: tiles }, (_, t) => t);
   const sums = ts.map(t => `var sum${t} = vec4f(0);`).join('\n  ');
   const mul = ts.map(t => {
@@ -78,9 +81,9 @@ export function createWinogradShader({ inputChannels, outputChannels, outputFP32
     `let m1${x} = ${phase(1, x)} - ${phase(2, x)} - ${phase(3, x)};`
   ]).join('\n  ');
   const pooling = pool ? `
-  storeOutput(vec2u(tileX, group.y), outputBlock, max(max(v00, v01), max(v10, v11)));
+  storeOutput(vec2u(tileX, outputTileRow), outputBlock, max(max(v00, v01), max(v10, v11)));
 ` : `
-  let pixel = vec2u(tileX * 2u, group.y * 2u);
+  let pixel = vec2u(tileX * 2u, outputTileRow);
   storeOutput(pixel, outputBlock, v00);
   storeOutput(pixel + vec2u(1, 0), outputBlock, v01);
   storeOutput(pixel + vec2u(0, 1), outputBlock, v10);
@@ -95,8 +98,14 @@ struct Params {
   inputHeight: u32,
   outputWidth: u32,
   outputHeight: u32,
+  ${strips ? `firstRow: u32,
+  endRow: u32,
+  inputOrigin: u32,
+  inputRing: u32,
+  outputOrigin: u32,
+  outputRing: u32,` : ''}
 }
-@group(0) @binding(0) var<storage, read> data: array<vec4<f16>>;
+@group(0) @binding(0) var<storage, ${strips ? 'read_write' : 'read'}> data: array<vec4<f16>>;
 @group(0) @binding(1) var<storage, read> filters: array<${coefficientType}>;
 @group(0) @binding(2) var<storage, read> biases: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> output: array<${storage}>;
@@ -108,7 +117,11 @@ fn loadInput(xy: vec2i, block: u32) -> vec4f {
   if (any(xy < vec2i(0)) || xy.x >= i32(params.inputWidth) || xy.y >= i32(params.inputHeight)) {
     return vec4f(0);
   }
-  return vec4f(data[(u32(xy.y) * params.inputWidth + u32(xy.x)) * ${inBlocks}u + block]);
+  ${strips ? `// The second output of the last 2x2 tile may be outside this job's range.
+  if (xy.y < i32(params.firstRow) * ${scale} - 1 || xy.y > i32(params.endRow) * ${scale}) { return vec4f(0); }
+  var row = u32(xy.y) - params.inputOrigin;
+  if (params.inputRing != 0u) { row = u32(xy.y) % params.inputRing; }` : 'let row = u32(xy.y);'}
+  return vec4f(data[(row * params.inputWidth + u32(xy.x)) * ${inBlocks}u + block]);
 }
 
 fn transformInput(origin: vec2i, inputBlock: u32) -> array<vec4f, 16> {
@@ -116,8 +129,10 @@ fn transformInput(origin: vec2i, inputBlock: u32) -> array<vec4f, 16> {
 }
 
 fn storeOutput(xy: vec2u, block: u32, value: vec4f) {
-  if (xy.x < params.outputWidth && xy.y < params.outputHeight) {
-    output[(xy.y * params.outputWidth + xy.x) * ${outBlocks}u + block] = ${storage}(${round});
+  if (xy.x < params.outputWidth && xy.y < ${strips ? 'params.endRow' : 'params.outputHeight'}) {
+    ${strips ? `var row = xy.y - params.outputOrigin;
+    if (params.outputRing != 0u) { row = xy.y % params.outputRing; }` : 'let row = xy.y;'}
+    output[(row * params.outputWidth + xy.x) * ${outBlocks}u + block] = ${storage}(${round});
   }
 }
 
@@ -127,13 +142,14 @@ fn main(@builtin(local_invocation_id) local: vec3u, @builtin(workgroup_id) group
   let coeff = local.y;
   let outputBlock = group.z * ${workgroup}u + outLane;
   let tile0 = group.x * ${tiles}u;
+  let outputTileRow = ${outputTileRow};
   let linear = coeff * ${workgroup}u + outLane;
   ${sums}
   for (var base = 0u; base < ${inBlocks}u; base += ${chunkBlocks}u) {
     for (var i = linear; i < ${tiles * chunkBlocks}u; i += ${workgroup * 16}u) {
       let tileIndex = i / ${chunkBlocks}u;
       let inputBlock = base + i % ${chunkBlocks}u;
-      let origin = vec2i(vec2u((tile0 + tileIndex) * 2u, group.y * 2u)) - vec2i(1);
+      let origin = vec2i(vec2u((tile0 + tileIndex) * 2u, ${inputTileRow})) - vec2i(1);
       var tile: array<vec4f, 16>;
       if (inputBlock < ${inBlocks}u) { tile = transformInput(origin, inputBlock); }
       for (var coefficient = 0u; coefficient < 16u; coefficient++) {
