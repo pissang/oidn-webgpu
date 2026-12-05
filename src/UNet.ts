@@ -102,6 +102,7 @@ class UNet {
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
   private _layeredMinPixels?: number;
+  private _layeredFallback?: { key: string; budget: number };
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   private _automaticTilePreparation?: Promise<unknown>;
   private _layeredInUse = false;
@@ -981,19 +982,29 @@ class UNet {
         let candidate = selectCandidate();
         const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;
         if (!this._layeredInUse && layeredKernels && width * height >= (this._layeredMinPixels ?? Infinity)) {
-          const tileShapes = tileInputShapes(candidate ?? fallbackPlan);
-          const footprints = tileShapes.map((shape) => executor.tileFootprint(shape.width, shape.height));
-          if (footprints.every((value) => value !== undefined)) {
-            const fallbackBytes = Math.max(80, width * height * 16) + weightBytes + 16 * 1024 +
-              footprints.reduce((sum, footprint) => sum + footprint!.bytes, 0);
-            const layered = await prepare(executor.prepareLayered(
-              width, height, layeredBudget(fallbackBytes), hdr, this._hdrTransfer,
+          const nextPlan = candidate ?? fallbackPlan;
+          const key = `${width}x${height}/${nextPlan.columns}x${nextPlan.rows}`;
+          let fallback = this._layeredFallback;
+          if (fallback?.key !== key) {
+            const footprints = tileInputShapes(nextPlan).map(({ width, height }) => executor.tileFootprint(width, height));
+            if (footprints.every((footprint) => footprint !== undefined)) {
+              const bytes = Math.max(80, width * height * 16) + weightBytes + 16 * 1024 +
+                footprints.reduce((sum, footprint) => sum + footprint!.bytes, 0);
+              fallback = this._layeredFallback = { key, budget: layeredBudget(bytes) };
+            } else {
+              fallback = undefined;
+            }
+          }
+          if (fallback) {
+            const preparation = executor.prepareLayered(
+              width, height, fallback.budget, hdr, this._hdrTransfer,
               () => state === 'active',
               () => {
                 this._dataProcessGPU?.dispose();
                 this._dataProcessGPU = undefined;
               }
-            ));
+            );
+            const layered = preparation instanceof Promise ? await prepare(preparation) : preparation;
             if (state !== 'active') return;
             if (layered) {
               await runLayered(layered);

@@ -185,7 +185,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
   }
 
   /** @internal Prepares the browser's row-ranged graph before any dispatch. */
-  async prepareLayered(
+  prepareLayered(
     width: number,
     height: number,
     budget: number,
@@ -217,6 +217,24 @@ export class NativeUNetExecutor extends NativeUNetCore {
       this._layeredMiss = { width, height, budget, band: bandOverride };
       return undefined;
     }
+    return this._allocateLayered(image, width, height, budget, hdr, transfer, isActive, releaseTileOutput, bandOverride);
+  }
+
+  private async _allocateLayered(
+    image: ReturnType<typeof planModelExecution>,
+    width: number,
+    height: number,
+    budget: number,
+    hdr: boolean,
+    transfer: HDRTransfer,
+    isActive: () => boolean,
+    releaseTileOutput: () => void,
+    bandOverride?: number
+  ) {
+    const device = this._device as unknown as GPUDevice;
+    const { limits } = device;
+    const stride = LayeredExecution.uniformStride(limits);
+    const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
     let rejected = this._layeredRejected;
     if (rejected?.width !== width || rejected.height !== height) {
       rejected = this._layeredRejected = { width, height, bands: new Set() };
@@ -229,7 +247,9 @@ export class NativeUNetExecutor extends NativeUNetCore {
       const layout = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment);
       if (!layout) return undefined;
       const plan = splitLayeredDispatches(layout, forceMiddleRows);
-      if (total(plan) > budget || plan.arenaBytes > limits.maxBufferSize ||
+      const peak = weightBytes + plan.arenaBytes + plan.outputBytes +
+        Math.max(LAYERED_PARAM_ALLOWANCE, stride * plan.jobs.length);
+      if (peak > budget || plan.arenaBytes > limits.maxBufferSize ||
           plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
           stride * plan.jobs.length > limits.maxBufferSize) continue;
 
