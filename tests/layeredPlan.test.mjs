@@ -21,14 +21,14 @@ function imagePlan(width, height, large = false) {
 }
 
 for (const [reason, width, height, bufferMiB, bindingMiB] of [
-  ['the 448 MiB library budget', 3840, 2160, 1024, 1024],
+  ['the 448 MiB library budget', 2704, 1512, 1024, 1024],
   ['the device buffer size', 2560, 1440, 256, 128],
   ['the device storage binding size', 2560, 1440, 1024, 80]
 ]) {
   test(`leaves execution to the tile path when row strips exceed ${reason}`, async () => {
     const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
       _model: model(true),
-      _packedConvs: new Map(),
+      _packedConvs: new Map([['test', { weights: { size: 8 * mib }, bias: { size: 16 } }]]),
       _device: { limits: {
         maxBufferSize: bufferMiB * mib,
         maxStorageBufferBindingSize: bindingMiB * mib,
