@@ -7,6 +7,7 @@ type FastModel = 'small' | 'standard' | 'large';
 interface TileRule {
   layer: string;
   minPixels: number;
+  maxPixels: number;
 }
 
 interface StripRule extends TileRule {
@@ -33,28 +34,30 @@ const largeTiles = [
   'dec_conv2b', 'dec_conv1b', 'dec_conv1c'
 ];
 
-const tileRules = (layers: readonly string[], minPixels: number) => layers.map((layer) => ({ layer, minPixels }));
+const tileRules = (layers: readonly string[], minPixels: number, maxPixels: number) =>
+  layers.map((layer) => ({ layer, minPixels, maxPixels }));
 
 // A minimum requires a win at that area and at every larger measured area
 // for the same execution path. Strip measurements also set a band minimum.
 const fastLayers: Record<FastModel, FastWinogradTable> = {
   small: {
-    tiles: tileRules(smallTiles, 640 * 368),
-    strips: smallStrips.map((layer) => ({ layer, minPixels: 1920 * 1088, minBand: 256 }))
+    tiles: tileRules(smallTiles, 640 * 368, 1920 * 1088),
+    strips: tileRules(smallStrips, 1920 * 1088, 2000 * 1104).map((rule) => ({ ...rule, minBand: 256 }))
   },
   standard: {
-    tiles: tileRules(standardTiles, 1280 * 720),
+    tiles: tileRules(standardTiles, 1280 * 720, 2000 * 1104),
     strips: []
   },
   large: {
-    tiles: tileRules(largeTiles, 1280 * 720),
+    tiles: tileRules(largeTiles, 1280 * 720, 2000 * 1104),
     strips: []
   }
 };
 
 export function selectFastWinogradLayers(table: FastWinogradTable, pixels: number, band?: number) {
-  if (band === undefined) return table.tiles.filter((rule) => pixels >= rule.minPixels).map(({ layer }) => layer);
-  return table.strips.filter((rule) => pixels >= rule.minPixels && band >= rule.minBand).map(({ layer }) => layer);
+  const inRange = (rule: TileRule) => pixels >= rule.minPixels && pixels <= rule.maxPixels;
+  if (band === undefined) return table.tiles.filter(inRange).map(({ layer }) => layer);
+  return table.strips.filter((rule) => inRange(rule) && band >= rule.minBand).map(({ layer }) => layer);
 }
 
 export function fastWinogradTable(model: ValidatedUNetModel, vendor: string | undefined) {

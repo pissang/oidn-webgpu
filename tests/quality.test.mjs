@@ -15,6 +15,8 @@ test('fast Winograd matches the verified vendor and model and checks tile and st
   const table = fastWinogradTable(model, 'apple');
   assert.deepEqual(selectFastWinogradLayers(table, 640 * 368 - 1), []);
   assert.ok(selectFastWinogradLayers(table, 640 * 368).includes('enc_conv1'));
+  assert.ok(selectFastWinogradLayers(table, 1920 * 1088).includes('enc_conv1'));
+  assert.deepEqual(selectFastWinogradLayers(table, 1920 * 1088 + 1), []);
   assert.deepEqual(selectFastWinogradLayers(table, 1376 * 768), selectFastWinogradLayers(table, 640 * 368));
   assert.ok(selectFastWinogradLayers(table, 1920 * 1088, 256).includes('enc_conv0'));
   assert.equal(selectFastWinogradLayers(table, 1936 * 1088, 256).includes('dec_conv0'), false);
@@ -22,6 +24,7 @@ test('fast Winograd matches the verified vendor and model and checks tile and st
   assert.deepEqual(selectFastWinogradLayers(table, 1936 * 1088, 128), []);
   assert.deepEqual(selectFastWinogradLayers(table, 2000 * 1104, 256), selectFastWinogradLayers(table, 1920 * 1088, 256));
   assert.deepEqual(selectFastWinogradLayers(table, 2000 * 1104, 512), selectFastWinogradLayers(table, 1920 * 1088, 256));
+  assert.deepEqual(selectFastWinogradLayers(table, 2000 * 1104 + 1, 256), []);
   assert.equal(fastWinogradTable(model, 'nvidia'), undefined);
   assert.equal(fastWinogradTable(model, undefined), undefined);
   const customChannels = new Map(model.convChannels);
@@ -36,5 +39,6 @@ test('Standard tile thresholds exclude layers that did not pass at larger measur
   assert.ok(layers.includes('enc_conv2'));
   assert.equal(layers.includes('enc_conv1'), false);
   assert.deepEqual(selectFastWinogradLayers(table, 2000 * 1104), layers);
+  assert.deepEqual(selectFastWinogradLayers(table, 2000 * 1104 + 1), []);
   assert.deepEqual(selectFastWinogradLayers(table, 2000 * 1104, 256), []);
 });
