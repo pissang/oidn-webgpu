@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { planModelExecution } from '../lib/graphOptimizer.js';
-import { layeredBudget, planLayeredImage } from '../lib/layeredPlan.js';
+import { layeredBudget, planLayeredImage, splitLayeredDispatches } from '../lib/layeredPlan.js';
+import { LayeredPacing } from '../lib/layeredPacing.js';
 import { validateUNetModel } from '../lib/modelSpec.js';
 import { parseTZA } from '../lib/tza.js';
 
@@ -18,6 +19,16 @@ function imagePlan(width, height) {
 test('uses the larger of the fixed and relative workspace budgets', () => {
   assert.equal(layeredBudget(142 * mib), 256 * mib);
   assert.equal(layeredBudget(224 * mib), 280 * mib);
+});
+
+test('pacing learns each stage and keeps headroom before growing a batch', () => {
+  const pacing = new LayeredPacing();
+  const jobs = Array.from({ length: 12 }, (_, index) => ({ stage: Number(index >= 6), work: 2e9 }));
+  const cold = pacing.next(jobs, 0, 16);
+  assert.equal(cold.end, 6);
+  for (let i = 0; i < 8; i++) pacing.observe(cold, 6);
+  assert.equal(pacing.next(jobs, 0, 16).end, 9);
+  assert.equal(pacing.next(jobs, 6, 16).end, 12);
 });
 
 test('covers padded and odd row windows without overlapping active arena bindings', () => {
@@ -49,4 +60,13 @@ test('covers padded and odd row windows without overlapping active arena binding
   }
   assert.ok(produced.size > 0);
   for (const [id, end] of produced) assert.equal(end, plan.image.valueShapes.get(id).height);
+
+  const split = splitLayeredDispatches(plan, true);
+  for (const job of plan.jobs.filter(({ stage, node }) => stage === 2 && node)) {
+    const parts = split.jobs.filter(({ node }) => node === job.node);
+    assert.ok(parts.length > 1);
+    assert.equal(parts[0].rows.start, job.rows.start);
+    assert.equal(parts.at(-1).rows.end, job.rows.end);
+    assert.deepEqual(parts.map(({ rows }) => rows.start), [job.rows.start, ...parts.slice(0,-1).map(({ rows }) => rows.end)]);
+  }
 });

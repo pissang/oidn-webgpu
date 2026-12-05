@@ -1,7 +1,8 @@
 import type { ExecutableModelNode, ModelValueShape } from './graphOptimizer.js';
-import { layerInputs, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
+import { layeredWork, layerInputs, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
+import { LayeredPacing } from './layeredPacing.js';
 import { arenaKernel, createRowKernel, type RowKernel } from './layeredShaders.js';
-import type { NativePipelineSpec } from './nativeUNetCore.js';
+import type { NativePipelineSpec, NativeUNetExecutionProfile } from './nativeUNetCore.js';
 import { createLayeredOutputShader, createPackedInputShader, type HDRTransfer } from './process.js';
 import type { OIDNResourceTracker } from './resourceTracker.js';
 
@@ -25,6 +26,60 @@ interface JobSpec {
 const blocks = (shape: ModelValueShape) => Math.ceil(shape.channels / 4);
 const groups2D = (width: number, height: number): Dispatch => [Math.ceil(width / 8), Math.ceil(height / 8), 1];
 
+class LayeredProfile {
+  private readonly _queries: GPUQuerySet;
+  private readonly _resolve: GPUBuffer;
+  private readonly _readback: GPUBuffer;
+  private readonly _indices = new Map<number, { index: number; id: string }>();
+
+  constructor(device: GPUDevice, private readonly _resources: OIDNResourceTracker, jobs: readonly LayeredJob[]) {
+    for (const [jobIndex, job] of jobs.entries()) {
+      const node = job.node?.node;
+      if (!node) continue;
+      const id = node.op === 'fusedConvReluMaxPool2d' ? `${node.conv.id}+${node.id}` : node.id;
+      this._indices.set(jobIndex, { index: this._indices.size * 2, id });
+    }
+    const count = this._indices.size * 2;
+    this._queries = _resources.track('gpu-query-set', device.createQuerySet({ type: 'timestamp', count }));
+    this._resolve = _resources.track('gpu-buffer', device.createBuffer({
+      size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
+    }));
+    this._readback = _resources.track('gpu-buffer', device.createBuffer({
+      size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    }));
+  }
+
+  writes(jobIndex: number): GPUComputePassTimestampWrites | undefined {
+    const mark = this._indices.get(jobIndex);
+    if (mark) return { querySet: this._queries, beginningOfPassWriteIndex: mark.index, endOfPassWriteIndex: mark.index + 1 };
+    return undefined;
+  }
+
+  resolve(encoder: GPUCommandEncoder) {
+    encoder.resolveQuerySet(this._queries, 0, this._indices.size * 2, this._resolve, 0);
+    encoder.copyBufferToBuffer(this._resolve, 0, this._readback, 0, this._readback.size);
+  }
+
+  async read(): Promise<NativeUNetExecutionProfile> {
+    await this._readback.mapAsync(GPUMapMode.READ);
+    const timestamps = new BigUint64Array(this._readback.getMappedRange());
+    const times = new Map<string, number>();
+    for (const { index, id } of this._indices.values()) {
+      const duration = Number(timestamps[index + 1] - timestamps[index]) / 1e6;
+      times.set(id, (times.get(id) ?? 0) + duration);
+    }
+    const layers = [...times].map(([id, durationMs]) => ({ id, durationMs }));
+    return { totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers };
+  }
+
+  dispose() {
+    if (this._readback.mapState === 'mapped') this._readback.unmap();
+    this._resources.release('gpu-query-set', this._queries, () => this._queries.destroy());
+    this._resources.release('gpu-buffer', this._resolve, () => this._resolve.destroy());
+    this._resources.release('gpu-buffer', this._readback, () => this._readback.destroy());
+  }
+}
+
 function rowGroups(kernel: RowKernel, base: Dispatch, job: LayeredJob, shape: ModelValueShape): Dispatch {
   const { start, end } = job.rows;
   const height = end - start;
@@ -46,7 +101,10 @@ export class LayeredExecution {
   private readonly _jobs: { spec: JobSpec; pipeline: GPUComputePipeline; inputs: GPUBindGroupEntry[]; group?: GPUBindGroup }[];
   private readonly _arena: GPUBuffer;
   private readonly _params: GPUBuffer;
+  private readonly _pacing = new LayeredPacing();
+  private readonly _work: { stage: number; work: number }[];
   private _lastBindings?: readonly GPUBuffer[];
+  private _disposed = false;
 
   static describe(
     plan: LayeredPlan,
@@ -128,6 +186,7 @@ export class LayeredExecution {
     jobs: JobSpec[],
     pipelines: Map<string, GPUComputePipeline>
   ) {
+    this._work = plan.jobs.map((job) => ({ stage: job.stage, work: layeredWork(plan, job) }));
     this._arena = _resources.track('gpu-buffer',
       _device.createBuffer({ label: 'oidn/rows/activations', size: plan.arenaBytes, usage: GPUBufferUsage.STORAGE }));
     const stride = LayeredExecution.uniformStride(_device.limits);
@@ -169,8 +228,20 @@ export class LayeredExecution {
     return this._device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
   }
 
-  /** Encodes the layered graph into one queue submission. */
-  submit(inputs: readonly GPUBuffer[]) {
+  createProfile() {
+    return new LayeredProfile(this._device, this._resources, this.plan.jobs);
+  }
+
+  nextBatch(first: number, targetMs: number) {
+    return this._pacing.next(this._work, first, targetMs);
+  }
+
+  observeBatch(batch: ReturnType<LayeredPacing['next']>, durationMs: number) {
+    this._pacing.observe(batch, durationMs);
+  }
+
+  submit(inputs: readonly GPUBuffer[], first: number, end: number, copyInput: boolean, profile?: LayeredProfile) {
+    if (this._disposed) throw new Error('Layered OIDN workspace is disposed');
     if (!this._lastBindings || inputs.some((buffer, index) => this._lastBindings![index] !== buffer)) {
       for (const job of this._jobs) {
         if (job.spec.job.kind === 'network') continue;
@@ -183,18 +254,22 @@ export class LayeredExecution {
     }
 
     const encoder = this._device.createCommandEncoder({ label: 'oidn/rows' });
-    for (const { spec, pipeline, group } of this._jobs) {
+    if (copyInput) encoder.copyBufferToBuffer(inputs[0], 0, this.output, 0, this.width * this.height * 16);
+    for (let index = first; index < end; index++) {
+      const { spec, pipeline, group } = this._jobs[index];
       const label = spec.job.node?.node.id ?? spec.job.kind;
-      const pass = encoder.beginComputePass({ label: `oidn/rows/${label}` });
+      const pass = encoder.beginComputePass({ label: `oidn/rows/${label}`, timestampWrites: profile?.writes(index) });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group!);
       pass.dispatchWorkgroups(...spec.groups);
       pass.end();
     }
+    if (end === this._jobs.length) profile?.resolve(encoder);
     this._device.queue.submit([encoder.finish()]);
   }
 
   dispose() {
+    this._disposed = true;
     for (const buffer of [this._params, this._arena, this.output]) {
       this._resources.release('gpu-buffer', buffer, () => buffer.destroy());
     }

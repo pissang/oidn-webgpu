@@ -102,6 +102,7 @@ class UNet {
   private _preferLargerGPUTiles = false;
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   private _automaticTilePreparation?: Promise<unknown>;
+  private _layeredInUse = false;
   private _lastExecution?: UNetExecutionStats;
   private _profileNextImage = false;
   private _lastImageProfile?: NativeUNetExecutionProfile;
@@ -242,7 +243,7 @@ class UNet {
     const shapes = tileInputShapes(plan);
     const pending = this._automaticTilePreparation;
     if (pending) await pending.catch(() => undefined);
-    const retired = this._nativeExecutor?.retireLayered?.();
+    const retired = this._layeredInUse ? undefined : this._nativeExecutor?.retireLayered?.();
     if (retired) await retired;
     await this._webNNExecutor?.prewarm(shapes);
     this._nativeExecutor?.prewarm(shapes);
@@ -702,6 +703,7 @@ class UNet {
     let state: ExecutionState = 'active';
     let scheduledTimer: ReturnType<typeof setTimeout> | undefined;
     let scheduledAnimationFrame: number | undefined;
+    let resumeLayered: (() => void) | undefined;
     let unregisterDeviceLoss = () => false;
 
     const now = () =>
@@ -723,6 +725,8 @@ class UNet {
         cancelAnimationFrame(scheduledAnimationFrame);
         scheduledAnimationFrame = undefined;
       }
+      resumeLayered?.();
+      resumeLayered = undefined;
     };
     const reportCallbackFailure = (reason: unknown) => {
       // An error callback is the terminal observer and cannot report its own
@@ -886,23 +890,63 @@ class UNet {
     };
 
     const runLayered = async (layered: LayeredExecution) => {
-      const start = now();
-      layered.submit([color.data, albedo?.data, normal?.data].filter(
+      const inputBuffers = [color.data, albedo?.data, normal?.data].filter(
         (buffer): buffer is GPUBuffer => buffer instanceof GPUBuffer
-      ));
-      const gpuDone = this._device.queue.onSubmittedWorkDone().then(now);
-      void gpuDone.catch(() => undefined);
+      );
+      this._layeredInUse = true;
       const output = { data: layered.output, width, height };
-      if (progress) await progress(output as any, undefined, new Tile(0, 0, width, height), 0, 1);
-      const tileTime = await gpuDone - start;
-      if (state !== 'active') return;
-      this._lastExecution = {
-        width, height, tileCount: 1, tileColumns: 1, tileRows: 1, tileOverlap: 0,
-        inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1,
-        durationMs: now() - executionStartTime,
-        tileTimeMs: { min: tileTime, median: tileTime, mean: tileTime, max: tileTime }
-      };
-      unregisterDeviceLoss();
+      let profile: ReturnType<LayeredExecution['createProfile']> | undefined;
+      try {
+        if (profileImage) profile = layered.createProfile();
+        const jobs = layered.plan.jobs;
+        const stripeCount = jobs.filter(({ kind }) => kind === 'output').length;
+        let stripe = 0;
+        for (let first = 0; first < jobs.length;) {
+          if (state !== 'active') return;
+          const batch = layered.nextBatch(first, this._dynamicTileController.targetTileTimeMs);
+          const start = now();
+          layered.submit(inputBuffers, first, batch.end, first === 0 && !!progress, profile);
+          const gpuDone = this._device.queue.onSubmittedWorkDone().then(now);
+          void gpuDone.catch(() => undefined);
+          if (progress) for (const job of jobs.slice(first, batch.end)) {
+            if (state !== 'active') return;
+            if (job.kind !== 'output') continue;
+            const { start, end } = job.rows;
+            await progress(output as any, undefined, new Tile(0, start, width, end - start), stripe++, stripeCount);
+          }
+          const duration = await gpuDone - start;
+          tileTimesMs.push(duration);
+          if (!profileImage && state === 'active') layered.observeBatch(batch, duration);
+          first = batch.end;
+          if (first < jobs.length && state === 'active') {
+            await new Promise<void>((resolve) => {
+              resumeLayered = resolve;
+              scheduleNextTile(() => {
+                resumeLayered = undefined;
+                resolve();
+              });
+            });
+          }
+        }
+        if (state !== 'active') return;
+        if (profile) this._lastImageProfile = await profile.read();
+        if (state !== 'active') return;
+        const times = tileTimesMs.toSorted((a, b) => a - b);
+        const middle = Math.floor(times.length / 2);
+        this._lastExecution = {
+          width, height, tileCount: stripeCount, tileColumns: 1, tileRows: stripeCount, tileOverlap: 0,
+          inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1,
+          durationMs: now() - executionStartTime,
+          tileTimeMs: {
+            min: times[0], median: times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
+            mean: times.reduce((sum, value) => sum + value, 0) / times.length, max: times.at(-1)!
+          }
+        };
+        unregisterDeviceLoss();
+      } finally {
+        profile?.dispose();
+        this._layeredInUse = false;
+      }
       await done(output as any);
       if (state === 'active') state = 'settled';
     };
@@ -928,7 +972,7 @@ class UNet {
         const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
           (w, h) => executor.tileFootprint(w, h));
         let candidate = selectCandidate();
-        if (!profileImage && executor.subgroupsAvailable && width * height >= 1280 * 720) {
+        if (!this._layeredInUse && executor.subgroupsAvailable && width * height >= 1920 * 1080) {
           const tileShapes = tileInputShapes(candidate ?? fallbackPlan);
           const footprints = tileShapes.map((shape) => executor.tileFootprint(shape.width, shape.height));
           if (footprints.every((value) => value !== undefined)) {
@@ -949,7 +993,7 @@ class UNet {
             }
           }
         }
-        const retired = executor.retireLayered?.();
+        const retired = this._layeredInUse ? undefined : executor.retireLayered?.();
         if (retired) await prepare(retired);
         if (state !== 'active') return;
         while (candidate) {
@@ -969,7 +1013,7 @@ class UNet {
           candidate = selectCandidate();
         }
       } else {
-        const retired = executor?.retireLayered?.();
+        const retired = this._layeredInUse ? undefined : executor?.retireLayered?.();
         if (retired) await prepare(retired);
       }
       await executeTile(0);

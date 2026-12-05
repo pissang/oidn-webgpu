@@ -43,6 +43,44 @@ export interface LayeredPlan {
   inputPixelCount: number;
 }
 
+/** A cost unit for pacing. Measurements calibrate each stage independently. */
+export function layeredWork(plan: LayeredPlan, job: LayeredJob) {
+  const rows = job.rows.end - job.rows.start;
+  if (!job.node) return 25_000_000 + rows * plan.image.inputShape.width * 32;
+  const { node, outputShape } = job.node;
+  const packed = (id: string) => Math.ceil(plan.image.valueShapes.get(id)!.channels / 4) * 4;
+  const channels = Math.ceil(outputShape.channels / 4) * 4;
+  let k: number;
+  if (node.op === 'fusedUpsampleConcatConv2d') {
+    k = node.inputs.reduce((sum, { value, upsample }) => sum + packed(value) * (upsample ? 4 : 9), 0);
+  } else {
+    k = packed(layerInputs(node)[0]) * (node.op === 'maxPool2d' ? 1 : 9);
+  }
+  const pooling = node.op === 'fusedConvReluMaxPool2d' ? node.pool.stride ** 2 : 1;
+  return 25_000_000 + rows * outputShape.width * channels * k * pooling;
+}
+
+/** Retains the same slices and ordering while bounding work in a dispatch. */
+export function splitLayeredDispatches(plan: LayeredPlan, forceMiddleRows: boolean) {
+  const jobs = plan.jobs.flatMap((job) => {
+    if (!job.node) return [job];
+    const { start, end } = job.rows;
+    const rows = end - start;
+    const cost = layeredWork(plan, job);
+    const maximum = Math.max(1, Math.floor(rows * 3_000_000_000 / cost));
+    const middle = forceMiddleRows && job.stage >= 1 && job.stage <= 3;
+    const target = middle ? Math.min(maximum, Math.ceil(job.node.outputShape.height / 2)) : maximum;
+    if (target >= rows) return [job];
+    const step = Math.max(1, target - target % 2);
+    const chunks = [];
+    for (let first = start; first < end; first += step) {
+      chunks.push({ ...job, rows: { start: first, end: Math.min(end, first + step) } });
+    }
+    return chunks;
+  });
+  return { ...plan, jobs };
+}
+
 export function layerInputs(node: ExecutableModelNode): string[] {
   switch (node.op) {
     case 'fusedUpsampleConcatConv2d': return node.inputs.map(({ value }) => value);

@@ -1,6 +1,6 @@
 import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
-import { LAYERED_BANDS, LAYERED_PARAM_ALLOWANCE, planLayeredImage } from './layeredPlan.js';
+import { LAYERED_BANDS, LAYERED_PARAM_ALLOWANCE, planLayeredImage, splitLayeredDispatches } from './layeredPlan.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
   BufferUsage,
@@ -210,10 +210,14 @@ export class NativeUNetExecutor extends NativeUNetCore {
     if (rejected?.width !== width || rejected.height !== height) {
       rejected = this._layeredRejected = { width, height, bands: new Set() };
     }
-    for (const band of bandOverride === undefined ? LAYERED_BANDS : [bandOverride]) {
+    const large = this._model.spec.family === 'oidn-unet-large';
+    const forceMiddleRows = large && width * height >= 1920 * 1080;
+    const availableBands = large && width === 1920 && height === 1080 ? LAYERED_BANDS.slice(1) : LAYERED_BANDS;
+    for (const band of bandOverride === undefined ? availableBands : [bandOverride]) {
       if (rejected.bands.has(band)) continue;
-      const plan = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment);
-      if (!plan) return undefined;
+      const layout = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment);
+      if (!layout) return undefined;
+      const plan = splitLayeredDispatches(layout, forceMiddleRows);
       if (total(plan) > budget || plan.arenaBytes > limits.maxBufferSize ||
           plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
           stride * plan.jobs.length > limits.maxBufferSize) continue;
