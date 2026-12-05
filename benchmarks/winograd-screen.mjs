@@ -69,13 +69,13 @@ function matchedLayout(blocks, layout) {
 const reports = await Promise.all(positionals.map(async (file) => {
   const report = JSON.parse(await readFile(file, 'utf8'));
   if (report.runs < 21 || !report.cases.length) throw new Error('Expected at least 21 samples per block');
-  for (const entry of report.cases) validateBlocks(entry, report.runs);
+  for (const entry of report.cases) if (!entry.skipped) validateBlocks(entry, report.runs);
   return report;
 }));
 
 if (options.check) {
   const {cases, layout} = reports[0];
-  const rows = cases.map(({model, size, blocks, accuracy, layers}) => {
+  const rows = cases.filter(({skipped}) => !skipped).map(({model, size, blocks, accuracy, layers}) => {
     const [before, after] = ['before', 'after'].map((name) => summarize(samples(blocks, name, (b) => b.samples)));
     const ms = (pair, key) => pair.map((s) => s[key].toFixed(2)).join(' -> ');
     const roundMedians = [0, 1].map((round) => {
@@ -91,10 +91,14 @@ if (options.check) {
       max: `${accuracy.before.max.toPrecision(4)} -> ${accuracy.after.max.toPrecision(4)}`
     };
   });
-  console.table(rows);
+  if (rows.length) console.table(rows);
+  for (const {model, size, skipped} of cases) {
+    if (skipped) console.log(model, size, 'uncovered', skipped);
+  }
   if (options['per-layer']) {
     for (const entry of cases) {
-      const {blocks, model, size, layers} = entry;
+      const {blocks, model, size, layers, skipped} = entry;
+      if (skipped) continue;
       const matched = matchedLayout(blocks, layout);
       console.log(model, size);
       console.table(layers.filter(({changed}) => changed).map((layer) => {
@@ -123,6 +127,10 @@ if (options.check) {
     const matches = byCase.map((cases) => cases.get(name));
     if (matches.some((match) => !match || match.width !== entry.width || match.height !== entry.height)) {
       throw new Error(`Missing matching case ${name}`);
+    }
+    if (matches.some(({skipped}) => skipped)) {
+      console.log(name, 'uncovered');
+      return [name, []];
     }
     const chosen = entry.layers.filter(({changed, id, inputChannels, outputChannels}) =>
       changed && (fast || (id !== 'dec_conv0' && !(outputChannels === 32 && (inputChannels === 32 || inputChannels === 64)))) &&

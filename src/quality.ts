@@ -12,6 +12,7 @@ interface TileRule {
 
 interface StripRule extends TileRule {
   minBand: number;
+  maxBand?: number;
 }
 
 interface FastWinogradTable {
@@ -26,6 +27,7 @@ const smallTiles = [
 const smallStrips = [
   'enc_conv0', 'enc_conv5a', 'enc_conv5b', 'dec_conv4b', 'dec_conv3b', 'dec_conv2b'
 ];
+const smallStrips4k = [...smallStrips, 'enc_conv2', 'dec_conv1b'];
 // Standard weights with the same topology share the intersection of their layer rules.
 const standardTiles = ['enc_conv2', 'enc_conv4', 'enc_conv5a', 'enc_conv5b', 'dec_conv4b', 'dec_conv3b'];
 const largeTiles = [
@@ -36,20 +38,27 @@ const largeTiles = [
 
 const tileRules = (layers: readonly string[], minPixels: number, maxPixels: number) =>
   layers.map((layer) => ({ layer, minPixels, maxPixels }));
+const pixels1440 = 2560 * 1440;
+const pixels4k = 3840 * 2160;
 
 // A minimum requires a win at that area and at every larger measured area
 // for the same execution path. Strip measurements also set a band minimum.
 const fastLayers: Record<FastModel, FastWinogradTable> = {
   small: {
-    tiles: tileRules(smallTiles, 640 * 368, 1920 * 1088),
-    strips: tileRules(smallStrips, 1920 * 1088, 2000 * 1104).map((rule) => ({ ...rule, minBand: 256 }))
+    tiles: tileRules(smallTiles, 640 * 368, pixels1440),
+    strips: [
+      ...tileRules(smallStrips, 1920 * 1088, pixels1440).map((rule) => ({ ...rule, minBand: 256 })),
+      { layer: 'enc_conv1', minPixels: pixels1440, maxPixels: pixels1440, minBand: 256 },
+      // The 4K execution runs with a much shorter strip. Only that measured geometry is covered.
+      ...tileRules(smallStrips4k, pixels4k, pixels4k).map((rule) => ({ ...rule, minBand: 16, maxBand: 16 }))
+    ]
   },
   standard: {
-    tiles: tileRules(standardTiles, 1280 * 720, 2000 * 1104),
+    tiles: tileRules(standardTiles, 1280 * 720, pixels1440),
     strips: []
   },
   large: {
-    tiles: tileRules(largeTiles, 1280 * 720, 2000 * 1104),
+    tiles: tileRules(largeTiles, 1280 * 720, pixels1440),
     strips: []
   }
 };
@@ -57,7 +66,8 @@ const fastLayers: Record<FastModel, FastWinogradTable> = {
 export function selectFastWinogradLayers(table: FastWinogradTable, pixels: number, band?: number) {
   const inRange = (rule: TileRule) => pixels >= rule.minPixels && pixels <= rule.maxPixels;
   if (band === undefined) return table.tiles.filter(inRange).map(({ layer }) => layer);
-  return table.strips.filter((rule) => inRange(rule) && band >= rule.minBand).map(({ layer }) => layer);
+  return table.strips.filter((rule) => inRange(rule) && band >= rule.minBand &&
+    (rule.maxBand === undefined || band <= rule.maxBand)).map(({ layer }) => layer);
 }
 
 export function fastWinogradTable(model: ValidatedUNetModel, vendor: string | undefined) {

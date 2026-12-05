@@ -11,13 +11,14 @@ import { defaultChrome, startServer, summarize } from './compare.mjs';
 const standard = ['rt_hdr', 'rt_ldr', 'rt_hdr_alb_nrm', 'rt_ldr_alb_nrm', 'rt_hdr_calb_cnrm'];
 const small = 'rt_hdr_alb_nrm_small';
 const large = 'rt_hdr_calb_cnrm_large';
-const sizes = { '360p': [640, 360], '540p': [960, 540], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], odd: [643, 363] };
+const sizes = { '360p': [640, 360], '540p': [960, 540], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], '4k': [3840, 2160], odd: [643, 363] };
 const { values: options } = parseArgs({ options: {
   models: { type: 'string', default: [...standard, large].join(',') },
   sizes: { type: 'string', default: '360p,540p,720p,1080p' },
   runs: { type: 'string', default: '21' },
   layout: { type: 'string', default: 'whole' },
   output: { type: 'string', default: 'benchmarks/results/winograd-f23.json' },
+  'reference-tile': { type: 'string' },
   tiles: { type: 'string', default: '4' },
   chunks: { type: 'string', default: '4' },
   'output-blocks': { type: 'string', default: '8' },
@@ -30,9 +31,9 @@ const { values: options } = parseArgs({ options: {
   help: { type: 'boolean' }
 } });
 if (options.help) {
-  console.log(`Usage: node benchmarks/winograd-probe.mjs [--models MODEL,MODEL] [--sizes 360p,540p,720p,1080p,1440p,odd]
+  console.log(`Usage: node benchmarks/winograd-probe.mjs [--models MODEL,MODEL] [--sizes 360p,540p,720p,1080p,1440p,4k,odd]
   [--layout whole|default] [--output FILE] [--runs 21] [--tiles 4] [--chunks 4] [--output-blocks 8] [--mixed]
-  [--layer-plan FILE] [--require-vendor nvidia] [--verify-only] [--headed] [--chrome PATH]
+  [--layer-plan FILE] [--require-vendor nvidia] [--verify-only] [--headed] [--chrome PATH] [--reference-tile PIXELS]
   Layer plans map MODEL:SIZE to arrays of convolution IDs. An empty array keeps the baseline kernels.`);
   process.exit(0);
 }
@@ -42,10 +43,12 @@ const settings = {
   tiles: Number(options.tiles), chunkBlocks: Number(options.chunks), outputPerGroup: Number(options['output-blocks']), mixed: options.mixed
 };
 const runs = Number(options.runs);
+const referenceTile = options['reference-tile'] === undefined ? undefined : Number(options['reference-tile']);
 if (selectedModels.some((model) => ![...standard, small, large].includes(model)) ||
     selectedSizes.some((size) => !(size in sizes)) || !['whole', 'default'].includes(options.layout) || !Number.isInteger(runs) || runs < 1 ||
     ![1, 2, 4, 6, 8].includes(settings.tiles) || ![1, 2, 4, 8].includes(settings.chunkBlocks) ||
-    ![2, 4, 8].includes(settings.outputPerGroup)) {
+    ![2, 4, 8].includes(settings.outputPerGroup) ||
+    (referenceTile !== undefined && (!Number.isInteger(referenceTile) || referenceTile < 16))) {
   throw new Error('Invalid model, resolution, or Winograd configuration');
 }
 const layerPlan = options['layer-plan'] ? JSON.parse(await readFile(options['layer-plan'], 'utf8')) : undefined;
@@ -98,7 +101,7 @@ try {
     const page = await browser.newPage();
     try {
       await page.goto(server.origin);
-      const result = await page.evaluate(async ({model, width, height, runs, warmup, blockWarmup, settings, verifyOnly, requiredVendor, selectedLayers, layout}) => {
+      const result = await page.evaluate(async ({model, width, height, runs, warmup, blockWarmup, settings, verifyOnly, requiredVendor, selectedLayers, layout, referenceTile}) => {
         const { initUNetFromBuffer, parseTZA, validateUNetModel } = await import('/oidn.js');
         const { createWinogradShader, transformWinogradWeights } = await import('/winograd.js');
         const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -123,6 +126,22 @@ try {
         const hdr = model.startsWith('rt_hdr'), aux = model.includes('alb_');
         const tza = await fetch(`/weights/${model}.tza`).then((response) => response.arrayBuffer());
         const tensors = validateUNetModel(parseTZA(tza)).convTensors;
+        const wholeImage = layout === 'whole' ? true : undefined;
+        const makeNet = (precision, extra = {}) => initUNetFromBuffer(tza, {device}, {precision, hdr, aux, ...extra});
+        const before = await makeNet('fp16');
+        const reference = await makeNet('fp32', referenceTile === undefined ? {} : {maxTileSize: referenceTile, dynamicTile: false});
+        const checkWhole = (net) => {
+          const shape = (n) => Math.ceil(n / 16) * 16;
+          return net._nativeExecutor.tileFootprint(shape(width), shape(height));
+        };
+        const coverage = {fp16: checkWhole(before), fp32: checkWhole(reference)};
+        const fits = (footprint) => footprint.largestStorageBuffer <= Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) &&
+          footprint.maxWorkgroups <= limits.maxComputeWorkgroupsPerDimension;
+        if ((wholeImage && !fits(coverage.fp16)) || (referenceTile === undefined && !fits(coverage.fp32))) {
+          before.dispose(); reference.dispose(); device.destroy();
+          return {width, height, adapter:{vendor,architecture,description,deviceID,isFallbackAdapter}, limits, coverage,
+            skipped: wholeImage && !fits(coverage.fp16) ? 'FP16 whole-image layout exceeds device limits' : 'FP32 whole-image reference exceeds device limits'};
+        }
         let seed = 73939133;
         const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2**32;
         const inputs = Array.from({length: aux ? 3 : 1}, (_, kind) => {
@@ -139,14 +158,9 @@ try {
           device.queue.writeBuffer(data,0,values);
           return {data, width, height};
         });
-        const wholeImage = layout === 'whole' ? true : undefined;
-        const makeNet = async (precision, whole) => {
-          const net = await initUNetFromBuffer(tza, {device}, {precision, hdr, aux});
-          await net.prepareForImage(width, height, {wholeImage: whole});
-          return net;
-        };
-        const before = await makeNet('fp16', wholeImage);
-        const after = await makeNet('fp16', wholeImage);
+        const after = await makeNet('fp16');
+        await before.prepareForImage(width, height, {wholeImage});
+        await after.prepareForImage(width, height, {wholeImage});
         const execute = (net, whole = wholeImage) => new Promise((done, error) => net.tileExecute({
           color: inputs[0], albedo: inputs[1], normal: inputs[2], wholeImage: whole, done, error
         }));
@@ -306,15 +320,16 @@ try {
             start: rows.start, end: rows.end, width: node.outputShape.width, height: node.outputShape.height
           }))
         ]));
-        const fp32 = await makeNet('fp32', true);
-        const reference = await read(fp32, true);
-        fp32.dispose();
+        const referenceWhole = referenceTile === undefined;
+        await reference.prepareForImage(width, height, {wholeImage: referenceWhole});
+        const referenceOutput = await read(reference, referenceWhole);
+        reference.dispose();
         mapped.destroy();
         if (errors.length) throw new Error(errors.join('\n'));
         const compare = (actual) => {
           let sum=0, max=0, maxRelative=0, nonFinite=0, alphaMismatches=0;
-          for (let i=0;i<reference.length;i++) {
-            const expected=reference[i], value=actual[i];
+          for (let i=0;i<referenceOutput.length;i++) {
+            const expected=referenceOutput[i], value=actual[i];
             if(i%4===3) {if(expected!==value) alphaMismatches++; continue;}
             const delta=Math.abs(value-expected);
             if(!Number.isFinite(delta)){nonFinite++;continue;}
@@ -357,13 +372,17 @@ try {
         weights.forEach((buffer)=>buffer.destroy());
         device.destroy();
         if(errors.length)throw new Error(errors.join('\n'));
-        return {width,height,adapter:{vendor,architecture,description,deviceID,isFallbackAdapter},limits,hdr,aux,layers,blocks,accuracy,accuracyLayouts,stripGeometry,
+        return {width,height,adapter:{vendor,architecture,description,deviceID,isFallbackAdapter},limits,coverage,referenceTile,hdr,aux,layers,blocks,accuracy,accuracyLayouts,stripGeometry,
           transformedWeightsBytes:weights.reduce((sum,buffer)=>sum+buffer.size,0)};
       },{model,width,height,runs,warmup:report.warmup,blockWarmup:report.blockWarmup,settings,verifyOnly:options['verify-only'],
-        requiredVendor:options['require-vendor'],layout:options.layout,selectedLayers:layerPlan?.[`${model}:${size}`]});
+        requiredVendor:options['require-vendor'],layout:options.layout,referenceTile,selectedLayers:layerPlan?.[`${model}:${size}`]});
       await assertLease();
       report.cases.push({model,size,...result});
       await writeFile(options.output,JSON.stringify(report,null,2)+'\n');
+      if (result.skipped) {
+        console.log(model,size,result.skipped,JSON.stringify(result.coverage));
+        continue;
+      }
       const wall = Object.fromEntries(['before','after'].map((name)=>[name,result.blocks.length ?
         summarize(result.blocks.filter((block)=>block.name===name).flatMap(({samples})=>samples)).medianMs : null]));
       console.log(model,size,JSON.stringify({wall,accuracy:result.accuracy,eligible:result.layers.filter(({changed})=>changed).length}));
