@@ -33,18 +33,51 @@ test('enlarges the default grid after two executions within the tile time and bu
 });
 
 test('rejects oversized storage bindings and dispatches even when the whole tile is fast enough', () => {
-  const planner = new DefaultGPUTilePlanner(1280, 720);
   const fallback = planTileGrid(1280, 720, 432, 96);
-  planner.observe(fallback, fallback.tiles.map(() => 0.2));
-  planner.observe(fallback, fallback.tiles.map(() => 0.2));
   for (const limits of [
     { ...gpuLimits, maxComputeWorkgroupsPerDimension: 12_000 },
     { ...gpuLimits, maxStorageBufferBindingSize: 48 * 1024 * 1024 }
   ]) {
+    const planner = new DefaultGPUTilePlanner(1280, 720);
+    planner.observe(fallback, fallback.tiles.map(() => 0.2));
+    planner.observe(fallback, fallback.tiles.map(() => 0.2));
     const upgraded = planner.select(fallback, 256, 16, limits, 803_088, estimateTile);
     assert.ok(upgraded.tiles.length > 1);
     assert.ok(upgraded.tiles.length < fallback.tiles.length);
   }
+});
+
+test('keeps the expanded layout through timing jitter and shrinks on sustained overruns', () => {
+  const width = 1280;
+  const height = 720;
+  const planner = new DefaultGPUTilePlanner(width, height);
+  const fallback = planTileGrid(width, height, 432, 96);
+  const select = () => planner.select(fallback, 256, 16, gpuLimits, 803_088, estimateTile);
+  const observe = (plan, wholeImageMs) => planner.observe(plan, plan.tiles.map(({ input }) =>
+    wholeImageMs * (input.width * input.height) / (width * height)
+  ));
+  observe(fallback, 12);
+  observe(fallback, 12);
+  const whole = select();
+  assert.equal(whole.tiles.length, 1);
+
+  for (const time of [14, 13, 15, 12, 15.5, 16.5, 15.5, 16.5, 15.5]) {
+    observe(whole, time);
+    assert.equal(select(), whole);
+  }
+  for (const time of [20, 20]) {
+    observe(whole, time);
+    assert.equal(select(), whole);
+  }
+  observe(whole, 20);
+  const smaller = select();
+  assert.ok(smaller.tiles.length > whole.tiles.length);
+  for (const time of [15, 12, 15, 12, 15, 12]) {
+    observe(smaller, time);
+    assert.equal(select(), smaller);
+  }
+  observe(smaller, 12);
+  assert.equal(select(), whole);
 });
 
 function assertExactCoverage(plan, width, height) {

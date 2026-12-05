@@ -11,6 +11,12 @@ interface TileFootprint {
   maxWorkgroups: number;
 }
 
+interface TileCandidate {
+  plan: TilePlan;
+  largestPixels: number;
+  bytes: number;
+}
+
 export function tileInputShapes(plan: TilePlan) {
   return [...new Map(plan.tiles.map(({ input }) =>
     [`${input.width}x${input.height}`, { width: input.width, height: input.height }]
@@ -22,9 +28,10 @@ function largestTile(plan: TilePlan) {
 }
 
 export class DefaultGPUTilePlanner {
-  private _samples = 0;
-  private _tileTimePerPixel = 0;
-  private _candidates?: { plan: TilePlan; largestPixels: number; bytes: number }[];
+  private _tileTimePerPixel?: number;
+  private _recentRates: number[] = [];
+  private _active?: TileCandidate;
+  private _candidates?: TileCandidate[];
   private _allocationPixelLimit = Infinity;
 
   constructor(readonly width: number, readonly height: number) {}
@@ -37,8 +44,15 @@ export class DefaultGPUTilePlanner {
     }).filter((rate) => Number.isFinite(rate) && rate > 0).sort((a, b) => a - b);
     if (!rates.length) return;
     const rate = rates[Math.ceil(rates.length * 0.75) - 1];
-    this._tileTimePerPixel = this._samples === 0 ? rate : this._tileTimePerPixel * 0.65 + rate * 0.35;
-    this._samples++;
+    const active = this._candidates?.find((candidate) => candidate.plan === plan);
+    if (active !== this._active) {
+      this._active = active;
+      this._recentRates.length = 0;
+    }
+    this._recentRates.push(rate);
+    if (this._recentRates.length > 3) this._recentRates.shift();
+    this._tileTimePerPixel = this._tileTimePerPixel === undefined
+      ? rate : this._tileTimePerPixel * 0.65 + rate * 0.35;
   }
 
   rejectAllocation(plan: TilePlan) {
@@ -53,14 +67,28 @@ export class DefaultGPUTilePlanner {
     weightBytes: number,
     footprint: (width: number, height: number) => TileFootprint | undefined
   ) {
-    if (this._samples < 2 || fallback.tiles.length <= 1) return undefined;
-    this._candidates ??= this._buildCandidates(fallback.overlap, initialEdge, limits, weightBytes, footprint);
-    const maxPixels = Math.min(this._allocationPixelLimit,
-      targetTileTimeMs / (this._tileTimePerPixel * TIME_HEADROOM));
-    return this._candidates.find(({ plan, largestPixels }) =>
-      largestPixels <= maxPixels && plan.tiles.length < fallback.tiles.length &&
-      plan.inputPixelCount < fallback.inputPixelCount
-    )?.plan;
+    const rate = this._tileTimePerPixel;
+    if (rate === undefined || fallback.tiles.length <= 1) return undefined;
+    const { _recentRates: recentRates, _active: active } = this;
+    const isUsable = ({ plan, largestPixels }: TileCandidate) =>
+      largestPixels <= this._allocationPixelLimit && plan.tiles.length < fallback.tiles.length &&
+      plan.inputPixelCount < fallback.inputPixelCount;
+    const keepActive = active && isUsable(active);
+    if (recentRates.length < 2) return keepActive ? active.plan : undefined;
+    const candidates = this._candidates ??=
+      this._buildCandidates(fallback.overlap, initialEdge, limits, weightBytes, footprint);
+    const promotionRate = Math.max(rate, ...recentRates.slice(-2));
+    const next = candidates.find((candidate) => isUsable(candidate) &&
+      candidate.largestPixels * promotionRate * TIME_HEADROOM <= targetTileTimeMs);
+    // Only growth requires headroom. Keep a working layout through brief
+    // queue delays, and shrink after sustained evidence it exceeds the target.
+    if (keepActive &&
+        (recentRates.length < 3 || rate * active.largestPixels <= targetTileTimeMs ||
+          recentRates.some((sample) => sample * active.largestPixels <= targetTileTimeMs))) {
+      return next && candidates.indexOf(next) < candidates.indexOf(active)
+        ? next.plan : active.plan;
+    }
+    return next?.plan;
   }
 
   private _buildCandidates(
@@ -75,7 +103,7 @@ export class DefaultGPUTilePlanner {
     const dispatchLimit = limits.maxComputeWorkgroupsPerDimension;
     const outputBytes = Math.max(80, width * height * 16);
     const fixedBytes = outputBytes + weightBytes + CONVERSION_BUFFER_ALLOWANCE;
-    const candidates: { plan: TilePlan; largestPixels: number; bytes: number }[] = [];
+    const candidates: TileCandidate[] = [];
     if (outputBytes > bufferLimit || fixedBytes >= BUFFER_BUDGET) return candidates;
 
     const align = (edge: number) => Math.ceil(edge / OIDN_TILE_ALIGNMENT) * OIDN_TILE_ALIGNMENT;

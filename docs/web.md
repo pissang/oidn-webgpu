@@ -170,7 +170,7 @@ await unet.prepareForImage(width, height, { wholeImage: true }); // when you pas
 
 Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
-For HDR Small with FP16 and GPUBuffer inputs, the default starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile and caps the buffers it allocates for the larger layout at 256 MiB, subject to device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Budget separately for input buffers. Different tile boundaries can slightly change the output.
+For HDR Small with FP16 and GPUBuffer inputs, the default starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. The buffers it allocates for the larger layout are capped at 256 MiB, subject to device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Budget separately for input buffers. Different tile boundaries can slightly change the output.
 
 Elsewhere the default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 GPU time of completed tiled executions adjusts the tile size used by the next execution. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
 
