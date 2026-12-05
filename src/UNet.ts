@@ -19,6 +19,7 @@ import { layeredBudget } from './layeredPlan';
 import type { LayeredExecution } from './layeredExecution';
 import {
   detectUNetModelSpec,
+  OIDN_UNET_LARGE_SPEC,
   OIDN_UNET_SMALL_SPEC,
   validateUNetModel,
   type UNetModelSpec
@@ -100,6 +101,7 @@ class UNet {
 
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
+  private _layeredMinPixels?: number;
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   private _automaticTilePreparation?: Promise<unknown>;
   private _layeredInUse = false;
@@ -180,12 +182,15 @@ class UNet {
           subgroupMatrix: opts.subgroupMatrix
         }
       );
-      this._preferLargerGPUTiles = this._hdr && modelSpec === OIDN_UNET_SMALL_SPEC &&
-        validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
-        validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41 &&
+      this._preferLargerGPUTiles = (modelSpec === OIDN_UNET_SMALL_SPEC || modelSpec === OIDN_UNET_LARGE_SPEC) &&
         this._nativeExecutor.precision === 'fp16' && this._nativeExecutor.kernelSetting === 'auto' &&
         opts.gemm === undefined && opts.subgroupMatrix === undefined && opts.maxTileSize === undefined &&
         (opts.dynamicTile === undefined || opts.dynamicTile === true);
+      if (this._preferLargerGPUTiles && this._hdr && modelSpec === OIDN_UNET_SMALL_SPEC &&
+          validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
+          validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41) {
+        this._layeredMinPixels = 1920 * 1080;
+      }
     }
   }
 
@@ -972,7 +977,7 @@ class UNet {
         const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
           (w, h) => executor.tileFootprint(w, h));
         let candidate = selectCandidate();
-        if (!this._layeredInUse && executor.subgroupsAvailable && width * height >= 1920 * 1080) {
+        if (!this._layeredInUse && executor.subgroupsAvailable && width * height >= (this._layeredMinPixels ?? Infinity)) {
           const tileShapes = tileInputShapes(candidate ?? fallbackPlan);
           const footprints = tileShapes.map((shape) => executor.tileFootprint(shape.width, shape.height));
           if (footprints.every((value) => value !== undefined)) {
