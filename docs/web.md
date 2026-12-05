@@ -172,7 +172,15 @@ Large images are split into balanced rectangular tiles. Each tile adds `tileOver
 
 For built-in models using FP16 GPUBuffer inputs, default rectangular tiling starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. Larger layouts are subject to a 256 MiB library buffer budget and device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Different tile boundaries can slightly change the output.
 
-The default WGSL FP16 path can also process GPUBuffer inputs in full-width row strips. It considers this layout for Small starting at 1080p pixel counts and for the other built-in models starting at 720p pixel counts. The Small family requires a device with subgroups enabled for this path. The estimated library peak, including the output, must fit the larger of 256 MiB and 125% of the initial default tile layout's estimated peak for that image size. Timing-based tile changes leave this budget fixed. Device limits also apply. Budget separately for input buffers. If a strip layout cannot fit or be allocated, the library falls back to rectangular tiling.
+The default WGSL FP16 path can also process GPUBuffer inputs in full-width row strips. It considers this layout for Small starting at 1080p pixel counts and for the other built-in models starting at 720p pixel counts. The Small family requires a device with subgroups enabled. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. Budget separately for the input buffers supplied by the caller.
+
+The device's `maxBufferSize`, `maxStorageBufferBindingSize`, and `maxComputeWorkgroupsPerDimension` also limit row-strip coverage. Buffer-offset alignment can affect the estimated peak. The library tries shorter strips when a layout exceeds a limit or allocation fails. If no strip layout fits, it uses rectangular tiles.
+
+| Built-in weights | Estimated maximum 16:9 size with default WebGPU limits | Estimated maximum 16:9 size with sufficient device limits |
+| --- | ---: | ---: |
+| Standard (`rt_hdr`, `rt_ldr`, `rt_hdr_alb_nrm`, `rt_ldr_alb_nrm`, `rt_hdr_calb_cnrm`) | 2720 × 1530 | 3296 × 1854 |
+| Small (`rt_hdr_alb_nrm_small`) | 3440 × 1935 | 3840 × 2160 |
+| Large (`rt_hdr_calb_cnrm_large`) | 2208 × 1242 | 2688 × 1512 |
 
 The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 GPU time of completed rectangular tiled executions adjusts the tile size used by the next execution. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
 
