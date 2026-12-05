@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { NativeUNetExecutor, UNet } from '../dist/oidn.js';
 import { avgLogLum, hdrTransferFuncCPU } from '../lib/hdrTransfer.js';
 import { planTileGrid } from '../lib/tileScheduler.js';
-import { DefaultGPUTilePlanner } from '../lib/defaultGPUTilePlanner.js';
+import { DefaultGPUTilePlanner, tileInputShapes } from '../lib/defaultGPUTilePlanner.js';
+import { layeredBudget } from '../lib/layeredPlan.js';
 
 if (typeof globalThis.GPUBuffer === 'undefined') {
   globalThis.GPUBuffer = class GPUBuffer {};
@@ -294,6 +295,62 @@ function createWarmedGPUTileExecution(executeTile) {
   const color = { data: Object.assign(new GPUBuffer(), { size: width * height * 16 }), width, height };
   return { unet, color, fallback };
 }
+
+test('adaptive GPU tile layouts do not change layered eligibility for an image size', async () => {
+  const workspaceBytes = (width, height) => width * height * 512;
+  for (const fits of [false, true]) {
+    const { unet, color, fallback } = createWarmedGPUTileExecution(async () => new GPUBuffer());
+    const { width, height } = color;
+    const mib = 1024 ** 2;
+    unet._layeredMinPixels = 0;
+    unet._layeredBudgets = new Map();
+    unet._dynamicTileController.initialTileSize = 432;
+    const footprints = [];
+    const budgets = [];
+    const layeredOutput = new GPUBuffer();
+    const expectedShapes = tileInputShapes(fallback);
+    const expectedBudget = layeredBudget(width * height * 16 + 16 * 1024 +
+      expectedShapes.reduce((sum, shape) => sum + workspaceBytes(shape.width, shape.height), 0));
+    assert.ok(expectedBudget > 256 * mib);
+    const required = expectedBudget + (fits ? -1 : 1);
+    unet._nativeExecutor = {
+      subgroupsAvailable: true,
+      weightBuffers: [],
+      tileFootprint(width, height) {
+        footprints.push({ width, height });
+        return { bytes: workspaceBytes(width, height) };
+      },
+      prepareLayered(_width, _height, budget) {
+        budgets.push(budget);
+        if (budget < required) return undefined;
+        return {
+          output: layeredOutput,
+          plan: { jobs: [{ kind: 'output' }], inputPixelCount: width * height },
+          nextBatch: () => ({ end: 1 }),
+          submit() {},
+          observeBatch() {}
+        };
+      },
+      prepareLargerTileShapes() {}
+    };
+    let candidate;
+    unet._defaultGPUTilePlanner.select = () => candidate;
+    // The live fallback is already smaller when this size is first seen.
+    unet._dynamicTileController.tileSize = 320;
+    for (const edge of [width, 704, undefined]) {
+      candidate = edge && planTileGrid(width, height, edge, fallback.overlap);
+      const result = await run(unet, { color });
+      assert.equal(result.type, 'done');
+      assert.equal(result.output.data === layeredOutput, fits);
+      if (!fits) {
+        const selected = candidate ?? planTileGrid(width, height, 320, fallback.overlap);
+        assert.equal(unet._lastExecution.tileCount, selected.tiles.length);
+      }
+    }
+    assert.deepEqual(budgets, [expectedBudget, expectedBudget, expectedBudget]);
+    assert.deepEqual(footprints, expectedShapes);
+  }
+});
 
 test('falls back before the first GPU tile is emitted when the larger workspace runs out of memory', async () => {
   let allocationFailed = false;

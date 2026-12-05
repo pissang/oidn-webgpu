@@ -102,7 +102,7 @@ class UNet {
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
   private _layeredMinPixels?: number;
-  private _layeredFallback?: { key: string; budget: number };
+  private _layeredBudgets = new Map<string, number>();
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   private _automaticTilePreparation?: Promise<unknown>;
   private _layeredInUse = false;
@@ -974,30 +974,29 @@ class UNet {
       if (state !== 'active') return;
       const executor = this._nativeExecutor;
       if (defaultPlanner && executor) {
-        const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
+        const { initialTileSize, minTileSize, targetTileTimeMs } = this._dynamicTileController;
         const limits = this._device.limits;
         const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
-        const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
-          (w, h) => executor.tileFootprint(w, h));
-        let candidate = selectCandidate();
         const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;
         if (!this._layeredInUse && layeredKernels && width * height >= (this._layeredMinPixels ?? Infinity)) {
-          const nextPlan = candidate ?? fallbackPlan;
-          const key = `${width}x${height}/${nextPlan.columns}x${nextPlan.rows}`;
-          let fallback = this._layeredFallback;
-          if (fallback?.key !== key) {
-            const footprints = tileInputShapes(nextPlan).map(({ width, height }) => executor.tileFootprint(width, height));
+          const key = `${width}x${height}`;
+          let budget = this._layeredBudgets.get(key);
+          if (budget === undefined) {
+            // Adaptive timing may change the P1 grid. Use the original default
+            // grid so timing cannot switch between two outputs for this size.
+            const initialPlan = adaptiveTileSize === initialTileSize ? fallbackPlan
+              : planTileGrid(width, height, initialTileSize, defaultTileOverlap);
+            const footprints = tileInputShapes(initialPlan).map(({ width, height }) => executor.tileFootprint(width, height));
             if (footprints.every((footprint) => footprint !== undefined)) {
               const bytes = Math.max(80, width * height * 16) + weightBytes + 16 * 1024 +
                 footprints.reduce((sum, footprint) => sum + footprint!.bytes, 0);
-              fallback = this._layeredFallback = { key, budget: layeredBudget(bytes) };
-            } else {
-              fallback = undefined;
+              budget = layeredBudget(bytes);
+              this._layeredBudgets.set(key, budget);
             }
           }
-          if (fallback) {
+          if (budget !== undefined) {
             const preparation = executor.prepareLayered(
-              width, height, fallback.budget, hdr, this._hdrTransfer,
+              width, height, budget, hdr, this._hdrTransfer,
               () => state === 'active',
               () => {
                 this._dataProcessGPU?.dispose();
@@ -1015,6 +1014,9 @@ class UNet {
         const retired = this._layeredInUse ? undefined : executor.retireLayered?.();
         if (retired) await prepare(retired);
         if (state !== 'active') return;
+        const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
+          (w, h) => executor.tileFootprint(w, h));
+        let candidate = selectCandidate();
         while (candidate) {
           const shapes = tileInputShapes(candidate);
           const preparation = executor.prepareLargerTileShapes(shapes, () => state === 'active');
