@@ -61,7 +61,7 @@ const pendingPipelinesByDevice = new WeakMap<
  */
 export class NativeUNetExecutor extends NativeUNetCore {
   private _lastExecutionProfile?: Promise<NativeUNetExecutionProfile>;
-  private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quadHeight?: number }>;
+  private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
 
   constructor(
     device: GPUDevice,
@@ -169,8 +169,8 @@ export class NativeUNetExecutor extends NativeUNetCore {
       largestStorageBuffer = Math.max(largestStorageBuffer, capacity);
     }
     for (const { node, outputShape } of plan.plannedNodes) {
-      const { kernel, quadHeight } = kernels.get(node.id)!;
-      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quadHeight, 0);
+      const { kernel, quad } = kernels.get(node.id)!;
+      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quad, 0);
       maxWorkgroups = Math.max(maxWorkgroups, x, y, z);
     }
     return { bytes, largestStorageBuffer, maxWorkgroups };
@@ -250,8 +250,8 @@ export class NativeUNetExecutor extends NativeUNetCore {
     );
     if (this.kernelSetting === 'auto') {
       this._tileKernels = new Map(graph.nodes.map(({ id }, index) => {
-        const { kernel, quadHeight } = nodeSpecs[index];
-        return [id, { kernel: kernel ?? 'direct', quadHeight }];
+        const { kernel, quad } = nodeSpecs[index];
+        return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
       }));
     }
   }
