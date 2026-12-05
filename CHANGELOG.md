@@ -6,7 +6,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Changed
 
-- The default browser tiling for HDR Small FP16 GPU buffers can use fewer tiles after repeated denoising at the same image size. Tile boundary changes can slightly affect output. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
+- Default FP16 browser tiling can use larger tiles or full-width row strips with GPU-buffer inputs, subject to the device and workspace budgets. Tile boundary changes can slightly affect output. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
 
 ## [0.6.2] - 2026-12-02
 

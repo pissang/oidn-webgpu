@@ -164,15 +164,17 @@ await unet.prepareForImage(width, height); // prepare the initial tile sizes
 await unet.prepareForImage(width, height, { wholeImage: true }); // when you pass wholeImage
 ```
 
-`prepareForImage` also accepts `tileOverlap`. Pass the same values you will pass to `tileExecute`. Automatic larger tiles may allocate GPU buffers later.
+`prepareForImage` also accepts `tileOverlap`. Pass the same values you will pass to `tileExecute`. Automatic larger tiles and row strips may allocate GPU buffers later.
 
 ### Tiling and scheduling
 
 Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
-For HDR Small with FP16 and GPUBuffer inputs, the default starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. The buffers it allocates for the larger layout are capped at 256 MiB, subject to device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Budget separately for input buffers. Different tile boundaries can slightly change the output.
+For built-in models using FP16 GPUBuffer inputs, default rectangular tiling starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. Larger layouts are subject to a 256 MiB library buffer budget and device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Different tile boundaries can slightly change the output.
 
-Elsewhere the default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 GPU time of completed tiled executions adjusts the tile size used by the next execution. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
+The default WGSL FP16 path can also process GPUBuffer inputs in full-width row strips. It considers this layout for Small starting at 1080p pixel counts and for the other built-in models starting at 720p pixel counts. The Small family requires a device with subgroups enabled for this path. The estimated library peak, including the output, must fit the larger of 256 MiB and 125% of the fallback tile layout's estimated peak. Device limits also apply. Budget separately for input buffers. If a strip layout cannot fit or be allocated, the library falls back to rectangular tiling.
+
+The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 GPU time of completed rectangular tiled executions adjusts the tile size used by the next execution. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
 
 | `DynamicTileOptions` | Default | Meaning |
 | --- | --- | --- |
@@ -183,10 +185,10 @@ Elsewhere the default `maxTileSize` is 512. With `dynamicTile` enabled, the smoo
 
 Set `maxTileSize`, `dynamicTile` options, `wholeImage` or `tileOverlap` to control tiling explicitly. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
 
-`scheduling` controls the pause between tiles:
+`scheduling` controls the pause between GPU submissions. Row strips can share one submission, with an execution target of 16 ms per submission. Progress is delivered when the submission that writes an output strip has been queued.
 
-- `'event-loop'`: continue on the next macrotask. Lowest latency; also completes in background tabs.
-- `'animation-frame'`: at most one tile per display frame. Use it when an interactive renderer shares the GPU. If no frame arrives within 100 ms (for example in a hidden tab), the next tile runs anyway.
+- `'event-loop'` continues on the next macrotask. It minimizes scheduling latency and completes in background tabs.
+- `'animation-frame'` schedules at most one submission per display frame. Use it when an interactive renderer shares the GPU. If no frame arrives within 100 ms, the next submission runs anyway.
 
 ### Precision
 
