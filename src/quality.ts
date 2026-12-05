@@ -4,39 +4,58 @@ export type Quality = 'high' | 'balanced' | 'fast';
 
 type FastModel = 'small' | 'standard' | 'large';
 
-const smallAndStandard720 = [
+interface TileRule {
+  layer: string;
+  minPixels: number;
+}
+
+interface StripRule extends TileRule {
+  minBand: number;
+}
+
+interface FastWinogradTable {
+  tiles: readonly TileRule[];
+  strips: readonly StripRule[];
+}
+
+const smallTiles = [
   'enc_conv0', 'enc_conv1', 'enc_conv2', 'enc_conv3', 'enc_conv4', 'enc_conv5a', 'enc_conv5b',
   'dec_conv4b', 'dec_conv3b', 'dec_conv2b', 'dec_conv1b'
 ];
-const small1080Strips = [
+const smallStrips = [
   'enc_conv0', 'enc_conv5a', 'enc_conv5b', 'dec_conv4b', 'dec_conv3b', 'dec_conv2b'
 ];
-// Intersect the five Standard weight results at each measured tile size.
-const standard1080 = ['enc_conv2', 'enc_conv4', 'enc_conv5a', 'enc_conv5b', 'dec_conv4b', 'dec_conv3b'];
+// Standard weights with the same topology share the intersection of their layer rules.
+const standardTiles = ['enc_conv2', 'enc_conv4', 'enc_conv5a', 'enc_conv5b', 'dec_conv4b', 'dec_conv3b'];
 const largeTiles = [
   'enc_conv1a', 'enc_conv1b', 'enc_conv2a', 'enc_conv2b', 'enc_conv3a', 'enc_conv3b',
   'enc_conv4a', 'enc_conv4b', 'enc_conv5a', 'enc_conv5b', 'dec_conv4b', 'dec_conv3b',
   'dec_conv2b', 'dec_conv1b', 'dec_conv1c'
 ];
 
-// Each key describes the aligned extent presented to a convolution. A strip
-// entry also needs the measured band, because job count and packing change.
-const fastLayers: Record<FastModel, Readonly<Record<string, readonly string[]>>> = {
+const tileRules = (layers: readonly string[], minPixels: number) => layers.map((layer) => ({ layer, minPixels }));
+
+// A minimum requires a win at that area and at every larger measured area
+// for the same execution path. Strip measurements also set a band minimum.
+const fastLayers: Record<FastModel, FastWinogradTable> = {
   small: {
-    '640x368': smallAndStandard720,
-    '1280x720': smallAndStandard720,
-    '1920x1088': smallAndStandard720,
-    '1920x1088/256': small1080Strips
+    tiles: tileRules(smallTiles, 640 * 368),
+    strips: smallStrips.map((layer) => ({ layer, minPixels: 1920 * 1088, minBand: 256 }))
   },
   standard: {
-    '1280x720': smallAndStandard720,
-    '1920x1088': standard1080
+    tiles: tileRules(standardTiles, 1280 * 720),
+    strips: []
   },
   large: {
-    '1280x720': largeTiles,
-    '1920x1088': largeTiles
+    tiles: tileRules(largeTiles, 1280 * 720),
+    strips: []
   }
 };
+
+export function selectFastWinogradLayers(table: FastWinogradTable, pixels: number, band?: number) {
+  if (band === undefined) return table.tiles.filter((rule) => pixels >= rule.minPixels).map(({ layer }) => layer);
+  return table.strips.filter((rule) => pixels >= rule.minPixels && band >= rule.minBand).map(({ layer }) => layer);
+}
 
 export function fastWinogradTable(model: ValidatedUNetModel, vendor: string | undefined) {
   if (vendor?.toLowerCase() !== 'apple') return;

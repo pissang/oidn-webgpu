@@ -4,6 +4,10 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
+### Added
+
+- Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` currently uses the `'high'` policy. `'fast'` is experimental and outside semver guarantees.
+
 ### Changed
 
 - Default FP16 browser tiling can use larger tiles or full-width row strips with GPU-buffer inputs. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. Tile boundary changes can slightly affect output. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).

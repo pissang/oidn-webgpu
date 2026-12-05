@@ -213,12 +213,12 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 
 The browser and native tiers have corresponding names. Native `Quality::Fast` selects FP16 matrix accumulation when supported. Browser `fast` can change output values and needs extra GPU storage for transformed weights. Explicit `kernel`, `gemm` or `subgroupMatrix` settings take precedence. FP32 and WebNN use their usual kernels.
 
-The browser Winograd table currently applies to Apple adapters with `shader-f16`, `subgroups` and at least 20 KiB of compute workgroup storage. For rectangular tiles it matches the actual aligned input tile size, including overlap and padding. For row strips it matches the network size rounded up to multiples of 16 and the selected strip height. Shapes or adapters without a matching entry use the original kernels.
+The browser Winograd table currently applies to Apple adapters with `shader-f16`, `subgroups` and at least 20 KiB of compute workgroup storage. Each eligible layer has a minimum pixel count. For rectangular tiles, count the pixels of the aligned input tile, including overlap and padding. For row strips, count the pixels of the padded network image and check the selected strip height against the band minimum. Layers below a minimum use their original kernels.
 
-| Built-in weights | Eligible input tile sizes | Eligible row-strip network size and strip height |
-| --- | --- | --- |
-| Small | 640 × 368, 1280 × 720, 1920 × 1088 | 1920 × 1088, 256 rows |
-| Standard and Large | 1280 × 720, 1920 × 1088 | — |
+| Built-in weights | Minimum aligned input tile pixels | Minimum padded network pixels and rows for row strips |
+| --- | ---: | ---: |
+| Small | 235,520 | 2,088,960 and 256 rows |
+| Standard and Large | 921,600 | — |
 
 ## Inspect and profile
 

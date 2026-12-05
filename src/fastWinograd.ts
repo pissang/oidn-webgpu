@@ -2,7 +2,7 @@ import { Float16Array } from '@petamoriken/float16';
 import type { ExecutableModelNode, ModelValueShape } from './graphOptimizer.js';
 import { BufferUsage, type OIDNGPUBuffer, type OIDNGPUComputePipeline } from './gpuTypes.js';
 import type { ValidatedUNetModel } from './modelSpec.js';
-import { fastWinogradTable } from './quality.js';
+import { fastWinogradTable, selectFastWinogradLayers } from './quality.js';
 import type { OIDNResourceTracker } from './resourceTracker.js';
 import { createWinogradShader, transformWinogradWeights } from './winograd.js';
 
@@ -76,8 +76,8 @@ export class FastWinograd {
   }
 
   private async _prepare(nodes: readonly ExecutableModelNode[], compile: (key: string, code: string) => Promise<OIDNGPUComputePipeline>) {
-    const tileIds = new Set(Object.entries(this._table).filter(([key]) => !key.includes('/')).flatMap(([, ids]) => ids));
-    const stripIds = new Set(Object.entries(this._table).filter(([key]) => key.includes('/')).flatMap(([, ids]) => ids));
+    const tileIds = new Set(this._table.tiles.map(({ layer }) => layer));
+    const stripIds = new Set(this._table.strips.map(({ layer }) => layer));
     const eligible = await Promise.all(nodes.map(async (node) => {
       if (node.op !== 'conv2d' && node.op !== 'fusedConvReluMaxPool2d') return;
       const pool = node.op === 'fusedConvReluMaxPool2d';
@@ -139,7 +139,7 @@ export class FastWinograd {
   }
 
   select(width: number, height: number, band?: number) {
-    return this._table[`${width}x${height}${band === undefined ? '' : `/${band}`}`] ?? [];
+    return selectFastWinogradLayers(this._table, width * height, band);
   }
 
   convolution(node: ExecutableModelNode, layers: readonly string[], strips: boolean): WinogradConvolution | undefined {
