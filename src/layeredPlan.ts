@@ -150,6 +150,21 @@ function layerPhases(plan: ModelExecutionPlan) {
   return phases;
 }
 
+function surfaceSize(shape: ModelValueShape, rowCount: number, scalarBytes: number, alignment: number) {
+  const bytes = shape.width * rowCount * Math.ceil(shape.channels / 4) * 4 * scalarBytes;
+  return Math.ceil(bytes / alignment) * alignment;
+}
+
+/** Lower bound while the half-resolution decoder reads both saved features. */
+export function layeredMinimumArena(plan: ModelExecutionPlan, alignment: number) {
+  const phases = layerPhases(plan);
+  if (!phases) return undefined;
+  return [0, 2, 3].reduce((bytes, stage) => {
+    const { outputShape } = phases[stage].at(-1)!;
+    return bytes + surfaceSize(outputShape, outputShape.height, 2, alignment);
+  }, 0);
+}
+
 function place(surfaces: Map<string, Surface>, usages: Map<string, { first: number; last: number }>, sizes: Map<string, number>, fixed?: string) {
   const entries = [...sizes].sort((a, b) => b[1] - a[1]);
   const local = new Map<string, Surface>();
@@ -191,9 +206,7 @@ export function planLayeredImage(
   let inputPixelCount = 0;
   const fullSize = (id: string, rowCount?: number) => {
     const shape: ModelValueShape = image.valueShapes.get(id)!;
-    const bytes = shape.width * (rowCount ?? shape.height) * Math.ceil(shape.channels / 4) * 4 *
-      (id === image.spec.output ? 4 : 2);
-    return Math.ceil(bytes / alignment) * alignment;
+    return surfaceSize(shape, rowCount ?? shape.height, id === image.spec.output ? 4 : 2, alignment);
   };
   const retained = new Set(terminal.slice(0, -1));
   for (const id of retained) sizes.set(id, fullSize(id));

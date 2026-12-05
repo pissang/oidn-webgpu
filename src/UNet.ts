@@ -186,10 +186,10 @@ class UNet {
         this._nativeExecutor.precision === 'fp16' && this._nativeExecutor.kernelSetting === 'auto' &&
         opts.gemm === undefined && opts.subgroupMatrix === undefined && opts.maxTileSize === undefined &&
         (opts.dynamicTile === undefined || opts.dynamicTile === true);
-      if (this._preferLargerGPUTiles && this._hdr && modelSpec === OIDN_UNET_SMALL_SPEC &&
-          validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
-          validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41) {
-        this._layeredMinPixels = 1920 * 1080;
+      if (this._preferLargerGPUTiles && modelSpec === OIDN_UNET_SMALL_SPEC) {
+        const narrow = validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
+          validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41;
+        this._layeredMinPixels = narrow ? 1920 * 1080 : 1280 * 720;
       }
     }
   }
