@@ -65,7 +65,7 @@ export interface UNetOptions {
   hdr?: boolean;
   /** HDR transfer function expected by the trained model. Defaults to PU. */
   hdrTransfer?: HDRTransfer;
-  /** Hard upper bound for an output tile edge. Defaults to 512. */
+  /** Hard upper bound for an output tile edge when specified. Other defaults are described in the browser guide. */
   maxTileSize?: number;
   /** Adaptive GPU-time-based tile sizing. Enabled by default. */
   dynamicTile?: DynamicTileSetting;

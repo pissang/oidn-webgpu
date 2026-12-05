@@ -1,4 +1,4 @@
-import { optimizeModelGraph } from './graphOptimizer.js';
+import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 import {
   BufferUsage,
   MapMode,
@@ -19,6 +19,7 @@ import {
   type CachedExecution,
   type NativeSubgroupMatrixConfig,
   type NativeUNetExecutionProfile,
+  type NativeUNetKernel,
   type NativeUNetOptions,
   type NativeUNetPrecision,
   type NativeUNetPrecisionSetting,
@@ -60,6 +61,7 @@ const pendingPipelinesByDevice = new WeakMap<
  */
 export class NativeUNetExecutor extends NativeUNetCore {
   private _lastExecutionProfile?: Promise<NativeUNetExecutionProfile>;
+  private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
 
   constructor(
     device: GPUDevice,
@@ -152,23 +154,106 @@ export class NativeUNetExecutor extends NativeUNetCore {
       });
   }
 
+  /** @internal Calculates the workspace and dispatches without GPU allocations. */
+  tileFootprint(width: number, height: number) {
+    const kernels = this._tileKernels;
+    if (!kernels) return undefined;
+    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
+    const slots = this._planActivationSlots(plan);
+    // The input uniform has four words. Each node uniform aligns to eight.
+    let bytes = 16 + 32 * plan.plannedNodes.length;
+    let largestStorageBuffer = 0;
+    let maxWorkgroups = 0;
+    for (const { capacity } of slots) {
+      bytes += capacity;
+      largestStorageBuffer = Math.max(largestStorageBuffer, capacity);
+    }
+    for (const { node, outputShape } of plan.plannedNodes) {
+      const { kernel, quad } = kernels.get(node.id)!;
+      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quad, 0);
+      maxWorkgroups = Math.max(maxWorkgroups, x, y, z);
+    }
+    return { bytes, largestStorageBuffer, maxWorkgroups };
+  }
+
+  /** @internal Prepares an expanded layout before any of its tiles are submitted. */
+  prepareLargerTileShapes(
+    shapes: readonly { width: number; height: number }[],
+    isActive: () => boolean
+  ) {
+    if (this._retiredExecutions.size === 0 && this._executionCache.size === shapes.length &&
+        shapes.every(({ width, height }) => this._executionCache.has(`${width}x${height}`))) {
+      return undefined;
+    }
+    return this._allocateTileShapes(shapes, isActive);
+  }
+
+  private async _allocateTileShapes(
+    shapes: readonly { width: number; height: number }[],
+    isActive: () => boolean
+  ) {
+    const device = this._device as unknown as GPUDevice;
+    await device.queue.onSubmittedWorkDone();
+    if (!isActive()) return false;
+    this._retainTileShapes(shapes);
+    try {
+      device.pushErrorScope('validation');
+      device.pushErrorScope('out-of-memory');
+      let failure: unknown;
+      try {
+        this.prewarm(shapes);
+      } catch (error) {
+        failure = error;
+      }
+      // Pop both scopes before yielding on the host's device. Allocation can
+      // also invalidate a bind group, so give the allocation error precedence.
+      const [allocationError, validationError] = await Promise.all([
+        device.popErrorScope(), device.popErrorScope()
+      ]);
+      if (allocationError) {
+        this._retainTileShapes([]);
+        return false;
+      }
+      if (failure || validationError) throw failure ?? validationError;
+      return true;
+    } catch (error) {
+      this._retainTileShapes([]);
+      throw error;
+    }
+  }
+
+  /** The caller drains the queue before replacing the resident tile shapes. */
+  private _retainTileShapes(shapes: readonly { width: number; height: number }[]) {
+    const keep = new Set(shapes.map(({ width, height }) => `${width}x${height}`));
+    for (const [key, execution] of this._executionCache) {
+      if (keep.has(key)) continue;
+      this._executionCache.delete(key);
+      this._destroyExecution(execution);
+    }
+  }
+
   /** Compiles all shape-independent kernels before the model reports ready. */
   async prepare() {
     if (this._disposed) throw new Error('Native OIDN executor is disposed');
     const graph = optimizeModelGraph(this._model, this.subgroupMatrix ? { fuseConvPool: false } : this._convPoolOptions());
     const sourceCount = this._model.inputChannels / 3;
+    const nodeSpecs = graph.nodes.map((node) => this._nodePipelineSpec(node, node.id === graph.spec.output));
     const specs: NativePipelineSpec[] = [
       {
         key: `pack/${this.precision}/${sourceCount}`,
         code: createInputPackShader(this.precision, sourceCount)
       },
-      ...graph.nodes.map((node) =>
-        this._nodePipelineSpec(node, node.id === graph.spec.output)
-      )
+      ...nodeSpecs
     ];
     await Promise.all(
       specs.map(({ key, code }) => this._pipelineAsync(key, code))
     );
+    if (this.kernelSetting === 'auto') {
+      this._tileKernels = new Map(graph.nodes.map(({ id }, index) => {
+        const { kernel, quad } = nodeSpecs[index];
+        return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
+      }));
+    }
   }
 
   protected override _readProfile(

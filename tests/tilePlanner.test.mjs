@@ -2,6 +2,50 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { planTileGrid } from '../lib/tileScheduler.js';
+import { DefaultGPUTilePlanner } from '../lib/defaultGPUTilePlanner.js';
+
+const gpuLimits = {
+  maxBufferSize: 256 * 1024 * 1024,
+  maxStorageBufferBindingSize: 128 * 1024 * 1024,
+  maxComputeWorkgroupsPerDimension: 65_535
+};
+const estimateTile = (width, height) => ({
+  bytes: 170.25 * width * height + 528,
+  largestStorageBuffer: 64 * width * height,
+  maxWorkgroups: Math.ceil(width * height / 64)
+});
+
+test('enlarges the default grid after two executions within the tile time and buffer budgets', () => {
+  for (const [width, height, count] of [[1280, 720, 1], [1920, 1080, 2], [2560, 1440, 4]]) {
+    const planner = new DefaultGPUTilePlanner(width, height);
+    const fallback = planTileGrid(width, height, 432, 96);
+    const times = fallback.tiles.map(({ input }) => input.width * input.height * 0.0000115);
+    const select = () => planner.select(fallback, 256, 16, gpuLimits, 803_088, estimateTile);
+    assert.equal(select(), undefined);
+    planner.observe(fallback, times);
+    assert.equal(select(), undefined);
+    planner.observe(fallback, times);
+    const upgraded = select();
+    assert.equal(upgraded.tiles.length, count);
+    assert.ok(upgraded.inputPixelCount < fallback.inputPixelCount);
+    assertExactCoverage(upgraded, width, height);
+  }
+});
+
+test('rejects oversized storage bindings and dispatches even when the whole tile is fast enough', () => {
+  const planner = new DefaultGPUTilePlanner(1280, 720);
+  const fallback = planTileGrid(1280, 720, 432, 96);
+  planner.observe(fallback, fallback.tiles.map(() => 0.2));
+  planner.observe(fallback, fallback.tiles.map(() => 0.2));
+  for (const limits of [
+    { ...gpuLimits, maxComputeWorkgroupsPerDimension: 12_000 },
+    { ...gpuLimits, maxStorageBufferBindingSize: 48 * 1024 * 1024 }
+  ]) {
+    const upgraded = planner.select(fallback, 256, 16, limits, 803_088, estimateTile);
+    assert.ok(upgraded.tiles.length > 1);
+    assert.ok(upgraded.tiles.length < fallback.tiles.length);
+  }
+});
 
 function assertExactCoverage(plan, width, height) {
   const coverage = new Uint8Array(width * height);

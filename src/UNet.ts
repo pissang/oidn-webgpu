@@ -14,8 +14,10 @@ import {
   type PlannedTile,
   OIDN_TILE_ALIGNMENT
 } from './tileScheduler';
+import { DefaultGPUTilePlanner, tileInputShapes } from './defaultGPUTilePlanner';
 import {
   detectUNetModelSpec,
+  OIDN_UNET_SMALL_SPEC,
   validateUNetModel,
   type UNetModelSpec
 } from './modelSpec';
@@ -95,6 +97,9 @@ class UNet {
   private _engine: UNetEngineSetting;
 
   private _dynamicTileController: DynamicTileController;
+  private _preferLargerGPUTiles = false;
+  private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
+  private _automaticTilePreparation?: Promise<boolean>;
   private _lastExecution?: UNetExecutionStats;
   private _profileNextImage = false;
   private _lastImageProfile?: NativeUNetExecutionProfile;
@@ -172,6 +177,12 @@ class UNet {
           subgroupMatrix: opts.subgroupMatrix
         }
       );
+      this._preferLargerGPUTiles = this._hdr && modelSpec === OIDN_UNET_SMALL_SPEC &&
+        validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
+        validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41 &&
+        this._nativeExecutor.precision === 'fp16' && this._nativeExecutor.kernelSetting === 'auto' &&
+        opts.gemm === undefined && opts.subgroupMatrix === undefined && opts.maxTileSize === undefined &&
+        (opts.dynamicTile === undefined || opts.dynamicTile === true);
     }
   }
 
@@ -226,12 +237,9 @@ class UNet {
         : this._dynamicTileController.tileSize,
       resolvedTileOverlap
     );
-    const shapes = [...new Map(
-      plan.tiles.map(({ input }) => [
-        `${input.width}x${input.height}`,
-        { width: input.width, height: input.height }
-      ])
-    ).values()];
+    const shapes = tileInputShapes(plan);
+    const pending = this._automaticTilePreparation;
+    if (pending) await pending.catch(() => undefined);
     await this._webNNExecutor?.prewarm(shapes);
     this._nativeExecutor?.prewarm(shapes);
   }
@@ -638,13 +646,26 @@ class UNet {
     const resolvedTileOverlap = tileOverlap === undefined
       ? defaultTileOverlap
       : roundUp(Math.max(0, tileOverlap), OIDN_TILE_ALIGNMENT);
-    const plan = planTileGrid(
+    const fallbackPlan = planTileGrid(
       width,
       height,
       requestedTileSize,
       resolvedTileOverlap
     );
-    const shouldAdaptTileSize = plan.tiles.length > 1 && this._dynamicTileController.enabled;
+    let plan = fallbackPlan;
+    let defaultPlanner: DefaultGPUTilePlanner | undefined;
+    if (this._preferLargerGPUTiles && wholeImage === undefined && tileOverlap === undefined && !denoiseAlpha) {
+      const limits = this._device.limits;
+      const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+      if ([color, albedo, normal].every((image) =>
+        image === undefined || (image.data instanceof GPUBuffer && image.data.size <= bufferLimit)
+      )) {
+        const previous = this._defaultGPUTilePlanner;
+        defaultPlanner = previous?.width === width && previous.height === height
+          ? previous : new DefaultGPUTilePlanner(width, height);
+      }
+    }
+    this._defaultGPUTilePlanner = defaultPlanner;
 
     // TODO should fixed to be hdr when UNet is created.
     // weights of hdr and ldr is different
@@ -839,7 +860,10 @@ class UNet {
         };
         // Adapt only from complete executions. Cancelled work is commonly
         // contending with interactive rendering and is not representative.
-        if (shouldAdaptTileSize) {
+        if (defaultPlanner === this._defaultGPUTilePlanner && !profileImage) {
+          defaultPlanner?.observe(plan, tileTimesMs);
+        }
+        if (plan === fallbackPlan && plan.tiles.length > 1 && this._dynamicTileController.enabled) {
           this._dynamicTileController.observe(tileTimesMs);
         }
         // GPU inference is complete; device loss can no longer affect this
@@ -857,8 +881,46 @@ class UNet {
       }
     };
 
+    const startExecution = async () => {
+      const pending = this._automaticTilePreparation;
+      if (pending) await pending.catch(() => undefined);
+      if (state !== 'active') return;
+      if (defaultPlanner && this._nativeExecutor) {
+        const executor = this._nativeExecutor;
+        const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
+        const limits = this._device.limits;
+        const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
+        const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
+          (w, h) => executor.tileFootprint(w, h));
+        let candidate = selectCandidate();
+        while (candidate) {
+          const shapes = tileInputShapes(candidate);
+          const preparation = executor.prepareLargerTileShapes(shapes, () => state === 'active');
+          if (!preparation) {
+            plan = candidate;
+            break;
+          }
+          this._automaticTilePreparation = preparation;
+          let ready: boolean;
+          try {
+            ready = await preparation;
+          } finally {
+            if (this._automaticTilePreparation === preparation) this._automaticTilePreparation = undefined;
+          }
+          if (state !== 'active') return;
+          if (ready) {
+            plan = candidate;
+            break;
+          }
+          defaultPlanner.rejectAllocation(candidate);
+          candidate = selectCandidate();
+        }
+      }
+      await executeTile(0);
+    };
+
     unregisterDeviceLoss = this._registerExecutionFailure(settleError);
-    void executeTile(0).catch(settleError);
+    void startExecution().catch(settleError);
 
     return () => {
       if (state !== 'active') return;

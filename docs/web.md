@@ -41,7 +41,7 @@ The promise resolves after the TZA file is validated and shape-independent shade
 | `hdr` | `boolean` | `false` | Color is linear HDR. Must match the weights. |
 | `hdrTransfer` | `'pu' \| 'log'` | `'pu'` | `'log'` for RTLightmap weights. Ignored for LDR. |
 | `precision` | `'auto' \| 'fp16' \| 'fp32'` | `'auto'` | `auto` uses FP16 when the device has `shader-f16`. `fp16` throws without it. FP16 output differs slightly from FP32. |
-| `maxTileSize` | `number` | `512` | Hard upper bound for an output tile edge, in pixels. |
+| `maxTileSize` | `number` | see [Tiling](#tiling-and-scheduling) | Hard upper bound for an output tile edge, in pixels, when specified. |
 | `dynamicTile` | `boolean \| DynamicTileOptions` | `true` | Adaptive tile size; see [Tiling](#tiling-and-scheduling). |
 | `modelSpec` | `UNetModelSpec` | detected | Graph for weights that no built-in descriptor matches; see [New or custom OIDN models](#new-or-custom-oidn-models). |
 | `engine`, `kernel`, `gemm`, `subgroupMatrix` | | | [Experimental](#experimental-options). |
@@ -82,7 +82,7 @@ const abort: () => void = unet.tileExecute({ color, albedo, normal, done, progre
 | `progress(output, tileData, tile, index, count)` | callback, may return a promise | | Called after each tile is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
 | `error(reason)` | callback | logs to console | Asynchronous failures: GPU errors, device loss, and exceptions thrown by `progress` or `done`. |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between tiles; see [Tiling](#tiling-and-scheduling). |
-| `wholeImage` | `boolean` | `false` | Run the image as one tile, ignoring `maxTileSize`. The image must fit the device's buffer and dispatch limits. |
+| `wholeImage` | `boolean` | omitted | `true` forces one tile and ignores `maxTileSize`. The image must fit the device's buffer and dispatch limits. `false` uses the configured tile size. |
 | `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Context added on each edge shared with another tile. Smaller is faster, with a risk of visible seams. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
 
@@ -160,17 +160,19 @@ const lightmap = await initUNetFromURL('/weights/rtlightmap_hdr.tza', undefined,
 Shape-specific GPU buffers and pipelines are created the first time a tile shape is seen. Prepare them while a loading state is visible:
 
 ```ts
-await unet.prepareForImage(width, height); // same tiling as tileExecute
+await unet.prepareForImage(width, height); // prepare the initial tile sizes
 await unet.prepareForImage(width, height, { wholeImage: true }); // when you pass wholeImage
 ```
 
-`prepareForImage` also accepts `tileOverlap`; pass the same values you will pass to `tileExecute`.
+`prepareForImage` also accepts `tileOverlap`. Pass the same values you will pass to `tileExecute`. Automatic larger tiles may allocate GPU buffers later.
 
 ### Tiling and scheduling
 
-Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile, and at most two input shapes are used so the shape cache stays warm.
+Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
-With `dynamicTile` enabled, the smoothed P75 GPU time of completed tiled executions adjusts the tile size used by the next execution. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
+For HDR Small with FP16 and GPUBuffer inputs, the default starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile and caps the buffers it allocates for the larger layout at 256 MiB, subject to device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Budget separately for input buffers. Different tile boundaries can slightly change the output.
+
+Elsewhere the default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 GPU time of completed tiled executions adjusts the tile size used by the next execution. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
 
 | `DynamicTileOptions` | Default | Meaning |
 | --- | --- | --- |
@@ -179,7 +181,7 @@ With `dynamicTile` enabled, the smoothed P75 GPU time of completed tiled executi
 | `targetTileTimeMs` | `16` | GPU time per tile to aim for |
 | `adjustmentStep` | `16` | Pixels added or removed per adjustment |
 
-`maxTileSize` is the upper bound. Pass `dynamicTile: false` to always use `maxTileSize` for deterministic tiling.
+Set `maxTileSize`, `dynamicTile` options, `wholeImage` or `tileOverlap` to control tiling explicitly. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
 
 `scheduling` controls the pause between tiles:
 

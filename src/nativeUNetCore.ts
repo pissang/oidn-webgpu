@@ -154,6 +154,7 @@ export interface CachedExecution {
   nodeQuads?: boolean[];
   /** Subgroup-matrix output fragments per node (0 for other kernels). */
   nodeFragments: number[];
+  nodeDispatches: [number, number, number][];
   inputPipeline: OIDNGPUComputePipeline;
   inputUniform: OIDNGPUBuffer;
   ownedBuffers: OIDNGPUBuffer[];
@@ -2856,7 +2857,7 @@ export class NativeUNetCore {
   private _gemmByOutputBlocks = new Map<number, Readonly<Required<NativeUNetGemmOptions>>>();
   private _packedConvs = new Map<string, PackedConvBuffers>();
   protected _pipelineCache: Map<string, OIDNGPUComputePipeline>;
-  private _executionCache = new Map<string, CachedExecution>();
+  protected _executionCache = new Map<string, CachedExecution>();
   protected _retiredExecutions = new Set<CachedExecution>();
   private _clock = 0;
   private _shapeCacheSize: number;
@@ -3505,17 +3506,46 @@ export class NativeUNetCore {
     return this._pipeline(key, code);
   }
 
-  private _createExecution(width: number, height: number): CachedExecution {
-    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
+  protected _planActivationSlots(plan: ModelExecutionPlan) {
     const hasFusedPool = plan.nodes.some((node) => node.op === 'fusedConvReluMaxPool2d');
-    const valueBuffers = new Map<string, OIDNGPUBuffer>();
-    const slots: ActivationSlot[] = [];
-    const plannedSlots: { capacity: number; lastUse: number; values: string[] }[] = [];
+    const slots: { capacity: number; lastUse: number; values: string[] }[] = [];
     const lastUses = new Map<string, number>();
     plan.nodes.forEach((node, index) => {
       for (const input of executableInputs(node)) lastUses.set(input, index);
     });
     lastUses.set(plan.spec.output, plan.nodes.length);
+
+    const allocate = (value: string, shape: ModelValueShape, bytesPerScalar: number, index: number) => {
+      const requiredSize = activationByteSize(shape, bytesPerScalar);
+      const free = slots.filter((slot) => slot.lastUse < index);
+      let slot = free
+        .filter((candidate) => candidate.capacity >= requiredSize)
+        .sort((a, b) => a.capacity - b.capacity)[0];
+      // A retired small slot can grow for the decoder after encoder pool
+      // fusion. Other paths keep their previous slot selection.
+      if (!slot && hasFusedPool) slot = free.sort((a, b) => b.capacity - a.capacity)[0];
+      if (!slot) {
+        slot = { capacity: 0, lastUse: -2, values: [] };
+        slots.push(slot);
+      }
+      slot.capacity = Math.max(slot.capacity, requiredSize);
+      slot.lastUse = lastUses.get(value) ?? -1;
+      slot.values.push(value);
+    };
+
+    const bytesPerScalar = this.precision === 'fp16' ? 2 : 4;
+    allocate(plan.spec.input, plan.inputShape, bytesPerScalar, -1);
+    plan.plannedNodes.forEach(({ node, outputShape }, index) => {
+      allocate(node.id, outputShape, node.id === plan.spec.output ? 4 : bytesPerScalar, index);
+    });
+    return slots;
+  }
+
+  private _createExecution(width: number, height: number): CachedExecution {
+    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
+    const valueBuffers = new Map<string, OIDNGPUBuffer>();
+    const slots: ActivationSlot[] = [];
+    const plannedSlots = this._planActivationSlots(plan);
     const createdBuffers: OIDNGPUBuffer[] = [];
     const own = (buffer: OIDNGPUBuffer) => {
       createdBuffers.push(buffer);
@@ -3523,45 +3553,6 @@ export class NativeUNetCore {
     };
 
     try {
-      const allocate = (
-        value: string,
-        shape: ModelValueShape,
-        bytesPerScalar: number,
-        index: number
-      ) => {
-        const requiredSize = activationByteSize(shape, bytesPerScalar);
-        const free = plannedSlots.filter((slot) => slot.lastUse < index);
-        let slot = free
-          .filter((candidate) => candidate.capacity >= requiredSize)
-          .sort((a, b) => a.capacity - b.capacity)[0];
-        // Plan lifetimes before creating GPU buffers. A retired small slot can
-        // grow for the decoder after encoder pool fusion. Other paths keep
-        // their previous slot selection.
-        if (!slot && hasFusedPool) slot = free.sort((a, b) => b.capacity - a.capacity)[0];
-        if (!slot) {
-          slot = { capacity: 0, lastUse: -2, values: [] };
-          plannedSlots.push(slot);
-        }
-        slot.capacity = Math.max(slot.capacity, requiredSize);
-        slot.lastUse = lastUses.get(value) ?? -1;
-        slot.values.push(value);
-      };
-
-      allocate(
-        plan.spec.input,
-        plan.inputShape,
-        this.precision === 'fp16' ? 2 : 4,
-        -1
-      );
-      plan.plannedNodes.forEach(({ node, outputShape }, index) => {
-        const isFinal = node.id === plan.spec.output;
-        allocate(
-          node.id,
-          outputShape,
-          isFinal || this.precision === 'fp32' ? 4 : 2,
-          index
-        );
-      });
       plannedSlots.forEach((slot, index) => {
         const buffer = own(this._device.createBuffer({
           label: `oidn/activation/${width}x${height}/${index}`,
@@ -3582,6 +3573,7 @@ export class NativeUNetCore {
     const nodeKernels: NativeUNetKernel[] = [];
     const nodeQuads: boolean[] = [];
     const nodeFragments: number[] = [];
+    const nodeDispatches: [number, number, number][] = [];
     const nodeBindings: OIDNGPUBindGroup[] = [];
     const ownedBuffers: OIDNGPUBuffer[] = [];
 
@@ -3595,6 +3587,9 @@ export class NativeUNetCore {
       nodeKernels.push(pipelineSpec.kernel ?? 'direct');
       nodeQuads.push(pipelineSpec.quad ?? false);
       nodeFragments.push(pipelineSpec.kernel === 'subgroup-matrix' ? fragments : 0);
+      nodeDispatches.push(this._nodeDispatchGroups(
+        node, outputShape, nodeKernels[index], nodeQuads[index], nodeFragments[index]
+      ));
       const output = valueBuffers.get(node.id)!;
       let entries: OIDNGPUBindGroupEntry[];
       let uniformValues: number[];
@@ -3722,6 +3717,7 @@ export class NativeUNetCore {
         nodeKernels,
         nodeQuads,
         nodeFragments,
+        nodeDispatches,
         inputPipeline,
         inputUniform,
         ownedBuffers,
@@ -3789,6 +3785,48 @@ export class NativeUNetCore {
 
   execute(inputBuffers: readonly OIDNGPUBuffer[], width: number, height: number) {
     return this._execute(inputBuffers, width, height, false);
+  }
+
+  protected _nodeDispatchGroups(
+    node: ExecutableModelNode,
+    outputShape: ModelValueShape,
+    kernel: NativeUNetKernel,
+    quad: boolean,
+    fragments: number
+  ): [number, number, number] {
+    const outputBlocks = blocksForChannels(outputShape.channels);
+    if (node.op === 'maxPool2d' && this._coalescedPool()) {
+      const groupsX = Math.ceil(outputShape.width * outputBlocks / WORKGROUP_SIZE);
+      const maxGroups = this._device.limits.maxComputeWorkgroupsPerDimension;
+      // Wide channel rows continue in Z instead of exceeding the X limit.
+      return [Math.min(groupsX, maxGroups), Math.ceil(outputShape.height / WORKGROUP_SIZE),
+        Math.ceil(groupsX / maxGroups)];
+    }
+    if (kernel === 'subgroup-matrix') {
+      const scale = node.op === 'fusedConvReluMaxPool2d' ? 2 : 1;
+      return [Math.ceil(outputShape.width * scale / SUBGROUP_MATRIX_TILE_WIDTH),
+        Math.ceil(outputShape.height * scale / SUBGROUP_MATRIX_TILE_HEIGHT),
+        Math.ceil(outputBlocks / (fragments * this.subgroupMatrix!.size / 4))];
+    }
+    if (quad) {
+      const pool = node.op === 'fusedConvReluMaxPool2d';
+      const convId = pool ? node.conv.id : node.id;
+      const inputBlocks = blocksForChannels(this._model.convChannels.get(convId)!.inputChannels);
+      const scale = pool ? 2 : 1;
+      const tileHeight = node.op === 'fusedUpsampleConcatConv2d'
+        ? QUAD_TILE_HEIGHT
+        : this._quadTileHeight(inputBlocks);
+      return [Math.ceil(outputShape.width * scale / QUAD_TILE_WIDTH),
+        Math.ceil(outputShape.height * scale / tileHeight), 1];
+    }
+    if (kernel === 'implicit-gemm') {
+      const tile = gemmTile(this._gemmForOutput(outputBlocks));
+      const subPixel = node.op === 'fusedUpsampleConcatConv2d' && this._subPixelDecoder(node) !== undefined;
+      const pixels = subPixel ? Math.ceil(outputShape.width / 2) * Math.ceil(outputShape.height / 2)
+        : outputShape.width * outputShape.height;
+      return [Math.ceil(pixels / tile.tileM), Math.ceil(outputBlocks / tile.tileNBlocks), subPixel ? 4 : 1];
+    }
+    return [Math.ceil(outputShape.width / WORKGROUP_SIZE), Math.ceil(outputShape.height / WORKGROUP_SIZE), outputBlocks];
   }
 
   protected _execute(
@@ -3904,64 +3942,14 @@ export class NativeUNetCore {
       pass.end();
     }
 
-    execution.plan.plannedNodes.forEach(({ node, outputShape }, index) => {
+    execution.plan.plannedNodes.forEach(({ node }, index) => {
       const pass = encoder.beginComputePass(
-        passDescriptor(`oidn/${execution.plan.nodes[index].id}`, index + (packedInput ? 0 : 1))
+        passDescriptor(`oidn/${node.id}`, index + (packedInput ? 0 : 1))
       );
       pass.setPipeline(execution.nodePipelines[index]);
       pass.setBindGroup(0, execution.nodeBindings[index]);
-      if (node.op === 'maxPool2d' && this._coalescedPool()) {
-        const groupsX = Math.ceil(
-          outputShape.width * blocksForChannels(outputShape.channels) / WORKGROUP_SIZE
-        );
-        const maxGroups = this._device.limits.maxComputeWorkgroupsPerDimension;
-        // Wide channel rows continue in Z instead of exceeding the X limit.
-        pass.dispatchWorkgroups(
-          Math.min(groupsX, maxGroups),
-          Math.ceil(outputShape.height / WORKGROUP_SIZE),
-          Math.ceil(groupsX / maxGroups)
-        );
-      } else if (execution.nodeKernels[index] === 'subgroup-matrix') {
-        pass.dispatchWorkgroups(
-          Math.ceil(outputShape.width * (node.op === 'fusedConvReluMaxPool2d' ? 2 : 1) / SUBGROUP_MATRIX_TILE_WIDTH),
-          Math.ceil(outputShape.height * (node.op === 'fusedConvReluMaxPool2d' ? 2 : 1) / SUBGROUP_MATRIX_TILE_HEIGHT),
-          Math.ceil(
-            blocksForChannels(outputShape.channels) /
-              (execution.nodeFragments[index] * this.subgroupMatrix!.size / 4)
-          )
-        );
-      } else if (execution.nodeQuads?.[index]) {
-        const pool = node.op === 'fusedConvReluMaxPool2d';
-        const convId = pool ? node.conv.id : node.id;
-        const inputBlocks = blocksForChannels(this._model.convChannels.get(convId)!.inputChannels);
-        const scale = pool ? 2 : 1;
-        const tileHeight = node.op === 'fusedUpsampleConcatConv2d'
-          ? QUAD_TILE_HEIGHT
-          : this._quadTileHeight(inputBlocks);
-        pass.dispatchWorkgroups(
-          Math.ceil(outputShape.width * scale / QUAD_TILE_WIDTH),
-          Math.ceil(outputShape.height * scale / tileHeight)
-        );
-      } else if (execution.nodeKernels[index] === 'implicit-gemm') {
-        const tile = gemmTile(this._gemmForOutput(blocksForChannels(outputShape.channels)));
-        const subPixel = node.op === 'fusedUpsampleConcatConv2d' && this._subPixelDecoder(node) !== undefined;
-        pass.dispatchWorkgroups(
-          Math.ceil(
-            (subPixel ? Math.ceil(outputShape.width / 2) * Math.ceil(outputShape.height / 2)
-              : outputShape.width * outputShape.height) / tile.tileM
-          ),
-          Math.ceil(
-            blocksForChannels(outputShape.channels) / tile.tileNBlocks
-          ),
-          subPixel ? 4 : 1
-        );
-      } else {
-        pass.dispatchWorkgroups(
-          Math.ceil(outputShape.width / WORKGROUP_SIZE),
-          Math.ceil(outputShape.height / WORKGROUP_SIZE),
-          blocksForChannels(outputShape.channels)
-        );
-      }
+      const groups = execution.nodeDispatches[index];
+      pass.dispatchWorkgroups(groups[0], groups[1], groups[2]);
       pass.end();
     });
 

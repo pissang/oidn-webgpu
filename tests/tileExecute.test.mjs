@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { UNet } from '../dist/oidn.js';
+import { NativeUNetExecutor, UNet } from '../dist/oidn.js';
 import { avgLogLum, hdrTransferFuncCPU } from '../lib/hdrTransfer.js';
 import { planTileGrid } from '../lib/tileScheduler.js';
+import { DefaultGPUTilePlanner } from '../lib/defaultGPUTilePlanner.js';
 
 if (typeof globalThis.GPUBuffer === 'undefined') {
   globalThis.GPUBuffer = class GPUBuffer {};
@@ -269,6 +270,87 @@ test('wholeImage executes an unaligned image as a single tile', async () => {
   assert.equal(result.type, 'done');
   assert.equal(tiles.length, 1);
   assert.deepEqual(tiles[0].output, { x: 0, y: 0, width: 40, height: 24 });
+});
+
+function createWarmedGPUTileExecution(executeTile) {
+  const width = 1280;
+  const height = 720;
+  const fallback = planTileGrid(width, height, 432, 96);
+  const planner = new DefaultGPUTilePlanner(width, height);
+  const times = fallback.tiles.map(({ input }) => input.width * input.height * 0.0000115);
+  planner.observe(fallback, times);
+  planner.observe(fallback, times);
+  const unet = createUNet(executeTile);
+  unet._preferLargerGPUTiles = true;
+  unet._defaultGPUTilePlanner = planner;
+  unet._hdr = true;
+  unet._modelSpec = { receptiveField: 174 };
+  unet._dynamicTileController = { tileSize: 432, minTileSize: 256, targetTileTimeMs: 16 };
+  unet._device.limits = {
+    maxBufferSize: 256 * 1024 * 1024,
+    maxStorageBufferBindingSize: 128 * 1024 * 1024,
+    maxComputeWorkgroupsPerDimension: 65_535
+  };
+  const color = { data: Object.assign(new GPUBuffer(), { size: width * height * 16 }), width, height };
+  return { unet, color, fallback };
+}
+
+test('falls back before the first GPU tile is emitted when the larger workspace runs out of memory', async () => {
+  let allocationFailed = false;
+  const attempts = [];
+  const scopes = [];
+  const emitted = [];
+  const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
+    assert.ok(allocationFailed);
+    assert.deepEqual(scopes, []);
+    emitted.push(tile);
+    return new GPUBuffer();
+  });
+  const evictions = [];
+  unet._nativeExecutor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
+    _device: unet._device,
+    _executionCache: new Map(),
+    _packedConvs: new Map(),
+    _retiredExecutions: new Set(),
+    tileFootprint(width, height) {
+      return { bytes: width * height * 170, largestStorageBuffer: width * height * 64,
+        maxWorkgroups: Math.ceil(width * height / 64) };
+    },
+    _destroyExecution: ({ key }) => evictions.push(key),
+    prewarm(shapes) {
+      attempts.push(shapes);
+      for (const { width, height } of shapes) {
+        const key = `${width}x${height}`;
+        this._executionCache.set(key, { key });
+      }
+    }
+  });
+  unet._device.pushErrorScope = (scope) => scopes.push(scope);
+  unet._device.popErrorScope = async () => {
+    if (scopes.pop() === 'out-of-memory' && !allocationFailed) {
+      allocationFailed = true;
+      return { message: 'OOM' };
+    }
+    return null;
+  };
+  const result = await run(unet, { color });
+  assert.equal(result.type, 'done');
+  assert.deepEqual(attempts[0], [{ width: 1280, height: 720 }]);
+  assert.deepEqual(evictions, ['1280x720']);
+  assert.equal(attempts.length, 2);
+  assert.ok(emitted.length > 1 && emitted.length < fallback.tiles.length);
+  assert.equal(unet._lastExecution.tileCount, emitted.length);
+});
+
+test('explicit wholeImage false bypasses the warmed default GPU tile plan', async () => {
+  const emitted = [];
+  const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
+    emitted.push(tile);
+    return new GPUBuffer();
+  });
+  unet._nativeExecutor = { tileFootprint: () => assert.fail('explicit tiling requested a footprint') };
+  assert.equal((await run(unet, { color, wholeImage: false })).type, 'done');
+  assert.deepEqual(emitted, fallback.tiles);
 });
 
 test('final GPU progress can queue a consumer before denoising completes', async () => {
