@@ -1,4 +1,7 @@
 import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
+import { LayeredExecution } from './layeredExecution.js';
+import { LAYERED_BANDS, LAYERED_PARAM_ALLOWANCE, planLayeredImage } from './layeredPlan.js';
+import type { HDRTransfer } from './hdrTransfer.js';
 import {
   BufferUsage,
   MapMode,
@@ -62,6 +65,8 @@ const pendingPipelinesByDevice = new WeakMap<
 export class NativeUNetExecutor extends NativeUNetCore {
   private _lastExecutionProfile?: Promise<NativeUNetExecutionProfile>;
   private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
+  private _layered?: LayeredExecution;
+  private _layeredRejected?: { width: number; height: number; bands: Set<number> };
 
   constructor(
     device: GPUDevice,
@@ -174,6 +179,110 @@ export class NativeUNetExecutor extends NativeUNetCore {
       maxWorkgroups = Math.max(maxWorkgroups, x, y, z);
     }
     return { bytes, largestStorageBuffer, maxWorkgroups };
+  }
+
+  /** @internal Prepares the browser's row-ranged graph before any dispatch. */
+  async prepareLayered(
+    width: number,
+    height: number,
+    budget: number,
+    hdr: boolean,
+    transfer: HDRTransfer,
+    isActive: () => boolean,
+    releaseTileOutput: () => void,
+    bandOverride?: number
+  ) {
+    const device = this._device as unknown as GPUDevice;
+    const { limits } = device;
+    const stride = LayeredExecution.uniformStride(limits);
+    const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
+    const total = ({ arenaBytes, outputBytes, jobs }: LayeredExecution['plan']) =>
+      weightBytes + arenaBytes + outputBytes + Math.max(LAYERED_PARAM_ALLOWANCE, stride * jobs.length);
+    const active = this._layered;
+    if (active && active.width === width && active.height === height &&
+        (bandOverride === undefined || bandOverride === active.plan.band) && total(active.plan) <= budget) {
+      return active;
+    }
+    const image = planModelExecution(
+      this._model, Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16, this._convPoolOptions()
+    );
+    let rejected = this._layeredRejected;
+    if (rejected?.width !== width || rejected.height !== height) {
+      rejected = this._layeredRejected = { width, height, bands: new Set() };
+    }
+    for (const band of bandOverride === undefined ? LAYERED_BANDS : [bandOverride]) {
+      if (rejected.bands.has(band)) continue;
+      const plan = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment);
+      if (!plan) return undefined;
+      if (total(plan) > budget || plan.arenaBytes > limits.maxBufferSize ||
+          plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
+          stride * plan.jobs.length > limits.maxBufferSize) continue;
+
+      const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, (node, shape) => {
+        const spec = this._nodePipelineSpec(node, node.id === image.spec.output);
+        const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
+          ? node.conv.id : node.id;
+        const packed = this._packedConvs.get(convId);
+        return {
+          spec, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, 0),
+          weights: packed?.weights as GPUBuffer | undefined, bias: packed?.bias as GPUBuffer | undefined
+        };
+      });
+      if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
+      const specs = new Map(jobs.map(({ pipeline }) => [pipeline.key, pipeline]));
+      const pipelines = new Map(await Promise.all([...specs.values()].map(async ({ key, code }) =>
+        [key, await this._pipelineAsync(key, code) as GPUComputePipeline] as const
+      )));
+      await device.queue.onSubmittedWorkDone();
+      if (!isActive() || this._disposed) return undefined;
+      this._destroyLayered();
+      this._retainTileShapes([]);
+      releaseTileOutput();
+      device.pushErrorScope('validation');
+      device.pushErrorScope('out-of-memory');
+      let output: GPUBuffer | undefined;
+      let workspace: LayeredExecution | undefined;
+      let failure: unknown;
+      try {
+        output = this._resources.track('gpu-buffer', device.createBuffer({
+          label: 'oidn/rows/output', size: plan.outputBytes, usage: GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+        }));
+        workspace = new LayeredExecution(device, this._resources, plan, width, height, output, jobs, pipelines);
+      } catch (error) {
+        failure = error;
+      }
+      const [oom, validation] = await Promise.all([device.popErrorScope(), device.popErrorScope()]);
+      if (workspace && !oom && !validation && isActive() && !this._disposed) {
+        this._layered = workspace;
+        return workspace;
+      }
+      if (workspace) workspace.dispose();
+      else this._releaseBuffer(output);
+      if (oom) {
+        rejected.bands.add(band);
+        continue;
+      }
+      if (failure || validation) throw failure ?? validation;
+      return undefined;
+    }
+    return undefined;
+  }
+
+  /** @internal Retires the other path's workspace before allocating tiles. */
+  retireLayered() {
+    if (this._layered) return this._asyncDevice.queue.onSubmittedWorkDone().then(() => this._destroyLayered());
+    return undefined;
+  }
+
+  private _destroyLayered() {
+    this._layered?.dispose();
+    this._layered = undefined;
+  }
+
+  override dispose() {
+    this._destroyLayered();
+    super.dispose();
   }
 
   /** @internal Prepares an expanded layout before any of its tiles are submitted. */

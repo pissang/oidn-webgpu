@@ -15,6 +15,8 @@ import {
   OIDN_TILE_ALIGNMENT
 } from './tileScheduler';
 import { DefaultGPUTilePlanner, tileInputShapes } from './defaultGPUTilePlanner';
+import { layeredBudget } from './layeredPlan';
+import type { LayeredExecution } from './layeredExecution';
 import {
   detectUNetModelSpec,
   OIDN_UNET_SMALL_SPEC,
@@ -99,7 +101,7 @@ class UNet {
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
-  private _automaticTilePreparation?: Promise<boolean>;
+  private _automaticTilePreparation?: Promise<unknown>;
   private _lastExecution?: UNetExecutionStats;
   private _profileNextImage = false;
   private _lastImageProfile?: NativeUNetExecutionProfile;
@@ -240,6 +242,8 @@ class UNet {
     const shapes = tileInputShapes(plan);
     const pending = this._automaticTilePreparation;
     if (pending) await pending.catch(() => undefined);
+    const retired = this._nativeExecutor?.retireLayered?.();
+    if (retired) await retired;
     await this._webNNExecutor?.prewarm(shapes);
     this._nativeExecutor?.prewarm(shapes);
   }
@@ -881,18 +885,73 @@ class UNet {
       }
     };
 
+    const runLayered = async (layered: LayeredExecution) => {
+      const start = now();
+      layered.submit([color.data, albedo?.data, normal?.data].filter(
+        (buffer): buffer is GPUBuffer => buffer instanceof GPUBuffer
+      ));
+      const gpuDone = this._device.queue.onSubmittedWorkDone().then(now);
+      void gpuDone.catch(() => undefined);
+      const output = { data: layered.output, width, height };
+      if (progress) await progress(output as any, undefined, new Tile(0, 0, width, height), 0, 1);
+      const tileTime = await gpuDone - start;
+      if (state !== 'active') return;
+      this._lastExecution = {
+        width, height, tileCount: 1, tileColumns: 1, tileRows: 1, tileOverlap: 0,
+        inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1,
+        durationMs: now() - executionStartTime,
+        tileTimeMs: { min: tileTime, median: tileTime, mean: tileTime, max: tileTime }
+      };
+      unregisterDeviceLoss();
+      await done(output as any);
+      if (state === 'active') state = 'settled';
+    };
+
+    const prepare = async <Result>(pending: Promise<Result>) => {
+      this._automaticTilePreparation = pending;
+      try {
+        return await pending;
+      } finally {
+        if (this._automaticTilePreparation === pending) this._automaticTilePreparation = undefined;
+      }
+    };
+
     const startExecution = async () => {
       const pending = this._automaticTilePreparation;
       if (pending) await pending.catch(() => undefined);
       if (state !== 'active') return;
-      if (defaultPlanner && this._nativeExecutor) {
-        const executor = this._nativeExecutor;
+      const executor = this._nativeExecutor;
+      if (defaultPlanner && executor) {
         const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
         const limits = this._device.limits;
         const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
         const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
           (w, h) => executor.tileFootprint(w, h));
         let candidate = selectCandidate();
+        if (!profileImage && executor.subgroupsAvailable && width * height >= 1280 * 720) {
+          const tileShapes = tileInputShapes(candidate ?? fallbackPlan);
+          const footprints = tileShapes.map((shape) => executor.tileFootprint(shape.width, shape.height));
+          if (footprints.every((value) => value !== undefined)) {
+            const fallbackBytes = Math.max(80, width * height * 16) + weightBytes + 16 * 1024 +
+              footprints.reduce((sum, footprint) => sum + footprint!.bytes, 0);
+            const layered = await prepare(executor.prepareLayered(
+              width, height, layeredBudget(fallbackBytes), hdr, this._hdrTransfer,
+              () => state === 'active',
+              () => {
+                this._dataProcessGPU?.dispose();
+                this._dataProcessGPU = undefined;
+              }
+            ));
+            if (state !== 'active') return;
+            if (layered) {
+              await runLayered(layered);
+              return;
+            }
+          }
+        }
+        const retired = executor.retireLayered?.();
+        if (retired) await prepare(retired);
+        if (state !== 'active') return;
         while (candidate) {
           const shapes = tileInputShapes(candidate);
           const preparation = executor.prepareLargerTileShapes(shapes, () => state === 'active');
@@ -900,13 +959,7 @@ class UNet {
             plan = candidate;
             break;
           }
-          this._automaticTilePreparation = preparation;
-          let ready: boolean;
-          try {
-            ready = await preparation;
-          } finally {
-            if (this._automaticTilePreparation === preparation) this._automaticTilePreparation = undefined;
-          }
+          const ready = await prepare(preparation);
           if (state !== 'active') return;
           if (ready) {
             plan = candidate;
@@ -915,6 +968,9 @@ class UNet {
           defaultPlanner.rejectAllocation(candidate);
           candidate = selectCandidate();
         }
+      } else {
+        const retired = executor?.retireLayered?.();
+        if (retired) await prepare(retired);
       }
       await executeTile(0);
     };

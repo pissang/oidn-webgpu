@@ -1,15 +1,15 @@
-import { WORKGROUP_SIZE, WGPUComputePass } from './WGPUComputePass';
+import { WORKGROUP_SIZE, WGPUComputePass } from './WGPUComputePass.js';
 import {
   hdrForwardWGSL,
   hdrInverseWGSL,
   hdrTransferFuncCPU,
   hdrTransferFuncInverseCPU,
   type HDRTransfer
-} from './hdrTransfer';
-import { sanitizeWGSL } from './sanitize';
-import type { NativeUNetPrecision } from './nativeUNet';
-export { avgLogLum, hdrTransferFuncCPU, hdrTransferFuncInverseCPU } from './hdrTransfer';
-export type { HDRTransfer } from './hdrTransfer';
+} from './hdrTransfer.js';
+import { sanitizeWGSL } from './sanitize.js';
+import type { NativeUNetPrecision } from './nativeUNet.js';
+export { avgLogLum, hdrTransferFuncCPU, hdrTransferFuncInverseCPU } from './hdrTransfer.js';
+export type { HDRTransfer } from './hdrTransfer.js';
 
 export class Tile {
   constructor(
@@ -30,6 +30,100 @@ function colorInputCode(isHDR: boolean, denoiseAlpha: boolean, inputScale: strin
 let color = vec3f(HDRForward(scaled.r), HDRForward(scaled.g), HDRForward(scaled.b));`;
   }
   return 'let color = sanitize(col.rgb, 0.0, 1.0);';
+}
+
+
+function colorOutputCode(isHDR: boolean, denoiseAlpha: boolean) {
+  return /* wgsl */ `
+// The network output may contain negative values or NaNs.
+let denoised = sanitize(col.rgb, 0.0, ${isHDR && !denoiseAlpha ? 'FLT_MAX' : '1.0'});
+if (${denoiseAlpha}) {
+  out_color[outIdx] = vec4f(raw.rgb, 1.0 - denoised.r);
+}
+else if (${isHDR}) {
+  out_color[outIdx] = vec4f(
+    vec3f(HDRInverse(denoised.r), HDRInverse(denoised.g), HDRInverse(denoised.b)) / inputScale,
+    // Pick the alpha
+    raw.a
+  );
+}
+else {
+  out_color[outIdx] = vec4f(denoised, raw.a);
+}
+`;
+}
+
+export function createLayeredOutputShader(isHDR: boolean, transfer: HDRTransfer) {
+  return /* wgsl */ `
+${hdrInverseWGSL(transfer)}
+${sanitizeWGSL}
+struct Params {
+  width: u32, networkWidth: u32, firstRow: u32, rows: u32, sourceRow: u32,
+}
+@group(0) @binding(0) var<storage, read> in_color: array<vec4f>;
+@group(0) @binding(1) var<storage, read> in_raw: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> out_color: array<vec4f>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+@compute @workgroup_size(${WORKGROUP_SIZE}, ${WORKGROUP_SIZE})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= params.width || gid.y >= params.rows) { return; }
+  let row = gid.y + params.firstRow;
+  let inIdx = (row - params.sourceRow) * params.networkWidth + gid.x;
+  let outIdx = row * params.width + gid.x;
+  let col = in_color[inIdx];
+  let raw = in_raw[outIdx];
+  let inputScale = 1.0;
+  ${colorOutputCode(isHDR, false)}
+}
+`;
+}
+
+export function createPackedInputShader(
+  precision: NativeUNetPrecision,
+  sourceCount: number,
+  isHDR: boolean,
+  transfer: HDRTransfer,
+  denoiseAlpha = false
+) {
+  const names = ['color', 'albedo', 'normal'].slice(0, sourceCount);
+  const channels = names.flatMap((name) => ['r', 'g', 'b'].map((channel) => `${name}.${channel}`));
+  const blocks = Math.ceil(channels.length / 4);
+  const type = precision === 'fp16' ? 'vec4<f16>' : 'vec4f';
+  return /* wgsl */ `
+${precision === 'fp16' ? 'enable f16;' : ''}
+${hdrForwardWGSL(transfer)}
+${sanitizeWGSL}
+struct Params {
+  imageSize: vec2i,
+  tileSize: vec2i,
+  tileOffset: vec2i,
+}
+${names.map((name, binding) =>
+  `@group(0) @binding(${binding}) var<storage, read> in_${name}: array<vec4f>;`
+).join('\n')}
+@group(0) @binding(${names.length}) var<storage, read_write> outData: array<${type}>;
+@group(0) @binding(${names.length + 1}) var<uniform> params: Params;
+
+@compute @workgroup_size(${WORKGROUP_SIZE}, ${WORKGROUP_SIZE})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let xy = vec2i(gid.xy);
+  if (any(xy >= params.tileSize)) { return; }
+  let outIdx = (xy.y * params.tileSize.x + xy.x) * ${blocks};
+  let position = xy + params.tileOffset;
+  if (any(position < vec2i(0)) || any(position >= params.imageSize)) {
+${Array.from({ length: blocks }, (_, block) => `outData[outIdx + ${block}] = ${type}(0.0);`).join('\n    ')}
+return;
+  }
+  let inIdx = position.y * params.imageSize.x + position.x;
+  let col = in_color[inIdx];
+  ${colorInputCode(isHDR, denoiseAlpha, '1.0')}
+  ${names.slice(1).map((name) => `let ${name} = sanitize(in_${name}[inIdx].rgb, 0.0, 1.0);`).join('\n  ')}
+  ${Array.from({ length: blocks }, (_, block) => {
+const lanes = [0, 1, 2, 3].map((lane) => channels[block * 4 + lane] ?? '0.0');
+return `outData[outIdx + ${block}] = ${type}(vec4f(${lanes.join(', ')}));`;
+  }).join('\n  ')}
+}`;
 }
 
 export class GPUDataProcess {
@@ -232,21 +326,7 @@ let raw = ${
           : 'in_raw[outIdx]'
       };
 
-// The network output may contain negative values or NaNs.
-let denoised = sanitize(col.rgb, 0.0, ${isHDR && !denoiseAlpha ? 'FLT_MAX' : '1.0'});
-if (${denoiseAlpha}) {
-  out_color[outIdx] = vec4f(raw.rgb, 1.0 - denoised.r);
-}
-else if (${isHDR}) {
-  out_color[outIdx] = vec4f(
-    vec3f(HDRInverse(denoised.r), HDRInverse(denoised.g), HDRInverse(denoised.b)) / inputScale,
-    // Pick the alpha
-    raw.a
-  );
-}
-else {
-  out_color[outIdx] = vec4f(denoised, raw.a);
-}
+${colorOutputCode(isHDR, denoiseAlpha)}
 `
     });
   }
@@ -349,44 +429,9 @@ else {
     const key = `${precision}/${inputBuffers.length}/${denoiseAlpha}`;
     let pipeline = this._packedInputPipelines.get(key);
     if (!pipeline) {
-      const names = ['color', 'albedo', 'normal'].slice(0, inputBuffers.length);
-      const channels = names.flatMap((name) => ['r', 'g', 'b'].map((channel) => `${name}.${channel}`));
-      const blocks = Math.ceil(channels.length / 4);
-      const type = precision === 'fp16' ? 'vec4<f16>' : 'vec4f';
-      const code = /* wgsl */ `
-${precision === 'fp16' ? 'enable f16;' : ''}
-${hdrForwardWGSL(this._hdrTransfer)}
-${sanitizeWGSL}
-struct Params {
-  imageSize: vec2i,
-  tileSize: vec2i,
-  tileOffset: vec2i,
-}
-${names.map((name, binding) =>
-  `@group(0) @binding(${binding}) var<storage, read> in_${name}: array<vec4f>;`
-).join('\n')}
-@group(0) @binding(${names.length}) var<storage, read_write> outData: array<${type}>;
-@group(0) @binding(${names.length + 1}) var<uniform> params: Params;
-
-@compute @workgroup_size(${WORKGROUP_SIZE}, ${WORKGROUP_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let xy = vec2i(gid.xy);
-  if (any(xy >= params.tileSize)) { return; }
-  let outIdx = (xy.y * params.tileSize.x + xy.x) * ${blocks};
-  let position = xy + params.tileOffset;
-  if (any(position < vec2i(0)) || any(position >= params.imageSize)) {
-    ${Array.from({ length: blocks }, (_, block) => `outData[outIdx + ${block}] = ${type}(0.0);`).join('\n    ')}
-    return;
-  }
-  let inIdx = position.y * params.imageSize.x + position.x;
-  let col = in_color[inIdx];
-  ${colorInputCode(this._isHDR, denoiseAlpha, '1.0')}
-  ${names.slice(1).map((name) => `let ${name} = sanitize(in_${name}[inIdx].rgb, 0.0, 1.0);`).join('\n  ')}
-  ${Array.from({ length: blocks }, (_, block) => {
-    const lanes = [0, 1, 2, 3].map((lane) => channels[block * 4 + lane] ?? '0.0');
-    return `outData[outIdx + ${block}] = ${type}(vec4f(${lanes.join(', ')}));`;
-  }).join('\n  ')}
-}`;
+      const code = createPackedInputShader(
+        precision, inputBuffers.length, this._isHDR, this._hdrTransfer, denoiseAlpha
+      );
       pipeline = device.createComputePipeline({
         label: 'oidn/forward-packed',
         layout: 'auto',

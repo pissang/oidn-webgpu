@@ -2855,7 +2855,7 @@ export class NativeUNetCore {
 
   protected _model: UNetModelGraph;
   private _gemmByOutputBlocks = new Map<number, Readonly<Required<NativeUNetGemmOptions>>>();
-  private _packedConvs = new Map<string, PackedConvBuffers>();
+  protected _packedConvs = new Map<string, PackedConvBuffers>();
   protected _pipelineCache: Map<string, OIDNGPUComputePipeline>;
   protected _executionCache = new Map<string, CachedExecution>();
   protected _retiredExecutions = new Set<CachedExecution>();
