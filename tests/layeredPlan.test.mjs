@@ -9,16 +9,30 @@ import { parseTZA } from '../lib/tza.js';
 
 const mib = 1024 ** 2;
 
-function imagePlan(width, height) {
-  const path = new URL('../weights/rt_hdr_alb_nrm_small.tza', import.meta.url);
+function imagePlan(width, height, large = false) {
+  const path = new URL(large ? '../weights/rt_hdr_calb_cnrm_large.tza' : '../weights/rt_hdr_alb_nrm_small.tza', import.meta.url);
   const model = validateUNetModel(parseTZA(Uint8Array.from(readFileSync(path)).buffer));
   return planModelExecution(model, Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16,
-    { fuseConvPool: true });
+    { fuseConvPool: !large });
 }
 
 test('uses the larger of the fixed and relative workspace budgets', () => {
   assert.equal(layeredBudget(142 * mib), 256 * mib);
   assert.equal(layeredBudget(224 * mib), 280 * mib);
+});
+
+test('Large keeps its half-resolution intermediates in range while splitting the lower graph', () => {
+  const width = 1920, height = 1080;
+  const plan = planLayeredImage(imagePlan(width, height, true), width, height, 128, 256);
+  const split = splitLayeredDispatches(plan, true);
+  assert.ok(plan.arenaBytes + plan.outputBytes < 256 * mib);
+  for (const job of plan.jobs.filter(({ stage, node }) => stage === 2 && node)) {
+    const parts = split.jobs.filter(({ node }) => node === job.node);
+    assert.ok(parts.length > 1);
+    assert.equal(parts[0].rows.start, job.rows.start);
+    assert.equal(parts.at(-1).rows.end, job.rows.end);
+    assert.deepEqual(parts.map(({ rows }) => rows.start), [job.rows.start, ...parts.slice(0, -1).map(({ rows }) => rows.end)]);
+  }
 });
 
 test('pacing learns each stage and keeps headroom before growing a batch', () => {

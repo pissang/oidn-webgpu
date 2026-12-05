@@ -190,6 +190,8 @@ class UNet {
         const narrow = validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
           validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41;
         this._layeredMinPixels = narrow ? 1920 * 1080 : 1280 * 720;
+      } else if (this._preferLargerGPUTiles && modelSpec === OIDN_UNET_LARGE_SPEC) {
+        this._layeredMinPixels = 1280 * 720;
       }
     }
   }
@@ -977,7 +979,8 @@ class UNet {
         const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
           (w, h) => executor.tileFootprint(w, h));
         let candidate = selectCandidate();
-        if (!this._layeredInUse && executor.subgroupsAvailable && width * height >= (this._layeredMinPixels ?? Infinity)) {
+        const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;
+        if (!this._layeredInUse && layeredKernels && width * height >= (this._layeredMinPixels ?? Infinity)) {
           const tileShapes = tileInputShapes(candidate ?? fallbackPlan);
           const footprints = tileShapes.map((shape) => executor.tileFootprint(shape.width, shape.height));
           if (footprints.every((value) => value !== undefined)) {
