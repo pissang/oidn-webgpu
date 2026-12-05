@@ -1,6 +1,7 @@
 import { parseTZA } from './tza';
 import UNet from './UNet';
 import type { UNetEngineSetting, UNetExecutionStats } from './UNet';
+import type { Quality } from './quality.js';
 import { initWebGPUBackend } from './backend';
 import type { DynamicTileSetting } from './tileScheduler';
 import type { UNetModelSpec } from './modelSpec';
@@ -73,6 +74,8 @@ export interface UNetOptions {
   engine?: UNetEngineSetting;
   /** `auto` selects FP16 when shader-f16 was enabled on the GPUDevice. */
   precision?: NativeUNetPrecisionSetting;
+  /** Denoising quality. Defaults to 'high'; 'balanced' currently aliases 'high'. The 'fast' tier is experimental. */
+  quality?: Quality;
   /** `auto` selects convolution kernels per layer. */
   kernel?: NativeUNetKernelSetting;
   /**
@@ -92,6 +95,7 @@ export interface UNetOptions {
 }
 
 export type { UNetEngineSetting, UNetExecutionStats } from './UNet';
+export type { Quality } from './quality.js';
 export type { HDRTransfer } from './process';
 export { WebNNUNetExecutor } from './webnnUNet';
 export type { WebNNRuntimeSupport, WebNNUNetOptions } from './webnnUNet';

@@ -32,6 +32,7 @@ import {
   type NativeUNetPrecisionSetting
 } from './nativeUNet';
 import { WebNNUNetExecutor } from './webnnUNet';
+import type { Quality } from './quality.js';
 
 export type UNetEngineSetting = 'auto' | 'wgsl' | 'webnn';
 
@@ -97,6 +98,7 @@ class UNet {
   private _modelSpec: UNetModelSpec;
   private _inputChannels: number;
   private _engine: UNetEngineSetting;
+  private _quality: Quality;
 
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
@@ -132,6 +134,7 @@ class UNet {
       engine?: UNetEngineSetting;
       /** Arithmetic/storage precision used by the native WGSL executor. */
       precision?: NativeUNetPrecisionSetting;
+      quality?: Quality;
       /** Convolution kernel selection for the WGSL runtime. */
       kernel?: NativeUNetKernelSetting;
       gemm?: NativeUNetGemmOptions;
@@ -144,6 +147,10 @@ class UNet {
     this._hdr = opts.hdr || false;
     this._hdrTransfer = opts.hdrTransfer ?? 'pu';
     this._engine = opts.engine ?? 'auto';
+    this._quality = opts.quality ?? 'high';
+    if (this._quality !== 'high' && this._quality !== 'balanced' && this._quality !== 'fast') {
+      throw new Error(`Unsupported quality: ${this._quality}`);
+    }
     const modelSpec = opts.modelSpec ?? detectUNetModelSpec(hostTensors);
     const validatedModel = validateUNetModel(hostTensors, modelSpec);
     this._modelSpec = validatedModel.spec;
@@ -176,6 +183,7 @@ class UNet {
         validatedModel,
         {
           precision: opts.precision,
+          quality: this._quality,
           kernel: opts.kernel,
           gemm: opts.gemm,
           subgroupMatrix: opts.subgroupMatrix
@@ -260,6 +268,7 @@ class UNet {
       configuredEngine: this._engine,
       gpuEngine: this._webNNExecutor ? 'webnn' as const : 'wgsl' as const,
       precision: (this._webNNExecutor ?? this._nativeExecutor!).precision,
+      quality: this._quality,
       kernel: this._nativeExecutor
         ? {
             configured: this._nativeExecutor.kernelSetting,

@@ -1,9 +1,11 @@
-// Browser-only experiment. Intermediate transforms stay in the workgroup.
+import type { HostTensor } from './tza.js';
+
+// Browser-only Winograd F(2×2, 3×3). Intermediate transforms stay in the workgroup.
 // The optional mixed variant rounds both operands and four-term sums to FP16.
 const G = [[1, 0, 0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0, 0, 1]];
-const roundChannels = (count) => Math.ceil(count / 4) * 4;
+const roundChannels = (count: number) => Math.ceil(count / 4) * 4;
 
-function decodeHalf(bits) {
+function decodeHalf(bits: number) {
   const exponent = (bits >>> 10) & 31;
   const fraction = bits & 1023;
   const sign = bits & 32768 ? -1 : 1;
@@ -12,13 +14,13 @@ function decodeHalf(bits) {
   return sign * (1024 + fraction) * 2 ** (exponent - 25);
 }
 
-export function transformWinogradWeights(tensor, inputChannels, outputChannels) {
+export function transformWinogradWeights(tensor: HostTensor, inputChannels: number, outputChannels: number) {
   const input = roundChannels(inputChannels), output = roundChannels(outputChannels);
   const packed = new Float32Array(16 * input * output);
   const data = new DataView(tensor.data.buffer, tensor.data.byteOffset, tensor.data.byteLength);
   const half = tensor.desc.dataType === 'Float16';
-  const read = half ? (index) => decodeHalf(data.getUint16(index * 2, true))
-    : (index) => data.getFloat32(index * 4, true);
+  const read = half ? (index: number) => decodeHalf(data.getUint16(index * 2, true))
+    : (index: number) => data.getFloat32(index * 4, true);
   for (let out = 0; out < outputChannels; out++) {
     for (let channel = 0; channel < inputChannels; channel++) {
       const base = (out * inputChannels + channel) * 9;
@@ -51,7 +53,22 @@ function inputTransform() {
   return array<vec4f, 16>(${row.join(', ')});`;
 }
 
-export function createWinogradShader({ inputChannels, outputChannels, outputFP32, relu, pool, tiles, chunkBlocks, outputPerGroup, mixed = false, strips = false }) {
+interface WinogradOptions {
+  inputChannels: number;
+  outputChannels: number;
+  outputFP32: boolean;
+  relu: boolean;
+  pool: boolean;
+  tiles: number;
+  chunkBlocks: number;
+  outputPerGroup: number;
+  mixed?: boolean;
+  strips?: boolean;
+}
+
+export function createWinogradShader({
+  inputChannels, outputChannels, outputFP32, relu, pool, tiles, chunkBlocks, outputPerGroup, mixed = false, strips = false
+}: WinogradOptions) {
   const input = roundChannels(inputChannels), inBlocks = input / 4, outBlocks = roundChannels(outputChannels) / 4;
   const workgroup = Math.min(outputPerGroup, outBlocks);
   const storage = outputFP32 ? 'vec4f' : 'vec4<f16>';
@@ -75,7 +92,7 @@ export function createWinogradShader({ inputChannels, outputChannels, outputFP32
     }`;
   }).join('\n    ');
   const stores = ts.map(t => `product[(${t}u * 16u + coeff) * ${workgroup}u + outLane] = sum${t};`).join('\n  ');
-  const phase = (y, x) => `product[(t * 16u + ${y * 4 + x}u) * ${workgroup}u + outLane]`;
+  const phase = (y: number, x: number) => `product[(t * 16u + ${y * 4 + x}u) * ${workgroup}u + outLane]`;
   const inv = [0, 1, 2, 3].flatMap(x => [
     `let m0${x} = ${phase(0, x)} + ${phase(1, x)} + ${phase(2, x)};`,
     `let m1${x} = ${phase(1, x)} - ${phase(2, x)} - ${phase(3, x)};`

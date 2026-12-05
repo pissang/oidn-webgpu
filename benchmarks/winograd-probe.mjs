@@ -72,7 +72,7 @@ await mkdir(dirname(options.output), { recursive: true });
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const bundle = process.env.OIDN_WINOGRAD_BUNDLE ?? 'dist/oidn.js';
-const source = new URL('winograd-f23.js', import.meta.url);
+const source = new URL('../lib/winograd.js', import.meta.url);
 const weights = new Map(selectedModels.map((model) => [model, `weights/${model}.tza`]));
 const server = await startServer(new Map([
   ['/oidn.js', bundle],
@@ -300,6 +300,12 @@ try {
         for(let i=0;i<warmup && !verifyOnly;i++) for(const net of Object.values(nets)) await execute(net);
         const beforeOutput = await read(before), afterOutput = await read(after);
         const accuracyLayouts = {before: executionLayout(before), after: executionLayout(after)};
+        const stripJobs = after._nativeExecutor._layered?.plan.jobs;
+        const stripGeometry = stripJobs && Object.fromEntries(layers.filter(({changed}) => changed).map((layer) => [
+          layer.id, stripJobs.filter(({node}) => (node?.node.conv?.id ?? node?.node.id) === layer.id).map(({rows, node}) => ({
+            start: rows.start, end: rows.end, width: node.outputShape.width, height: node.outputShape.height
+          }))
+        ]));
         const fp32 = await makeNet('fp32', true);
         const reference = await read(fp32, true);
         fp32.dispose();
@@ -351,7 +357,7 @@ try {
         weights.forEach((buffer)=>buffer.destroy());
         device.destroy();
         if(errors.length)throw new Error(errors.join('\n'));
-        return {width,height,adapter:{vendor,architecture,description,deviceID,isFallbackAdapter},limits,hdr,aux,layers,blocks,accuracy,accuracyLayouts,
+        return {width,height,adapter:{vendor,architecture,description,deviceID,isFallbackAdapter},limits,hdr,aux,layers,blocks,accuracy,accuracyLayouts,stripGeometry,
           transformedWeightsBytes:weights.reduce((sum,buffer)=>sum+buffer.size,0)};
       },{model,width,height,runs,warmup:report.warmup,blockWarmup:report.blockWarmup,settings,verifyOnly:options['verify-only'],
         requiredVendor:options['require-vendor'],layout:options.layout,selectedLayers:layerPlan?.[`${model}:${size}`]});

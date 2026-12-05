@@ -6,17 +6,19 @@ const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     output: { type: 'string' },
+    quality: { type: 'string', default: 'high' },
     check: { type: 'boolean', default: false },
     'per-layer': { type: 'boolean', default: false },
     help: { type: 'boolean', default: false }
   }
 });
 if (options.help) {
-  console.log(`Usage: node benchmarks/winograd-screen.mjs M4.json NVIDIA.json --output layers.json
+  console.log(`Usage: node benchmarks/winograd-screen.mjs REPORT.json [REPORT.json ...] --quality high|fast --output layers.json
        node benchmarks/winograd-screen.mjs --check [--per-layer] SELECTED.json`);
   process.exit(0);
 }
-if (options.check ? positionals.length !== 1 || options.output : positionals.length < 2 || !options.output) {
+if (!['high', 'fast'].includes(options.quality) ||
+    (options.check ? positionals.length !== 1 || options.output : !positionals.length || !options.output)) {
   throw new Error('Use --help for layer selection and comparison commands');
 }
 
@@ -57,6 +59,13 @@ function layouts(blocks, name, field) {
     entry.path === 'strips' ? `strips:${entry.band}` : `tiles:${entry.tileColumns}x${entry.tileRows}`))].sort();
 }
 
+function matchedLayout(blocks, layout) {
+  const before = layouts(blocks, 'before', 'profileLayouts');
+  const after = layouts(blocks, 'after', 'profileLayouts');
+  return (before.length === 1 && after.length === 1 && before[0] === after[0]) ||
+    (before.length === 0 && after.length === 0 && (layout ?? 'whole') === 'whole');
+}
+
 const reports = await Promise.all(positionals.map(async (file) => {
   const report = JSON.parse(await readFile(file, 'utf8'));
   if (report.runs < 21 || !report.cases.length) throw new Error('Expected at least 21 samples per block');
@@ -86,10 +95,7 @@ if (options.check) {
   if (options['per-layer']) {
     for (const entry of cases) {
       const {blocks, model, size, layers} = entry;
-      const control = layouts(blocks, 'before', 'profileLayouts');
-      const candidate = layouts(blocks, 'after', 'profileLayouts');
-      const matched = (control.length === 1 && candidate.length === 1 && control[0] === candidate[0]) ||
-        (control.length === 0 && candidate.length === 0 && (layout ?? 'whole') === 'whole');
+      const matched = matchedLayout(blocks, layout);
       console.log(model, size);
       console.table(layers.filter(({changed}) => changed).map((layer) => {
         const times = (b) => b.profiles.map((p) => p[layer.profileId]);
@@ -106,9 +112,9 @@ if (options.check) {
   const comparable = ({settings, layout}) =>
     [settings.tiles, settings.chunkBlocks, settings.outputPerGroup, settings.mixed, layout ?? 'whole'].join('/');
   const [first] = reports;
-  if (first.settings.mixed || (first.layout ?? 'whole') !== 'whole' ||
-      reports.some((report) => comparable(report) !== comparable(first))) {
-    throw new Error('Layer screening requires matching FP32-coefficient configurations with one whole-image tile');
+  const fast = options.quality === 'fast';
+  if (!!first.settings.mixed !== fast || reports.some((report) => comparable(report) !== comparable(first))) {
+    throw new Error('Layer screening requires reports with matching settings for the selected quality');
   }
   const key = ({model, size}) => `${model}:${size}`;
   const byCase = reports.map((report) => new Map(report.cases.map((entry) => [key(entry), entry])));
@@ -119,10 +125,10 @@ if (options.check) {
       throw new Error(`Missing matching case ${name}`);
     }
     const chosen = entry.layers.filter(({changed, id, inputChannels, outputChannels}) =>
-      changed && id !== 'dec_conv0' && !(outputChannels === 32 && (inputChannels === 32 || inputChannels === 64)) &&
-      matches.every((result) => {
+      changed && (fast || (id !== 'dec_conv0' && !(outputChannels === 32 && (inputChannels === 32 || inputChannels === 64)))) &&
+      matches.every((result, index) => {
         const current = result.layers.find((layer) => layer.id === id);
-        return current?.changed && faster(result, current);
+        return current?.changed && matchedLayout(result.blocks, reports[index].layout) && faster(result, current);
       })).map(({id}) => id);
     console.log(name, chosen.join(', '));
     return [name, chosen];

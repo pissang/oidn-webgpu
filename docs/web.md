@@ -41,6 +41,7 @@ The promise resolves after the TZA file is validated and shape-independent shade
 | `hdr` | `boolean` | `false` | Color is linear HDR. Must match the weights. |
 | `hdrTransfer` | `'pu' \| 'log'` | `'pu'` | `'log'` for RTLightmap weights. Ignored for LDR. |
 | `precision` | `'auto' \| 'fp16' \| 'fp32'` | `'auto'` | `auto` uses FP16 when the device has `shader-f16`. `fp16` throws without it. FP16 output differs slightly from FP32. |
+| `quality` | `'high' \| 'balanced' \| 'fast'` | `'high'` | Selects a [quality tier](#quality). `fast` is experimental. |
 | `maxTileSize` | `number` | see [Tiling](#tiling-and-scheduling) | Hard upper bound for an output tile edge, in pixels, when specified. |
 | `dynamicTile` | `boolean \| DynamicTileOptions` | `true` | Adaptive tile size; see [Tiling](#tiling-and-scheduling). |
 | `modelSpec` | `UNetModelSpec` | detected | Graph for weights that no built-in descriptor matches; see [New or custom OIDN models](#new-or-custom-oidn-models). |
@@ -202,13 +203,30 @@ Set `maxTileSize`, `dynamicTile` options, `wholeImage` or `tileOverlap` to contr
 
 FP16 halves activation and weight storage and is the default where `shader-f16` exists; its speedup depends on the GPU. Use `precision: 'fp32'` when results must not depend on `shader-f16` availability.
 
+### Quality
+
+| Browser `quality` | Native Rust `Quality` | Native C value | Browser behavior |
+| --- | --- | --- | --- |
+| `'high'` | `Quality::High` | `OIDNW_QUALITY_HIGH` | Default kernel policy. |
+| `'balanced'` | `Quality::Balanced` | `OIDNW_QUALITY_BALANCED` | Currently uses the `high` policy. |
+| `'fast'` | `Quality::Fast` | `OIDNW_QUALITY_FAST` | Experimental. Uses mixed-precision Winograd on selected FP16 WGSL layers, with FP16 coefficients and four-term partial sums followed by FP32 accumulation. |
+
+The browser and native tiers have corresponding names. Native `Quality::Fast` selects FP16 matrix accumulation when supported. Browser `fast` can change output values and needs extra GPU storage for transformed weights. Explicit `kernel`, `gemm` or `subgroupMatrix` settings take precedence. FP32 and WebNN use their usual kernels.
+
+The browser Winograd table currently applies to Apple adapters with `shader-f16`, `subgroups` and at least 20 KiB of compute workgroup storage. For rectangular tiles it matches the actual aligned input tile size, including overlap and padding. For row strips it matches the network size rounded up to multiples of 16 and the selected strip height. Shapes or adapters without a matching entry use the original kernels.
+
+| Built-in weights | Eligible input tile sizes | Eligible row-strip network size and strip height |
+| --- | --- | --- |
+| Small | 640 × 368, 1280 × 720, 1920 × 1088 | 1920 × 1088, 256 rows |
+| Standard and Large | 1280 × 720, 1920 × 1088 | — |
+
 ## Inspect and profile
 
-`unet.getRuntimeInfo()` returns the resolved configuration and last execution statistics:
+`unet.getRuntimeInfo()` returns the resolved configuration, requested quality and last execution statistics:
 
 ```ts
 {
-  gpuEngine: 'wgsl', precision: 'fp16', model: 'oidn-unet-large-v1',
+  gpuEngine: 'wgsl', precision: 'fp16', quality: 'high', model: 'oidn-unet-large-v1',
   inputChannels: 9, hdrTransfer: 'pu',
   kernel: { configured, gemm, subgroupMatrix, ... },
   dynamicTile: { enabled, currentTileSize, minTileSize, maxTileSize, targetTileTimeMs },

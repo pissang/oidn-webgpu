@@ -178,6 +178,7 @@ Run from the repository root on Windows with NVIDIA, Chrome and Node.js 22 or ne
 
 ```powershell
 npm ci
+npm run build:lib
 npm run build
 node benchmarks/winograd-probe.mjs --require-vendor nvidia --tiles 8 --runs 21 --layout whole --output benchmarks/results/nvidia-wg-whole.json
 ```
@@ -185,12 +186,14 @@ node benchmarks/winograd-probe.mjs --require-vendor nvidia --tiles 8 --runs 21 -
 Save the matching Apple M4 Max FP32-coefficient whole-image report as `benchmarks/results/m4-wg-whole.json`. Generate the candidate layer plan and rerun the selected combination with the normal layout for each size.
 
 ```powershell
-node benchmarks/winograd-screen.mjs benchmarks/results/m4-wg-whole.json benchmarks/results/nvidia-wg-whole.json --output benchmarks/results/winograd-layers.json
+node benchmarks/winograd-screen.mjs benchmarks/results/m4-wg-whole.json benchmarks/results/nvidia-wg-whole.json --quality high --output benchmarks/results/winograd-layers.json
 node benchmarks/winograd-probe.mjs --require-vendor nvidia --tiles 8 --runs 21 --layout default --layer-plan benchmarks/results/winograd-layers.json --output benchmarks/results/nvidia-wg-selected.json
 node benchmarks/winograd-screen.mjs --check --per-layer benchmarks/results/nvidia-wg-selected.json
 ```
 
-Screen by weight, measured image size and convolution. A layer must improve in both ABBA and BAAB on both adapters. Its median improvement must also clear 5% and the spread of the four baseline block medians. Keep the existing kernels for 32→32, 64→32, `dec_conv0`, upsample/concat convolutions, and cases outside the measured plan. To extend coverage, include the added sizes in both whole-image reports and the default-layout run.
+Generate separate layer lists for the two quality tiers. Use FP32-coefficient reports for `high` and `--mixed` reports with `--quality fast` for `fast`. Screen by weight, measured image size and convolution. A layer must improve in both ABBA and BAAB in every input report. Its median improvement must also clear 5% and the spread of the four baseline block medians. The `high` screen keeps the existing kernels for 32→32, 64→32 and `dec_conv0`. The `fast` screen uses its own measured timings for those layers. Both retain upsample/concat convolutions.
+
+For default Winograd selection, use the adapter vendor reported by `GPUDevice.adapterInfo.vendor`, which comes from `GPUAdapter.info.vendor`. Enable a policy only for a validated vendor and model signature. Match rectangular tiles by aligned input width and height. Match row strips by aligned network width and height and the actual strip height. Use the existing kernels for missing entries. To extend coverage, include the added sizes in the profiling reports and the default-layout run.
 
 Before using a selected plan by default, check end-to-end P50 and P95 in the normal layout, including any row-strip execution. For a plan shared by NVIDIA and Apple, also run the selected default-layout comparison on M4 Max with `--require-vendor apple`. Repeat a pair when the difference is within baseline variation. Compare per-layer GPU medians at matching layouts and remove any selected layer that slows down. Check that `avgerror` decreases against FP32, and review maximum absolute error, non-finite values and alpha differences. Keep the benchmark reports together so each ratio can be traced to its own run.
 

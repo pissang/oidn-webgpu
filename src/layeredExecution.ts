@@ -1,4 +1,5 @@
 import type { ExecutableModelNode, ModelValueShape } from './graphOptimizer.js';
+import { winogradDimensions, winogradGroups, type WinogradConvolution } from './fastWinograd.js';
 import { layeredWork, layerInputs, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
 import { LayeredPacing } from './layeredPacing.js';
 import { arenaKernel, createRowKernel, type RowKernel } from './layeredShaders.js';
@@ -13,6 +14,7 @@ interface NodePipeline {
   dispatch: Dispatch;
   weights?: GPUBuffer;
   bias?: GPUBuffer;
+  convolution?: WinogradConvolution;
 }
 
 interface JobSpec {
@@ -140,6 +142,14 @@ export class LayeredExecution {
         nodeCache.set(node.id, base);
       }
       const [first, second] = layerInputs(node).map((id) => plan.image.valueShapes.get(id)!);
+      if (base.convolution) {
+        const { key, code } = base.convolution.shader;
+        const input = job.inputs[0];
+        const result = job.output!;
+        specs.push({ job, pipeline: { key, code }, groups: winogradGroups(base.convolution, first.width, end - start),
+          params: [...winogradDimensions(first, outputShape), start, end, input.origin, input.ring, result.origin, result.ring], node: base });
+        continue;
+      }
       let baseParams: number[];
       if (second) {
         baseParams = [outputShape.width, outputShape.height, blocks(outputShape), blocks(first) + blocks(second),

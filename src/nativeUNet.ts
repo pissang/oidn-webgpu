@@ -1,4 +1,5 @@
 import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
+import { FastWinograd, winogradDimensions, winogradGroups } from './fastWinograd.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
   LAYERED_BANDS, LAYERED_BUDGET, LAYERED_PARAM_ALLOWANCE, layeredMinimumArena, planLayeredImage, splitLayeredDispatches
@@ -16,6 +17,7 @@ import {
   type OIDNGPUQuerySet
 } from './gpuTypes.js';
 import type { ValidatedUNetModel } from './modelSpec';
+import type { Quality } from './quality.js';
 import {
   createInputPackShader,
   NativeUNetCore,
@@ -70,13 +72,57 @@ export class NativeUNetExecutor extends NativeUNetCore {
   private _layered?: LayeredExecution;
   private _layeredRejected?: { width: number; height: number; bands: Set<number> };
   private _layeredMiss?: { width: number; height: number; band?: number };
+  private _fastWinograd?: FastWinograd;
+  private _fastExecutions = new WeakSet<CachedExecution>();
 
   constructor(
     device: GPUDevice,
     model: ValidatedUNetModel,
-    options?: NativeUNetOptions
+    options?: NativeUNetOptions & { quality?: Quality }
   ) {
     super(asOIDNDevice(device), model, options, true);
+    if (options?.quality === 'fast' && this.precision === 'fp16' && this.kernelSetting === 'auto' &&
+        this.subgroupsAvailable && options.gemm === undefined && options.subgroupMatrix === undefined) {
+      this._fastWinograd = FastWinograd.create(device, model, this._resources);
+    }
+  }
+
+  override get weightBuffers() {
+    const weights = super.weightBuffers;
+    return this._fastWinograd ? [...weights, ...this._fastWinograd.weightBuffers] : weights;
+  }
+
+  protected override _execution(width: number, height: number) {
+    const execution = super._execution(width, height);
+    const winograd = this._fastWinograd;
+    if (!winograd?.ready || this._fastExecutions.has(execution)) return execution;
+    const layers = winograd.select(width, height);
+    this._fastExecutions.add(execution);
+    if (!layers.length) return execution;
+    for (const [index, {node, outputShape}] of execution.plan.plannedNodes.entries()) {
+      const convolution = winograd.convolution(node, layers, false);
+      if (!convolution) continue;
+      const inputShape = execution.plan.valueShapes.get(convolution.input)!;
+      const groups = winogradGroups(convolution, inputShape.width, outputShape.height);
+      if (groups.some((count) => count > this._device.limits.maxComputeWorkgroupsPerDimension)) continue;
+      const bias = this._packedConvs.get(node.op === 'fusedConvReluMaxPool2d' ? node.conv.id : node.id)!.bias;
+      const params = this._resources.track('gpu-buffer', this._device.createBuffer({
+        label: `oidn/winograd/${node.id}/params`, size: 16, usage: BufferUsage.UNIFORM, mappedAtCreation: true
+      }));
+      execution.ownedBuffers.push(params);
+      new Uint32Array(params.getMappedRange()).set(winogradDimensions(inputShape, outputShape));
+      params.unmap();
+      const { pipeline } = convolution.shader;
+      const bindings = this._device.createBindGroup({
+        label: `oidn/winograd/${node.id}/bindings`, layout: pipeline.getBindGroupLayout(0),
+        entries: [execution.valueBuffers.get(convolution.input)!, convolution.weight, bias,
+          execution.valueBuffers.get(node.id)!, params].map((buffer, binding) => ({ binding, resource: { buffer } }))
+      });
+      execution.nodePipelines[index] = pipeline;
+      execution.nodeBindings[index] = bindings;
+      execution.nodeDispatches[index] = groups;
+    }
+    return execution;
   }
 
   // Inputs and outputs are buffers of the browser device, so they are GPUBuffers.
@@ -169,7 +215,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
     const slots = this._planActivationSlots(plan);
     // The input uniform has four words. Each node uniform aligns to eight.
-    let bytes = 16 + 32 * plan.plannedNodes.length;
+    let bytes = 16 + 32 * plan.plannedNodes.length + 16 * (this._fastWinograd?.select(width, height).length ?? 0);
     let largestStorageBuffer = 0;
     let maxWorkgroups = 0;
     for (const { capacity } of slots) {
@@ -250,14 +296,18 @@ export class NativeUNetExecutor extends NativeUNetCore {
           plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
           stride * plan.jobs.length > limits.maxBufferSize) continue;
 
+      const winograd = this._fastWinograd;
+      const winogradLayers = winograd?.select(image.inputShape.width, image.inputShape.height, band) ?? [];
       const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, (node, shape) => {
         const spec = this._nodePipelineSpec(node, node.id === image.spec.output);
         const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
           ? node.conv.id : node.id;
         const packed = this._packedConvs.get(convId);
+        const convolution = winograd?.convolution(node, winogradLayers, true);
         return {
           spec, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, 0),
-          weights: packed?.weights as GPUBuffer | undefined, bias: packed?.bias as GPUBuffer | undefined
+          weights: (convolution?.weight ?? packed?.weights) as GPUBuffer | undefined,
+          bias: packed?.bias as GPUBuffer | undefined, convolution
         };
       });
       if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
@@ -315,6 +365,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
 
   override dispose() {
     this._destroyLayered();
+    this._fastWinograd?.dispose();
     super.dispose();
   }
 
@@ -396,6 +447,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
         return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
       }));
     }
+    await this._fastWinograd?.prepare(graph.nodes, (key, code) => this._pipelineAsync(key, code));
   }
 
   protected override _readProfile(
