@@ -1,11 +1,8 @@
 import type { ExecutableModelNode, ModelExecutionPlan, ModelValueShape, PlannedModelNode } from './graphOptimizer.js';
 
 export const LAYERED_BANDS = [256, 128, 64, 32, 16, 8, 4, 1] as const;
+export const LAYERED_BUDGET = 448 * 1024 * 1024;
 export const LAYERED_PARAM_ALLOWANCE = 256 * 1024;
-
-export function layeredBudget(fallbackBytes: number) {
-  return Math.max(256 * 1024 * 1024, Math.floor(fallbackBytes * 1.25));
-}
 
 export interface Rows {
   start: number;

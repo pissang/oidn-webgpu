@@ -1,7 +1,7 @@
 import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
-  LAYERED_BANDS, LAYERED_PARAM_ALLOWANCE, layeredMinimumArena, planLayeredImage, splitLayeredDispatches
+  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_PARAM_ALLOWANCE, layeredMinimumArena, planLayeredImage, splitLayeredDispatches
 } from './layeredPlan.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
@@ -69,7 +69,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
   private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
   private _layered?: LayeredExecution;
   private _layeredRejected?: { width: number; height: number; bands: Set<number> };
-  private _layeredMiss?: { width: number; height: number; budget: number; band?: number };
+  private _layeredMiss?: { width: number; height: number; band?: number };
 
   constructor(
     device: GPUDevice,
@@ -188,7 +188,6 @@ export class NativeUNetExecutor extends NativeUNetCore {
   prepareLayered(
     width: number,
     height: number,
-    budget: number,
     hdr: boolean,
     transfer: HDRTransfer,
     isActive: () => boolean,
@@ -197,34 +196,33 @@ export class NativeUNetExecutor extends NativeUNetCore {
   ) {
     const device = this._device as unknown as GPUDevice;
     const { limits } = device;
-    const stride = LayeredExecution.uniformStride(limits);
-    const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
-    const total = ({ arenaBytes, outputBytes, jobs }: LayeredExecution['plan']) =>
-      weightBytes + arenaBytes + outputBytes + Math.max(LAYERED_PARAM_ALLOWANCE, stride * jobs.length);
     const active = this._layered;
     if (active && active.width === width && active.height === height &&
-        (bandOverride === undefined || bandOverride === active.plan.band) && total(active.plan) <= budget) {
+        (bandOverride === undefined || bandOverride === active.plan.band)) {
       return active;
     }
     const miss = this._layeredMiss;
-    if (miss?.width === width && miss.height === height && miss.budget === budget && miss.band === bandOverride) return undefined;
+    if (miss?.width === width && miss.height === height && miss.band === bandOverride) return undefined;
     const image = planModelExecution(
       this._model, Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16, this._convPoolOptions()
     );
     const minimum = layeredMinimumArena(image, limits.minStorageBufferOffsetAlignment);
-    const fixed = weightBytes + Math.max(80, width * height * 16) + LAYERED_PARAM_ALLOWANCE;
-    if (minimum === undefined || minimum > limits.maxBufferSize || minimum + fixed > budget) {
-      this._layeredMiss = { width, height, budget, band: bandOverride };
+    const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
+    const outputBytes = Math.max(80, width * height * 16);
+    if (minimum === undefined || minimum > limits.maxBufferSize ||
+        outputBytes > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
+        minimum + weightBytes + outputBytes + LAYERED_PARAM_ALLOWANCE > LAYERED_BUDGET) {
+      this._layeredMiss = { width, height, band: bandOverride };
       return undefined;
     }
-    return this._allocateLayered(image, width, height, budget, hdr, transfer, isActive, releaseTileOutput, bandOverride);
+    return this._allocateLayered(image, width, height, weightBytes, hdr, transfer, isActive, releaseTileOutput, bandOverride);
   }
 
   private async _allocateLayered(
     image: ReturnType<typeof planModelExecution>,
     width: number,
     height: number,
-    budget: number,
+    weightBytes: number,
     hdr: boolean,
     transfer: HDRTransfer,
     isActive: () => boolean,
@@ -234,7 +232,6 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const device = this._device as unknown as GPUDevice;
     const { limits } = device;
     const stride = LayeredExecution.uniformStride(limits);
-    const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
     let rejected = this._layeredRejected;
     if (rejected?.width !== width || rejected.height !== height) {
       rejected = this._layeredRejected = { width, height, bands: new Set() };
@@ -249,7 +246,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
       const plan = splitLayeredDispatches(layout, forceMiddleRows);
       const peak = weightBytes + plan.arenaBytes + plan.outputBytes +
         Math.max(LAYERED_PARAM_ALLOWANCE, stride * plan.jobs.length);
-      if (peak > budget || plan.arenaBytes > limits.maxBufferSize ||
+      if (peak > LAYERED_BUDGET || plan.arenaBytes > limits.maxBufferSize ||
           plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
           stride * plan.jobs.length > limits.maxBufferSize) continue;
 
@@ -301,7 +298,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
       if (failure || validation) throw failure ?? validation;
       return undefined;
     }
-    this._layeredMiss = { width, height, budget, band: bandOverride };
+    this._layeredMiss = { width, height, band: bandOverride };
     return undefined;
   }
 

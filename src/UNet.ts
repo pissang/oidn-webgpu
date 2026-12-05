@@ -15,7 +15,6 @@ import {
   OIDN_TILE_ALIGNMENT
 } from './tileScheduler';
 import { DefaultGPUTilePlanner, tileInputShapes } from './defaultGPUTilePlanner';
-import { layeredBudget } from './layeredPlan';
 import type { LayeredExecution } from './layeredExecution';
 import {
   detectUNetModelSpec,
@@ -102,7 +101,6 @@ class UNet {
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
   private _layeredMinPixels?: number;
-  private _layeredBudgets = new Map<string, number>();
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   private _automaticTilePreparation?: Promise<unknown>;
   private _layeredInUse = false;
@@ -974,46 +972,29 @@ class UNet {
       if (state !== 'active') return;
       const executor = this._nativeExecutor;
       if (defaultPlanner && executor) {
-        const { initialTileSize, minTileSize, targetTileTimeMs } = this._dynamicTileController;
-        const limits = this._device.limits;
-        const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
         const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;
         if (!this._layeredInUse && layeredKernels && width * height >= (this._layeredMinPixels ?? Infinity)) {
-          const key = `${width}x${height}`;
-          let budget = this._layeredBudgets.get(key);
-          if (budget === undefined) {
-            // Adaptive timing may change the P1 grid. Use the original default
-            // grid so timing cannot switch between two outputs for this size.
-            const initialPlan = adaptiveTileSize === initialTileSize ? fallbackPlan
-              : planTileGrid(width, height, initialTileSize, defaultTileOverlap);
-            const footprints = tileInputShapes(initialPlan).map(({ width, height }) => executor.tileFootprint(width, height));
-            if (footprints.every((footprint) => footprint !== undefined)) {
-              const bytes = Math.max(80, width * height * 16) + weightBytes + 16 * 1024 +
-                footprints.reduce((sum, footprint) => sum + footprint!.bytes, 0);
-              budget = layeredBudget(bytes);
-              this._layeredBudgets.set(key, budget);
+          const preparation = executor.prepareLayered(
+            width, height, hdr, this._hdrTransfer,
+            () => state === 'active',
+            () => {
+              this._dataProcessGPU?.dispose();
+              this._dataProcessGPU = undefined;
             }
-          }
-          if (budget !== undefined) {
-            const preparation = executor.prepareLayered(
-              width, height, budget, hdr, this._hdrTransfer,
-              () => state === 'active',
-              () => {
-                this._dataProcessGPU?.dispose();
-                this._dataProcessGPU = undefined;
-              }
-            );
-            const layered = preparation instanceof Promise ? await prepare(preparation) : preparation;
-            if (state !== 'active') return;
-            if (layered) {
-              await runLayered(layered);
-              return;
-            }
+          );
+          const layered = preparation instanceof Promise ? await prepare(preparation) : preparation;
+          if (state !== 'active') return;
+          if (layered) {
+            await runLayered(layered);
+            return;
           }
         }
         const retired = this._layeredInUse ? undefined : executor.retireLayered?.();
         if (retired) await prepare(retired);
         if (state !== 'active') return;
+        const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
+        const limits = this._device.limits;
+        const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
         const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
           (w, h) => executor.tileFootprint(w, h));
         let candidate = selectCandidate();

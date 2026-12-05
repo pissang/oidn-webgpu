@@ -240,7 +240,6 @@ export class DynamicTileController {
   readonly enabled: boolean;
   readonly maxTileSize: number;
   readonly minTileSize: number;
-  readonly initialTileSize: number;
   readonly targetTileTimeMs: number;
 
   private _tileSize: number;
@@ -271,7 +270,7 @@ export class DynamicTileController {
         OIDN_TILE_ALIGNMENT
       )
     );
-    this.initialTileSize = this.enabled
+    this._tileSize = this.enabled
       ? clamp(
           alignUp(
             options.initialTileSize ?? defaultInitialTileSize,
@@ -281,7 +280,6 @@ export class DynamicTileController {
           this.maxTileSize
         )
       : this.maxTileSize;
-    this._tileSize = this.initialTileSize;
   }
 
   get tileSize() {

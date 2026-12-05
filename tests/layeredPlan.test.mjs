@@ -2,24 +2,47 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { planModelExecution } from '../lib/graphOptimizer.js';
-import { layeredBudget, planLayeredImage, splitLayeredDispatches } from '../lib/layeredPlan.js';
+import { planLayeredImage, splitLayeredDispatches } from '../lib/layeredPlan.js';
 import { LayeredPacing } from '../lib/layeredPacing.js';
 import { validateUNetModel } from '../lib/modelSpec.js';
+import { NativeUNetExecutor } from '../lib/nativeUNet.js';
 import { parseTZA } from '../lib/tza.js';
 
 const mib = 1024 ** 2;
 
-function imagePlan(width, height, large = false) {
+function model(large = false) {
   const path = new URL(large ? '../weights/rt_hdr_calb_cnrm_large.tza' : '../weights/rt_hdr_alb_nrm_small.tza', import.meta.url);
-  const model = validateUNetModel(parseTZA(Uint8Array.from(readFileSync(path)).buffer));
-  return planModelExecution(model, Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16,
+  return validateUNetModel(parseTZA(Uint8Array.from(readFileSync(path)).buffer));
+}
+
+function imagePlan(width, height, large = false) {
+  return planModelExecution(model(large), Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16,
     { fuseConvPool: !large });
 }
 
-test('uses the larger of the fixed and relative workspace budgets', () => {
-  assert.equal(layeredBudget(142 * mib), 256 * mib);
-  assert.equal(layeredBudget(224 * mib), 280 * mib);
-});
+for (const [reason, width, height, bufferMiB, bindingMiB] of [
+  ['the 448 MiB library budget', 3840, 2160, 1024, 1024],
+  ['the device buffer size', 2560, 1440, 256, 128],
+  ['the device storage binding size', 2560, 1440, 1024, 80]
+]) {
+  test(`leaves execution to the tile path when row strips exceed ${reason}`, async () => {
+    const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
+      _model: model(true),
+      _packedConvs: new Map(),
+      _device: { limits: {
+        maxBufferSize: bufferMiB * mib,
+        maxStorageBufferBindingSize: bindingMiB * mib,
+        minStorageBufferOffsetAlignment: 256,
+        minUniformBufferOffsetAlignment: 256
+      } },
+      _convPoolOptions: () => ({ fuseConvPool: false }),
+      _nodePipelineSpec: () => assert.fail('a layout beyond the limits reached GPU preparation')
+    });
+    const release = () => assert.fail('rejected strips retired the tile workspace');
+    assert.equal(await executor.prepareLayered(width, height, true, 'pu', () => true, release), undefined);
+    assert.equal(executor.prepareLayered(width, height, true, 'pu', () => true, release), undefined);
+  });
+}
 
 test('Large keeps its half-resolution intermediates in range while splitting the lower graph', () => {
   const width = 1920, height = 1080;
