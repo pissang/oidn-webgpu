@@ -10,7 +10,7 @@ function loadModel(name) {
   return validateUNetModel(parseTZA(weights.buffer));
 }
 
-test('fast Winograd matches the verified vendor and model and checks tile and strip minima', () => {
+test('fast Winograd matches the verified vendor, model, and tile and strip ranges', () => {
   const model = loadModel('rt_hdr_alb_nrm_small');
   const table = fastWinogradTable(model, 'apple');
   assert.deepEqual(selectFastWinogradLayers(table, 640 * 368 - 1), []);
@@ -30,12 +30,8 @@ test('fast Winograd matches the verified vendor and model and checks tile and st
     ...selectFastWinogradLayers(table, 2560 * 1440 - 1, 256), 'enc_conv1'
   ]);
   assert.deepEqual(selectFastWinogradLayers(table, 2560 * 1440 + 1, 256), []);
-  assert.deepEqual(selectFastWinogradLayers(table, 3840 * 2160, 16), [
-    ...selectFastWinogradLayers(table, 2560 * 1440 - 1, 256), 'enc_conv2', 'dec_conv1b'
-  ]);
-  assert.deepEqual(selectFastWinogradLayers(table, 3840 * 2160, 32), []);
-  assert.deepEqual(selectFastWinogradLayers(table, 3840 * 2160 - 1, 16), []);
-  assert.deepEqual(selectFastWinogradLayers(table, 3840 * 2160 + 1, 16), []);
+  assert.deepEqual(selectFastWinogradLayers(table, 3840 * 2160, 16), []);
+  assert.deepEqual(selectFastWinogradLayers(table, 3840 * 2160, 256), []);
   assert.equal(fastWinogradTable(model, 'nvidia'), undefined);
   assert.equal(fastWinogradTable(model, undefined), undefined);
   const customChannels = new Map(model.convChannels);

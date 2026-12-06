@@ -209,16 +209,20 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 | --- | --- | --- | --- |
 | `'high'` | `Quality::High` | `OIDNW_QUALITY_HIGH` | Default kernel policy. |
 | `'balanced'` | `Quality::Balanced` | `OIDNW_QUALITY_BALANCED` | Currently uses the `high` policy. |
-| `'fast'` | `Quality::Fast` | `OIDNW_QUALITY_FAST` | Experimental. Uses mixed-precision Winograd on selected FP16 WGSL layers, with FP16 coefficients and four-term partial sums followed by FP32 accumulation. |
+| `'fast'` | `Quality::Fast` | `OIDNW_QUALITY_FAST` | Experimental. Uses mixed-precision Winograd on selected FP16 WGSL layers. |
 
-The browser and native tiers have corresponding names. Native `Quality::Fast` selects FP16 matrix accumulation when supported. Browser `fast` can change output values and needs extra GPU storage for transformed weights. Explicit `kernel`, `gemm` or `subgroupMatrix` settings take precedence. FP32 and WebNN use their usual kernels.
+Native `Quality::Fast` selects FP16 matrix accumulation when supported. Browser `fast` needs extra GPU storage for transformed weights, and its effect on output error varies by weights. Explicit `kernel`, `gemm` or `subgroupMatrix` settings take precedence. FP32 and WebNN use their usual kernels.
+
+For the Large `rt_hdr_calb_cnrm_large` weights in a paired 2000 × 1100 HDR test, switching from default FP16 to `fast` increased the mean normalized RGB error (`avgerror`) against the same FP32 reference from 0.00076 to 0.00124. The maximum absolute error rose from 19.63 to 47.80 in linear HDR units.
 
 The browser Winograd table currently applies to Apple adapters with `shader-f16`, `subgroups` and at least 20 KiB of compute workgroup storage. Each eligible layer has a verified pixel range. For rectangular tiles, count the pixels of the aligned input tile, including overlap and padding. For row strips, count the pixels of the padded network image and check the strip height. Outside the verified area or strip height, the layer uses its original kernel.
 
 | Built-in weights | Aligned input tile pixels | Padded network pixels and strip height |
 | --- | --- | --- |
-| Small | 235,520–3,686,400 | 2,088,960–3,686,400 pixels with strips of at least 256 rows, or 8,294,400 pixels with 16-row strips |
+| Small | 235,520–3,686,400 | 2,088,960–3,686,400 pixels with strips of at least 256 rows |
 | Standard and Large | 921,600–3,686,400 | — |
+
+The 4K strip path uses the original kernels. On an M4 Max in Chrome 158, enabling Winograd for Small at 3840 × 2160 with 16-row strips moved P95 latency from 348.00 to 422.40 ms in one paired batch and from 452.90 to 242.00 ms in another.
 
 ## Inspect and profile
 
