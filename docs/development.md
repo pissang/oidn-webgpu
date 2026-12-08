@@ -197,6 +197,8 @@ For runtime Winograd selection, use the adapter vendor reported by `GPUDevice.ad
 
 Before using a selected plan by default, check end-to-end P50 and P95 in the normal layout, including any row-strip execution. For a plan shared by NVIDIA and Apple, also run the selected default-layout comparison on M4 Max with `--require-vendor apple`. Repeat a pair when the difference is within baseline variation. Compare per-layer GPU medians at matching layouts and remove any selected layer that slows down. Check that `avgerror` decreases against FP32, and review maximum absolute error, non-finite values and alpha differences. Keep the benchmark reports together so each ratio can be traced to its own run.
 
+The FP32-coefficient `high` candidate failed verification on an RTX 4060 Laptop GPU in Chrome 158 on Windows 11 using D3D12 (driver 617.42, revision `b68f0cc`). Whole-image P50 increased in all 24 model and size pairs, even though `avgerror` decreased in all 24. With the screened layers in the default layout, P50 increased in two of the five pairs that used Winograd and P95 increased in three. No layer passed across its full measured size range. NVIDIA uses the existing kernels, and the runtime Winograd vendor allowlist remains Apple-only.
+
 ### Native Metal interoperability checks
 
 On macOS, `native/examples/metal_interop.rs` validates importing a host Metal device and private image buffers through the Rust and GPU C APIs. Native Metal kernels produce inputs and consume denoised outputs on separate queues; image pixels stay on the GPU. The CPU inspects only per-pixel validation flags after execution.
