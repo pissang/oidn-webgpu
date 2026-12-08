@@ -150,14 +150,9 @@ fn dirty_inputs_denoise_like_sanitized_inputs() {
 
 #[test]
 #[ignore = "requires a native GPU adapter"]
-fn unaligned_images_denoise_like_explicit_zero_padding() {
+fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../weights/rt_hdr_alb_nrm_small.tza"
-    );
-    let model = Model::from_tza(&std::fs::read(path).unwrap()).unwrap();
     let required = Denoiser::required_features();
     let mut feature_sets = vec![required];
     if adapter.features().contains(wgpu::Features::SHADER_F16) {
@@ -170,7 +165,14 @@ fn unaligned_images_denoise_like_explicit_zero_padding() {
             ..Default::default()
         }))
         .unwrap();
-        for [width, height] in [[256_u32, 71], [71, 256]] {
+        for (weights, [width, height], tile_sizes) in [
+            ("rt_hdr_alb_nrm_small", [256_u32, 71], [128_u32, 64]),
+            ("rt_hdr_alb_nrm_small", [71, 256], [128, 64]),
+            ("rt_hdr_alb_nrm", [317, 283], [128, 64]),
+            ("rt_hdr_calb_cnrm_large", [960, 540], [320, 288]),
+        ] {
+            let path = format!("{}/../weights/{weights}.tza", env!("CARGO_MANIFEST_DIR"));
+            let model = Model::from_tza(&std::fs::read(path).unwrap()).unwrap();
             let run = |size: [u32; 2], max_tile_size| {
                 let [w, h] = size;
                 let mut images = [Vec::new(), Vec::new(), Vec::new()];
@@ -216,7 +218,9 @@ fn unaligned_images_denoise_like_explicit_zero_padding() {
                 assert_eq!(prepared.size(), size);
                 assert_eq!(
                     prepared.info().tile_count,
-                    if max_tile_size == 0 { 1 } else { 2 }
+                    if max_tile_size == 0 { 1 } else {
+                        w.div_ceil(max_tile_size) * h.div_ceil(max_tile_size)
+                    }
                 );
                 let mut encoder = device.create_command_encoder(&Default::default());
                 prepared
@@ -226,31 +230,21 @@ fn unaligned_images_denoise_like_explicit_zero_padding() {
                 download(&device, &queue, &output)
             };
             let aligned = [width.next_multiple_of(16), height.next_multiple_of(16)];
-            let whole = run([width, height], 0);
-            let tiled = run([width, height], 128);
-            for (tile_size, actual) in [(0, &whole), (128, &tiled)] {
-                let expected = run(aligned, tile_size);
+            let expected = run(aligned, 0);
+            for tile_size in [0, tile_sizes[0], tile_sizes[1]] {
+                let actual = run([width, height], tile_size);
                 for y in 0..height {
                     for x in 0..width {
                         let i = ((y * width + x) * 4) as usize;
                         let j = ((y * aligned[0] + x) * 4) as usize;
                         let pixel = &actual[i..i + 4];
-                        assert_eq!(
-                            pixel,
-                            &expected[j..j + 4],
-                            "{width}x{height} tile {tile_size} pixel ({x}, {y})"
-                        );
+                        for (channel, (a, b)) in pixel.iter().zip(&expected[j..j + 4]).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(),
+                                "{weights} {features:?} {width}x{height} tile {tile_size} pixel ({x}, {y}) channel {channel}: {a} vs {b}"
+                            );
+                        }
                         assert!(pixel.iter().all(|v| v.is_finite()));
                         assert_eq!(pixel[3], ALPHA);
-                        let seam_axis = if width > height { x } else { y };
-                        if tile_size != 0 && seam_axis.abs_diff(128) < 4 {
-                            for (a, b) in whole[i..i + 3].iter().zip(&tiled[i..i + 3]) {
-                                assert!(
-                                    (a - b).abs() < 1e-5,
-                                    "tile seam at ({x}, {y}): {a} vs {b}"
-                                );
-                            }
-                        }
                     }
                 }
             }

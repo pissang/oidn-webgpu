@@ -400,7 +400,8 @@ class UNet {
     srcTile: Tile,
     width: number,
     height: number,
-    isHDR: boolean
+    isHDR: boolean,
+    inputScale: number
   ) {
     // The planner keeps the tile origin in the image and pads on the right or bottom.
     const validWidth = Math.min(srcTile.width, width - srcTile.x);
@@ -412,9 +413,7 @@ class UNet {
       tileData.set(data.subarray(start, start + rowLength), y * rowLength);
     }
 
-    let inputScale = 1;
     if (isHDR) {
-      inputScale = avgLogLum({ data: tileData, channels });
       tileData = hdrTransferFuncCPU({
         data: tileData,
         channels,
@@ -432,7 +431,7 @@ class UNet {
       }
       tileData = padded;
     }
-    return { tileData, inputScale };
+    return tileData;
   }
 
   private _writeTile(
@@ -482,7 +481,8 @@ class UNet {
     width: number,
     height: number,
     isHDR: boolean,
-    denoiseAlpha?: boolean
+    denoiseAlpha: boolean | undefined,
+    inputScale: number
   ) {
     const channels = this._aux ? 9 : 3;
     const srcTile = new Tile(
@@ -557,7 +557,7 @@ class UNet {
       return dataProcessGPU.inverse(networkOutput, color);
     }
 
-    const { tileData, inputScale } = this._processCPUTile(inputData, channels, srcTile, width, height, isHDR);
+    const tileData = this._processCPUTile(inputData, channels, srcTile, width, height, isHDR, inputScale);
     let denoisedData = await (this._webNNExecutor ?? this._nativeExecutor!).executeCPU(
       tileData,
       srcTileWidth,
@@ -692,6 +692,7 @@ class UNet {
 
     const hdr = this._hdr || false;
     let rawData: Float32Array;
+    let inputScale = 1;
     if (!isGPUImageData(color)) {
       rawData = this._processImageData(
         color,
@@ -699,6 +700,10 @@ class UNet {
         normal as ImageData | HDRImageData | undefined,
         hdr
       );
+      if (hdr) {
+        const channels = this._aux ? 9 : 3;
+        inputScale = avgLogLum({ data: rawData.subarray(0, width * height * channels), channels });
+      }
     }
     function makeImageData(width: number, height: number) {
       return hdr
@@ -810,7 +815,8 @@ class UNet {
         width,
         height,
         hdr,
-        denoiseAlpha
+        denoiseAlpha,
+        inputScale
       );
       if (state !== 'active') return;
       // Fence this tile before progress can submit work that consumes its

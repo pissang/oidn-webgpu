@@ -4,6 +4,10 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles. This shared tiling bug was present in native 0.2.2, browser 0.6.2, and earlier releases using the same tiler.
+
 ## [0.2.2] - 2026-11-25
 
 ### Added

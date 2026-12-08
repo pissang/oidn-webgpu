@@ -62,15 +62,29 @@ function alignRangeWithinImage(
   imageSize: number,
   minimumSize = 0
 ) {
-  const currentSize = end - start;
-  const alignedSize = Math.max(
-    minimumSize,
-    alignUp(currentSize, OIDN_TILE_ALIGNMENT)
-  );
-  let alignedStart = start - Math.floor((alignedSize - currentSize) / 2);
-  // Keep alignment padding outside the image on the right or bottom.
-  alignedStart = clamp(alignedStart, 0, Math.max(0, imageSize - alignedSize));
-  return { start: alignedStart, end: alignedStart + alignedSize };
+  // Tile-local pooling and upsampling must use the same phase as the whole image.
+  const alignedStart = alignDown(start, OIDN_TILE_ALIGNMENT);
+  const alignedEnd = alignUp(end, OIDN_TILE_ALIGNMENT);
+  const paddedImageSize = alignUp(imageSize, OIDN_TILE_ALIGNMENT);
+  const size = Math.max(minimumSize, alignedEnd - alignedStart);
+  const origin = Math.min(alignedStart, paddedImageSize - size);
+  return { start: origin, end: origin + size };
+}
+
+function inputSizeBuckets(sizes: number[]) {
+  sizes.sort((a, b) => a - b);
+  const largest = sizes[sizes.length - 1];
+  let smaller = largest;
+  let total = largest * sizes.length;
+  for (let count = 1; count < sizes.length; count++) {
+    const size = sizes[count - 1];
+    const padded = size * count + largest * (sizes.length - count);
+    if (padded < total) {
+      smaller = size;
+      total = padded;
+    }
+  }
+  return { smaller, largest, total };
 }
 
 /**
@@ -158,42 +172,22 @@ export function planTileGrid(
     tiles.map(({ input }) => `${input.width}x${input.height}`)
   );
   if (inputShapes().size > 2) {
-    const maximumInputWidth = Math.max(
-      ...tiles.map(({ input }) => input.width)
-    );
-    const maximumInputHeight = Math.max(
-      ...tiles.map(({ input }) => input.height)
-    );
-    const uniformWidthPixelCount = tiles.reduce(
-      (sum, { input }) => sum + maximumInputWidth * input.height,
-      0
-    );
-    const uniformHeightPixelCount = tiles.reduce(
-      (sum, { input }) => sum + input.width * maximumInputHeight,
-      0
-    );
-    if (uniformWidthPixelCount <= uniformHeightPixelCount) {
-      for (const tile of tiles) {
-        const range = alignRangeWithinImage(
-          tile.input.x,
-          tile.input.x + tile.input.width,
-          width,
-          maximumInputWidth
-        );
-        tile.input.x = range.start;
-        tile.input.width = range.end - range.start;
-      }
-    } else {
-      for (const tile of tiles) {
-        const range = alignRangeWithinImage(
-          tile.input.y,
-          tile.input.y + tile.input.height,
-          height,
-          maximumInputHeight
-        );
-        tile.input.y = range.start;
-        tile.input.height = range.end - range.start;
-      }
+    // Use one size on one axis and up to two on the other. Origins stay
+    // aligned when input rectangles grow to match a cached shape.
+    const widths = inputSizeBuckets(tiles.slice(0, columns).map(({ input }) => input.width));
+    const heights = inputSizeBuckets(tiles.filter(({ column }) => column === 0).map(({ input }) => input.height));
+    const uniformWidthPixels = widths.largest * columns * heights.total;
+    const uniformHeightPixels = heights.largest * rows * widths.total;
+    const uniformWidth = uniformWidthPixels <= uniformHeightPixels;
+    for (const { input } of tiles) {
+      const minimumWidth = uniformWidth || input.width > widths.smaller ? widths.largest : widths.smaller;
+      const minimumHeight = !uniformWidth || input.height > heights.smaller ? heights.largest : heights.smaller;
+      const x = alignRangeWithinImage(input.x, input.x + input.width, width, minimumWidth);
+      const y = alignRangeWithinImage(input.y, input.y + input.height, height, minimumHeight);
+      input.x = x.start;
+      input.width = x.end - x.start;
+      input.y = y.start;
+      input.height = y.end - y.start;
     }
   }
 

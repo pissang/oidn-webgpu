@@ -94,7 +94,7 @@ test('validates sizes of floating-point CPU auxiliary images', () => {
   assert.throws(() => unet._processImageData(image(2, 1), image(2, 1), image(1, 2), true), /Image size mismatch/);
 });
 
-test('CPU HDR tiles transfer real pixels and zero-pad after estimating exposure', async () => {
+test('CPU HDR tiles share whole-image exposure and zero-pad after HDR transfer', async () => {
   for (const [width, height] of [[64, 23], [23, 64], [64, 32]]) {
     const color = { width, height, data: new Float32Array(width * height * 4) };
     const albedo = { width, height, data: new Float32Array(color.data.length).fill(0.375) };
@@ -102,6 +102,8 @@ test('CPU HDR tiles transfer real pixels and zero-pad after estimating exposure'
     for (let pixel = 0; pixel < width * height; pixel++) {
       color.data.set([0.25 + pixel / 128, 0.75, 2, 0.5], pixel * 4);
     }
+    const inputScale = avgLogLum({ data: color.data, channels: 4 });
+    let wholeOutput;
     for (const wholeImage of [true, false]) {
       const unet = createUNet();
       delete unet._executeTile;
@@ -127,7 +129,7 @@ test('CPU HDR tiles transfer real pixels and zero-pad after estimating exposure'
             (pixel) => Array.from(color.data.subarray(pixel * 4, pixel * 4 + 3))
           ));
           const encoded = hdrTransferFuncCPU({
-            data: rgb, channels: 3, inputScale: avgLogLum({ data: rgb, channels: 3 })
+            data: rgb, channels: 3, inputScale
           });
           const expected = new Float32Array(tensor.length);
           validPixels.forEach((pixel, index) => {
@@ -150,6 +152,8 @@ test('CPU HDR tiles transfer real pixels and zero-pad after estimating exposure'
       assert.equal(tileIndex, tiles.length);
       assert.equal(result.output.width, width);
       assert.equal(result.output.height, height);
+      if (wholeImage) wholeOutput = result.output.data;
+      else assert.deepEqual(result.output.data, wholeOutput);
       for (let i = 0; i < color.data.length; i++) {
         if (i % 4 === 3) {
           assert.equal(result.output.data[i], 1);

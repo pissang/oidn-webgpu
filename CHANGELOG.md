@@ -10,7 +10,11 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Changed
 
-- Default FP16 browser tiling can use larger tiles or full-width row strips with GPU-buffer inputs. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. Tile boundary changes can slightly affect output. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
+- Default FP16 browser tiling can use larger tiles or full-width row strips with GPU-buffer inputs. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
+
+### Fixed
+
+- Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles in 0.6.2 and earlier releases that used this tiler. CPU HDR input now uses one exposure scale per image so changing the tile grid does not change exposure.
 
 ## [0.6.2] - 2026-12-02
 

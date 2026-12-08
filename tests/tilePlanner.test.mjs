@@ -105,7 +105,7 @@ test('plans a balanced boundary-aware 3 by 2 grid for 720p', () => {
   assert.equal(plan.tiles.length, 6);
   assert.equal(plan.overlap, 96);
   assert.equal(plan.inputShapeCount, 2);
-  assert.equal(plan.inputPixelCount, 1_559_040);
+  assert.equal(plan.inputPixelCount, 1_573_888);
   assert.deepEqual(
     plan.tiles.map((tile) => tile.output),
     [
@@ -121,10 +121,10 @@ test('plans a balanced boundary-aware 3 by 2 grid for 720p', () => {
     plan.tiles.map((tile) => tile.input),
     [
       { x: 0, y: 0, width: 528, height: 464 },
-      { x: 328, y: 0, width: 624, height: 464 },
+      { x: 320, y: 0, width: 640, height: 464 },
       { x: 752, y: 0, width: 528, height: 464 },
       { x: 0, y: 256, width: 528, height: 464 },
-      { x: 328, y: 256, width: 624, height: 464 },
+      { x: 320, y: 256, width: 640, height: 464 },
       { x: 752, y: 256, width: 528, height: 464 }
     ]
   );
@@ -148,16 +148,25 @@ test('uses overlap only on sides shared with another tile', () => {
   assertExactCoverage(plan, 1280, 720);
 });
 
-test('keeps tiled model input shapes aligned for uneven image dimensions', () => {
-  const plan = planTileGrid(1300, 721, 432, 80);
-
-  assert.ok(plan.tiles.length > 1);
-  assert.ok(plan.inputShapeCount <= 2);
-  for (const tile of plan.tiles) {
-    assert.equal(tile.input.width % 16, 0);
-    assert.equal(tile.input.height % 16, 0);
+test('aligns uneven tile origins and padded ends without losing halo or output coverage', () => {
+  for (const [width, height, edge, overlap] of [[1300, 721, 432, 80], [960, 540, 512, 96], [317, 283, 32, 96]]) {
+    const plan = planTileGrid(width, height, edge, overlap);
+    assert.ok(plan.tiles.length > 1);
+    assert.ok(plan.inputShapeCount <= 2);
+    for (const { input, output } of plan.tiles) {
+      for (const [start, length, outStart, outLength, imageSize] of [
+        [input.x, input.width, output.x, output.width, width],
+        [input.y, input.height, output.y, output.height, height]
+      ]) {
+        assert.equal(start % 16, 0);
+        assert.equal(length % 16, 0);
+        assert.ok(start <= Math.max(0, outStart - overlap));
+        assert.ok(start + length >= Math.min(imageSize, outStart + outLength + overlap));
+        assert.ok(start + length <= Math.ceil(imageSize / 16) * 16);
+      }
+    }
+    assertExactCoverage(plan, width, height);
   }
-  assertExactCoverage(plan, 1300, 721);
 });
 
 test('aligns single-tile inputs while keeping output within the original image', () => {

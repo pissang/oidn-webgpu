@@ -64,7 +64,7 @@ All images are RGBA, row-major, top row first, with the same width and height.
 
 - CPU 8-bit values are divided by 255. Float32 albedo and normal values are used directly in [0, 1]; each guide can independently use either format. Albedo is linear RGB in [0, 1] after normalization.
 - Normals use [0, 1] encoding (`n * 0.5 + 0.5`) on both CPU and GPU. OIDN and the [native API](../native/README.md#image-contract) instead take signed [-1, 1] normals.
-- CPU HDR color is scaled per tile by its average log luminance before the HDR transfer, and the scale is undone on output.
+- CPU HDR color uses the full image's average log luminance to set one exposure scale before the HDR transfer. The scale is undone on output.
 - GPU buffers hold tightly packed `vec4<f32>` pixels (16 bytes per pixel) with `STORAGE` usage. Multi-tile runs also require `COPY_SRC` on the color buffer for the progressive preview. Textures are read with `textureLoad` from a float `texture_2d`.
 - GPU HDR color is used at scale 1. Pre-scale the whole image yourself (for example by exposure) if its values are far from 1.
 - The GPU output buffer is reused by the next execution and freed by `dispose()`. Copy it if you need it longer.
@@ -171,7 +171,7 @@ await unet.prepareForImage(width, height, { wholeImage: true }); // when you pas
 
 Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
-For built-in models using FP16 GPUBuffer inputs, default rectangular tiling starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. Larger layouts are subject to a 256 MiB library buffer budget and device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout. Different tile boundaries can slightly change the output.
+For built-in models using FP16 GPUBuffer inputs, default rectangular tiling starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. Larger layouts are subject to a 256 MiB library buffer budget and device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout.
 
 The default WGSL FP16 path can also process GPUBuffer inputs in full-width row strips. It considers this layout for Small starting at 1080p pixel counts and for the other built-in models starting at 720p pixel counts. The Small family requires a device with subgroups enabled. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. Budget separately for the input buffers supplied by the caller.
 
@@ -193,6 +193,8 @@ The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 G
 | `adjustmentStep` | `16` | Pixels added or removed per adjustment |
 
 Set `maxTileSize`, `dynamicTile` options, `wholeImage` or `tileOverlap` to control tiling explicitly. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
+
+With the default overlap, the default WGSL kernels produce the same output for whole-image and tiled execution at a given precision. Reducing `tileOverlap` can change the output near tile boundaries. `fast` can select different kernels for different layouts.
 
 `scheduling` controls the pause between GPU submissions. Row strips can share one submission, with an execution target of 16 ms per submission. Progress is delivered when the submission that writes an output strip has been queued.
 
