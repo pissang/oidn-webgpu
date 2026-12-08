@@ -33,10 +33,25 @@ export class DefaultGPUTilePlanner {
   private _active?: TileCandidate;
   private _candidates?: TileCandidate[];
   private _allocationPixelLimit = Infinity;
+  private _ranWholeTile = false;
 
   constructor(readonly width: number, readonly height: number) {}
 
-  observe(plan: TilePlan, tileTimesMs: readonly number[]) {
+  get hasWarmTimings() {
+    return this._recentRates.length >= 2;
+  }
+
+  observe(plan: TilePlan, tileTimesMs: readonly number[], newWorkspace = false) {
+    if (plan.tiles.length === 1) this._ranWholeTile = true;
+    const active = this._candidates?.find((candidate) => candidate.plan === plan);
+    if (active !== this._active || newWorkspace) {
+      this._active = active;
+      this._recentRates.length = 0;
+    }
+    if (newWorkspace) {
+      this._tileTimePerPixel = undefined;
+      return;
+    }
     const first = tileTimesMs.length >= 3 ? 1 : 0;
     const rates = tileTimesMs.slice(first).map((duration, index) => {
       const { input } = plan.tiles[first + index];
@@ -44,11 +59,6 @@ export class DefaultGPUTilePlanner {
     }).filter((rate) => Number.isFinite(rate) && rate > 0).sort((a, b) => a - b);
     if (!rates.length) return;
     const rate = rates[Math.ceil(rates.length * 0.75) - 1];
-    const active = this._candidates?.find((candidate) => candidate.plan === plan);
-    if (active !== this._active) {
-      this._active = active;
-      this._recentRates.length = 0;
-    }
     this._recentRates.push(rate);
     if (this._recentRates.length > 3) this._recentRates.shift();
     this._tileTimePerPixel = this._tileTimePerPixel === undefined
@@ -65,21 +75,27 @@ export class DefaultGPUTilePlanner {
     targetTileTimeMs: number,
     limits: Pick<GPUSupportedLimits, 'maxBufferSize' | 'maxStorageBufferBindingSize' | 'maxComputeWorkgroupsPerDimension'>,
     weightBytes: number,
-    footprint: (width: number, height: number) => TileFootprint | undefined
+    footprint: (width: number, height: number) => TileFootprint | undefined,
+    checkWholeTile = false
   ) {
     const rate = this._tileTimePerPixel;
-    if (rate === undefined || fallback.tiles.length <= 1) return undefined;
+    if (fallback.tiles.length <= 1) return undefined;
     const { _recentRates: recentRates, _active: active } = this;
     const isUsable = ({ plan, largestPixels }: TileCandidate) =>
       largestPixels <= this._allocationPixelLimit && plan.tiles.length < fallback.tiles.length &&
       plan.inputPixelCount < fallback.inputPixelCount;
     const keepActive = active && isUsable(active);
-    if (recentRates.length < 2) return keepActive ? active.plan : undefined;
+    if (rate === undefined || !this.hasWarmTimings) return keepActive ? active.plan : undefined;
     const candidates = this._candidates ??=
       this._buildCandidates(fallback.overlap, initialEdge, limits, weightBytes, footprint);
     const promotionRate = Math.max(rate, ...recentRates.slice(-2));
-    const next = candidates.find((candidate) => isUsable(candidate) &&
-      candidate.largestPixels * promotionRate * TIME_HEADROOM <= targetTileTimeMs);
+    const next = candidates.find((candidate) => {
+      // Before choosing strips, let a plausible whole tile run once. Its
+      // own warm timings can confirm whether it actually meets the target.
+      const checkingWhole = checkWholeTile && !this._ranWholeTile && candidate.plan.tiles.length === 1;
+      return isUsable(candidate) &&
+        candidate.largestPixels * promotionRate * (checkingWhole ? 1 : TIME_HEADROOM) <= targetTileTimeMs;
+    });
     // Only growth requires headroom. Keep a working layout through brief
     // queue delays, and shrink after sustained evidence it exceeds the target.
     if (keepActive &&

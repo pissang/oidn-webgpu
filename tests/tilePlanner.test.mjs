@@ -80,6 +80,54 @@ test('keeps the expanded layout through timing jitter and shrinks on sustained o
   assert.equal(select(), whole);
 });
 
+test('ignores the workspace cold frame and waits for two usable observations', () => {
+  const width = 1280;
+  const height = 720;
+  const planner = new DefaultGPUTilePlanner(width, height);
+  const fallback = planTileGrid(width, height, 432, 96);
+  const select = () => planner.select(fallback, 256, 16, gpuLimits, 803_088, estimateTile);
+  const times = fallback.tiles.map(({ input }) => input.width * input.height * 0.0000115);
+  planner.observe(fallback, times.map(() => 500), true);
+  planner.observe(fallback, times);
+  planner.observe(fallback, times.map(() => NaN));
+  assert.equal(planner.hasWarmTimings, false);
+  assert.equal(select(), undefined);
+  planner.observe(fallback, times);
+  assert.equal(planner.hasWarmTimings, true);
+  const whole = select();
+  assert.equal(whole.tiles.length, 1);
+  planner.observe(whole, [500], true);
+  assert.equal(select(), whole);
+  assert.equal(planner.hasWarmTimings, false);
+  planner.observe(whole, [12]);
+  planner.observe(whole, [12]);
+  assert.equal(select(), whole);
+  assert.equal(planner.hasWarmTimings, true);
+});
+
+test('checks a plausible whole tile before switching to strips, even inside the growth margin', () => {
+  const width = 960;
+  const height = 540;
+  const planner = new DefaultGPUTilePlanner(width, height);
+  const fallback = planTileGrid(width, height, 432, 96);
+  const cost = 14.5 / (width * 544);
+  const timesFor = (plan) => plan.tiles.map(({ input }) => input.width * input.height * cost);
+  const select = (confirmWhole) => planner.select(fallback, 256, 16, gpuLimits, 803_088, estimateTile, confirmWhole);
+  planner.observe(fallback, timesFor(fallback));
+  planner.observe(fallback, timesFor(fallback));
+  assert.ok((select(false) ?? fallback).tiles.length > 1);
+  const whole = select(true);
+  assert.equal(whole.tiles.length, 1);
+  planner.observe(whole, [20], true);
+  for (let i = 0; i < 3; i++) planner.observe(whole, [20]);
+  const smaller = select(true) ?? fallback;
+  assert.ok(smaller.tiles.length > 1);
+  planner.observe(smaller, [], true);
+  planner.observe(smaller, timesFor(smaller));
+  planner.observe(smaller, timesFor(smaller));
+  assert.ok((select(true) ?? fallback).tiles.length > 1);
+});
+
 function assertExactCoverage(plan, width, height) {
   const coverage = new Uint8Array(width * height);
   for (const tile of plan.tiles) {

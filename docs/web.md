@@ -171,11 +171,11 @@ await unet.prepareForImage(width, height, { wholeImage: true }); // when you pas
 
 Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
-For built-in models using FP16 GPUBuffer inputs, default rectangular tiling starts with the initial tile size. After two consecutive completed runs at the same image size, it can use fewer tiles or a single tile. It aims for 16 ms per tile. Growing requires timing headroom, and an enlarged layout needs at least three consecutive overruns before it shrinks. Larger layouts are subject to a 256 MiB library buffer budget and device limits. If allocation for a larger layout fails before submission, the library tries a smaller layout.
+For built-in models using FP16 GPUBuffer inputs, automatic tiling starts with rectangular tiles and aims for 16 ms per tile. It skips the first frame after workspace creation, then uses two completed, unprofiled frames to choose the next layout. A size that fits in one tile within the time and memory limits stays on rectangular tiling. Larger rectangular layouts use up to 256 MiB of library buffers and must fit the device limits.
 
-The default WGSL FP16 path can also process GPUBuffer inputs in full-width row strips. It considers this layout for Small starting at 1080p pixel counts and for the other built-in models starting at 720p pixel counts. The Small family requires a device with subgroups enabled. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. Budget separately for the input buffers supplied by the caller.
+When the next layout would use multiple tiles, the automatic WGSL FP16 path can switch to full-width row strips. Each image size can switch to strips once per denoiser. Small and Standard weights require subgroups for this path. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. Budget separately for the input buffers supplied by the caller.
 
-The device's `maxBufferSize`, `maxStorageBufferBindingSize`, and `maxComputeWorkgroupsPerDimension` also limit row-strip coverage. Buffer-offset alignment can affect the estimated peak. The library tries shorter strips when a layout exceeds a limit or allocation fails. If no strip layout fits, it uses rectangular tiles.
+The device's `maxBufferSize`, `maxStorageBufferBindingSize`, and `maxComputeWorkgroupsPerDimension` also limit row-strip coverage. Buffer-offset alignment can affect the estimated peak. The library tries shorter strips when a layout exceeds a limit or allocation fails. If no strip layout fits, that size uses rectangular tiles for the rest of the denoiser's lifetime.
 
 | Built-in weights | Estimated maximum 16:9 size with default WebGPU limits | Estimated maximum 16:9 size with sufficient device limits |
 | --- | ---: | ---: |
@@ -194,7 +194,7 @@ The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 G
 
 Set `maxTileSize`, `dynamicTile` options, `wholeImage` or `tileOverlap` to control tiling explicitly. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
 
-With the default overlap, the default WGSL kernels produce the same output for whole-image and tiled execution at a given precision. Reducing `tileOverlap` can change the output near tile boundaries. `fast` can select different kernels for different layouts.
+With the default overlap, the default WGSL kernels produce the same output for whole-image and tiled execution at a given precision. Setting `tileOverlap` bypasses automatic switching. Reducing it can change the output near tile boundaries.
 
 `scheduling` controls the pause between GPU submissions. Row strips can share one submission, with an execution target of 16 ms per submission. Progress is delivered when the submission that writes an output strip has been queued.
 
@@ -214,6 +214,8 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 | `'fast'` | `Quality::Fast` | `OIDNW_QUALITY_FAST` | Experimental. Uses mixed-precision Winograd on selected FP16 WGSL layers. |
 
 Native `Quality::Fast` selects FP16 matrix accumulation when supported. Browser `fast` needs extra GPU storage for transformed weights, and its effect on output error varies by weights. Explicit `kernel`, `gemm` or `subgroupMatrix` settings take precedence. FP32 and WebNN use their usual kernels.
+
+Browser `fast` uses separate layer-selection tables for rectangular tiles and row strips. When the automatic switch selects different kernels, the output changes once. The default `high` output is bit-identical across the switch.
 
 For the Large `rt_hdr_calb_cnrm_large` weights in a paired 2000 × 1100 HDR test, switching from default FP16 to `fast` increased the mean normalized RGB error (`avgerror`) against the same FP32 reference from 0.00076 to 0.00124. The maximum absolute error rose from 19.63 to 47.80 in linear HDR units.
 

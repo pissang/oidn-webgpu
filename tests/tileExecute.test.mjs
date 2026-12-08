@@ -37,6 +37,7 @@ function createUNet(executeTile, queueDone = async () => {}, deviceLost) {
   unet._aux = false;
   unet._hdr = false;
   unet._modelSpec = { receptiveField: 0 };
+  unet._layeredRoutes = new Map();
   unet._dynamicTileController = { tileSize: 16, observe() {} };
   unet._device = {
     queue: { onSubmittedWorkDone: queueDone },
@@ -299,44 +300,102 @@ function createWarmedGPUTileExecution(executeTile) {
   return { unet, color, fallback };
 }
 
-test('adaptive GPU tile layouts do not change layered eligibility for an image size', async () => {
-  for (const fits of [false, true]) {
-    const { unet, color, fallback } = createWarmedGPUTileExecution(async () => new GPUBuffer());
-    const { width, height } = color;
-    unet._layeredMinPixels = 0;
-    const sizes = [];
-    const layeredOutput = new GPUBuffer();
-    unet._nativeExecutor = {
-      subgroupsAvailable: true,
-      weightBuffers: [],
-      tileFootprint: () => assert.fail('strip eligibility read a P1 footprint'),
-      prepareLayered(width, height) {
-        sizes.push([width, height]);
-        if (!fits) return undefined;
-        return {
-          output: layeredOutput,
-          plan: { jobs: [{ kind: 'output' }], inputPixelCount: width * height },
-          nextBatch: () => ({ end: 1 }),
-          submit() {},
-          observeBatch() {}
-        };
-      },
-      prepareLargerTileShapes() {}
-    };
-    let candidate;
-    unet._defaultGPUTilePlanner.select = () => candidate;
-    for (const [edge, tileSize] of [[width, 432], [704, 384], [undefined, 320]]) {
-      candidate = edge && planTileGrid(width, height, edge, fallback.overlap);
-      unet._dynamicTileController.tileSize = tileSize;
-      const result = await run(unet, { color });
-      assert.equal(result.type, 'done');
-      assert.equal(result.output.data === layeredOutput, fits);
-      if (!fits) {
-        const selected = candidate ?? planTileGrid(width, height, tileSize, fallback.overlap);
-        assert.equal(unet._lastExecution.tileCount, selected.tiles.length);
-      }
+function createLayeredCandidate() {
+  const { unet, color, fallback } = createWarmedGPUTileExecution(async () => new GPUBuffer());
+  const layeredOutput = new GPUBuffer();
+  const attempts = [];
+  const executor = unet._nativeExecutor = {
+    tileWorkspaceVersion: 1,
+    subgroupsAvailable: true,
+    weightBuffers: [],
+    fits: true,
+    tileFootprint: () => undefined,
+    prepareLargerTileShapes() {},
+    profileNextExecution() {},
+    async getLastExecutionProfile() { return { layers: [] }; },
+    prepareLayered(width, height) {
+      attempts.push([width, height]);
+      return this.fits ? {
+        output: layeredOutput,
+        plan: { jobs: [{ kind: 'output' }], inputPixelCount: width * height },
+        nextBatch: () => ({ end: 1 }),
+        submit() {},
+        observeBatch() {}
+      } : undefined;
     }
-    assert.deepEqual(sizes, [[width, height], [width, height], [width, height]]);
+  };
+  const frame = async (overrides = {}) => {
+    const result = await run(unet, { color, ...overrides });
+    assert.equal(result.type, 'done');
+    return result.output.data === layeredOutput;
+  };
+  return { unet, color, fallback, executor, attempts, frame };
+}
+
+test('waits for two valid P1 timings after each workspace cold frame', async () => {
+  const { unet, color, executor, attempts, frame } = createLayeredCandidate();
+  for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
+  assert.equal(attempts.length, 0);
+  // Simulate preparation allocating a new shape between two executions.
+  executor.tileWorkspaceVersion++;
+  assert.equal(await frame(), false);
+  unet._profileNextImage = true;
+  assert.equal(await frame(), false);
+  assert.equal(await frame(), false);
+  assert.equal(await frame(), false);
+  assert.deepEqual(attempts, []);
+  assert.equal(await frame(), true);
+  assert.deepEqual(attempts, [[color.width, color.height]]);
+  // An explicit smaller overlap bypasses automatic routing. A return to the
+  // original size and settings restores its prior route without warming P1.
+  assert.equal(await frame({ tileOverlap: 16 }), false);
+  assert.equal(await frame({ color: { ...color, width: 320 } }), false);
+  assert.equal(await frame(), true);
+  assert.deepEqual(attempts, [[color.width, color.height], [color.width, color.height]]);
+});
+
+test('keeps a single automatic tile after warmup', async () => {
+  const { unet, color, fallback, attempts, frame } = createLayeredCandidate();
+  for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
+  const whole = planTileGrid(color.width, color.height, color.width, fallback.overlap);
+  unet._defaultGPUTilePlanner.select = () => whole;
+  assert.equal(await frame(), false);
+  assert.equal(unet._lastExecution.tileCount, 1);
+  assert.deepEqual(attempts, []);
+});
+
+test('an aborted P1 frame does not qualify its size for row strips', async () => {
+  const { unet, color, attempts, frame } = createLayeredCandidate();
+  assert.equal(await frame(), false);
+  assert.equal(await frame(), false);
+  const ready = deferred();
+  const finish = deferred();
+  unet._device.queue.onSubmittedWorkDone = () => {
+    ready.resolve();
+    return finish.promise;
+  };
+  const abort = unet.tileExecute({color, done: () => assert.fail('aborted frame completed'), error: assert.fail});
+  await ready.promise;
+  abort();
+  finish.resolve();
+  unet._device.queue.onSubmittedWorkDone = async () => {};
+  assert.equal(await frame(), false);
+  assert.deepEqual(attempts, []);
+  assert.equal(await frame(), true);
+});
+
+test('leaves a size on P1 after strip allocation runs out of eligible bands', async () => {
+  for (const admitted of [false, true]) {
+    const { color, executor, attempts, frame } = createLayeredCandidate();
+    executor.fits = admitted;
+    for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
+    assert.equal(await frame(), admitted);
+    executor.fits = false;
+    assert.equal(await frame(), false);
+    await frame({ color: { ...color, width: 320 } });
+    executor.fits = true;
+    for (let i = 0; i < 5; i++) assert.equal(await frame(), false);
+    assert.equal(attempts.length, admitted ? 2 : 1);
   }
 });
 

@@ -102,8 +102,9 @@ class UNet {
 
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
-  private _layeredMinPixels?: number;
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
+  private _defaultGPUWorkspace?: { size: string; version: number; conversion?: GPUDataProcess };
+  private _layeredRoutes = new Map<string, 'tiles' | 'strips'>();
   private _automaticTilePreparation?: Promise<unknown>;
   private _layeredInUse = false;
   private _lastExecution?: UNetExecutionStats;
@@ -193,14 +194,12 @@ class UNet {
         this._nativeExecutor.precision === 'fp16' && this._nativeExecutor.kernelSetting === 'auto' &&
         opts.gemm === undefined && opts.subgroupMatrix === undefined && opts.maxTileSize === undefined &&
         (opts.dynamicTile === undefined || opts.dynamicTile === true);
-      if (this._preferLargerGPUTiles && modelSpec === OIDN_UNET_SMALL_SPEC) {
-        const narrow = validatedModel.convChannels.get('enc_conv2')?.outputChannels === 32 &&
-          validatedModel.convChannels.get('dec_conv1a')?.inputChannels === 41;
-        this._layeredMinPixels = narrow ? 1920 * 1080 : 1280 * 720;
-      } else if (this._preferLargerGPUTiles && modelSpec === OIDN_UNET_LARGE_SPEC) {
-        this._layeredMinPixels = 1280 * 720;
-      }
     }
+  }
+
+  private _isWarmGPUTileWorkspace(size: string, version: number) {
+    const workspace = this._defaultGPUWorkspace;
+    return workspace?.size === size && workspace.version === version && workspace.conversion === this._dataProcessGPU;
   }
 
   getDevice() {
@@ -257,6 +256,8 @@ class UNet {
     const shapes = tileInputShapes(plan);
     const pending = this._automaticTilePreparation;
     if (pending) await pending.catch(() => undefined);
+    if (options.wholeImage === undefined && options.tileOverlap === undefined &&
+        this._layeredRoutes.get(`${width}x${height}`) === 'strips') return;
     const retired = this._layeredInUse ? undefined : this._nativeExecutor?.retireLayered?.();
     if (retired) await retired;
     await this._webNNExecutor?.prewarm(shapes);
@@ -654,6 +655,7 @@ class UNet {
 
     const width = color.width;
     const height = color.height;
+    const imageSize = `${width}x${height}`;
     const adaptiveTileSize = this._dynamicTileController.tileSize;
     // The planner aligns the maximum down, so round up to keep one tile.
     const requestedTileSize = wholeImage
@@ -889,10 +891,17 @@ class UNet {
         };
         // Adapt only from complete executions. Cancelled work is commonly
         // contending with interactive rendering and is not representative.
-        if (defaultPlanner === this._defaultGPUTilePlanner && !profileImage) {
-          defaultPlanner?.observe(plan, tileTimesMs);
+        let coldWorkspace = false;
+        if (defaultPlanner && defaultPlanner === this._defaultGPUTilePlanner) {
+          const version = this._nativeExecutor!.tileWorkspaceVersion;
+          const conversion = this._dataProcessGPU;
+          coldWorkspace = !this._isWarmGPUTileWorkspace(imageSize, version);
+          this._defaultGPUWorkspace = { size: imageSize, version, conversion };
+          if (coldWorkspace || !profileImage) defaultPlanner.observe(plan, tileTimesMs, coldWorkspace);
+        } else {
+          this._defaultGPUWorkspace = undefined;
         }
-        if (plan === fallbackPlan && plan.tiles.length > 1 && this._dynamicTileController.enabled) {
+        if (!coldWorkspace && !profileImage && plan === fallbackPlan && plan.tiles.length > 1 && this._dynamicTileController.enabled) {
           this._dynamicTileController.observe(tileTimesMs);
         }
         // GPU inference is complete; device loss can no longer affect this
@@ -982,13 +991,27 @@ class UNet {
     };
 
     const startExecution = async () => {
-      const pending = this._automaticTilePreparation;
-      if (pending) await pending.catch(() => undefined);
+      while (state === 'active' && this._automaticTilePreparation) {
+        await this._automaticTilePreparation.catch(() => undefined);
+      }
       if (state !== 'active') return;
       const executor = this._nativeExecutor;
       if (defaultPlanner && executor) {
+        const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
+        const limits = this._device.limits;
+        const route = this._layeredRoutes.get(imageSize);
         const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;
-        if (!this._layeredInUse && layeredKernels && width * height >= (this._layeredMinPixels ?? Infinity)) {
+        const canDecide = route === undefined && !profileImage && layeredKernels && !this._layeredInUse &&
+          this._isWarmGPUTileWorkspace(imageSize, executor.tileWorkspaceVersion) && defaultPlanner.hasWarmTimings;
+        const selectCandidate = () => {
+          const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
+          return defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
+            (w, h) => executor.tileFootprint(w, h), canDecide);
+        };
+        let candidate = route === 'strips' ? undefined : selectCandidate();
+        const tryLayered = route === 'strips' || (canDecide && (candidate ?? fallbackPlan).tiles.length > 1);
+        if (!this._layeredInUse && layeredKernels && tryLayered) {
+          this._defaultGPUWorkspace = undefined;
           const preparation = executor.prepareLayered(
             width, height, hdr, this._hdrTransfer,
             () => state === 'active',
@@ -999,6 +1022,7 @@ class UNet {
           );
           const layered = preparation instanceof Promise ? await prepare(preparation) : preparation;
           if (state !== 'active') return;
+          this._layeredRoutes.set(imageSize, layered ? 'strips' : 'tiles');
           if (layered) {
             await runLayered(layered);
             return;
@@ -1007,12 +1031,7 @@ class UNet {
         const retired = this._layeredInUse ? undefined : executor.retireLayered?.();
         if (retired) await prepare(retired);
         if (state !== 'active') return;
-        const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
-        const limits = this._device.limits;
-        const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
-        const selectCandidate = () => defaultPlanner.select(fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,
-          (w, h) => executor.tileFootprint(w, h));
-        let candidate = selectCandidate();
+        if (route === 'strips') candidate = selectCandidate();
         while (candidate) {
           const shapes = tileInputShapes(candidate);
           const preparation = executor.prepareLargerTileShapes(shapes, () => state === 'active');
@@ -1048,6 +1067,7 @@ class UNet {
   }
 
   dispose() {
+    this._layeredRoutes.clear();
     this._dataProcessGPU?.dispose();
     this._nativeExecutor?.dispose();
     this._webNNExecutor?.dispose();

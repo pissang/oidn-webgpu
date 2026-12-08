@@ -10,7 +10,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Changed
 
-- Default FP16 browser tiling can use larger tiles or full-width row strips with GPU-buffer inputs. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
+- Default FP16 browser tiling uses warmed GPU timings to choose larger tiles or switch once per image size to full-width row strips. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
 
 ### Fixed
 

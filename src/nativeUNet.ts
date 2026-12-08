@@ -74,6 +74,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
   private _layeredMiss?: { width: number; height: number; band?: number };
   private _fastWinograd?: FastWinograd;
   private _fastExecutions = new WeakSet<CachedExecution>();
+  private _tileWorkspaceVersion = 0;
 
   constructor(
     device: GPUDevice,
@@ -92,8 +93,15 @@ export class NativeUNetExecutor extends NativeUNetCore {
     return this._fastWinograd ? [...weights, ...this._fastWinograd.weightBuffers] : weights;
   }
 
+  /** @internal Increases when a tile shape allocates its execution buffers. */
+  get tileWorkspaceVersion() {
+    return this._tileWorkspaceVersion;
+  }
+
   protected override _execution(width: number, height: number) {
+    const cached = this._executionCache.has(`${width}x${height}`);
     const execution = super._execution(width, height);
+    if (!cached) this._tileWorkspaceVersion++;
     const winograd = this._fastWinograd;
     if (!winograd?.ready || this._fastExecutions.has(execution)) return execution;
     const layers = winograd.select(width, height);

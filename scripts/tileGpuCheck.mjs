@@ -94,7 +94,13 @@ try {
             precision, hdr, aux, maxTileSize: edge, dynamicTile: edge === undefined
           });
           const expected = await run(unet, inputs, true);
-          const actual = await run(unet, inputs, undefined);
+          let actual = await run(unet, inputs, undefined);
+          if (edge === undefined) {
+            // Give automatic routing time to collect warm tile timings.
+            for (let frame = 1; frame < 8 && unet.getRuntimeInfo().lastExecution.tileOverlap !== 0; frame++) {
+              actual = await run(unet, inputs, undefined);
+            }
+          }
           const {tileColumns, tileRows, tileCount, tileOverlap} = unet.getRuntimeInfo().lastExecution;
           const layout = edge === undefined ? 'row strips' : `${tileColumns}×${tileRows}`;
           const label = `${model} ${width}×${height} ${kind} ${precision} ${layout}`;
