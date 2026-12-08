@@ -309,19 +309,36 @@ function createLayeredCandidate() {
     subgroupsAvailable: true,
     weightBuffers: [],
     fits: true,
+    disposed: 0,
+    currentLayered(width, height) {
+      if (this.active?.width === width && this.active.height === height) return this.active;
+    },
+    async retireLayered() { this.active = undefined; },
+    async activateLayered({workspace}) {
+      if (!this.fits) {
+        workspace.dispose();
+        return undefined;
+      }
+      this.active = workspace;
+      return workspace;
+    },
     tileFootprint: () => undefined,
     prepareLargerTileShapes() {},
     profileNextExecution() {},
     async getLastExecutionProfile() { return { layers: [] }; },
     prepareLayered(width, height) {
       attempts.push([width, height]);
-      return this.fits ? {
+      const workspace = {
+        width, height,
         output: layeredOutput,
         plan: { jobs: [{ kind: 'output' }], inputPixelCount: width * height },
         nextBatch: () => ({ end: 1 }),
         submit() {},
-        observeBatch() {}
-      } : undefined;
+        observeBatch() {},
+        dispose: () => this.disposed++
+      };
+      if (!this.fits) return undefined;
+      return this.compilation ? this.compilation.promise.then(() => ({workspace})) : {workspace};
     }
   };
   const frame = async (overrides = {}) => {
@@ -344,12 +361,14 @@ test('waits for two valid P1 timings after each workspace cold frame', async () 
   assert.equal(await frame(), false);
   assert.equal(await frame(), false);
   assert.deepEqual(attempts, []);
+  assert.equal(await frame(), false);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height]]);
   // An explicit smaller overlap bypasses automatic routing. A return to the
-  // original size and settings restores its prior route without warming P1.
+  // original size and settings can warm its remembered route immediately.
   assert.equal(await frame({ tileOverlap: 16 }), false);
   assert.equal(await frame({ color: { ...color, width: 320 } }), false);
+  assert.equal(await frame(), false);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height], [color.width, color.height]]);
 });
@@ -362,6 +381,29 @@ test('keeps a single automatic tile after warmup', async () => {
   assert.equal(await frame(), false);
   assert.equal(unet._lastExecution.tileCount, 1);
   assert.deepEqual(attempts, []);
+});
+
+test('continues P1 while one strip preparation is pending and switches on a later frame', async () => {
+  const { color, executor, attempts, frame } = createLayeredCandidate();
+  executor.compilation = deferred();
+  for (let i = 0; i < 7; i++) assert.equal(await frame(), false);
+  assert.deepEqual(attempts, [[color.width, color.height]]);
+  executor.compilation.resolve();
+  for (let i = 0; i < 3; i++) await Promise.resolve();
+  assert.equal(await frame(), true);
+  assert.equal(await frame(), true);
+  assert.equal(executor.disposed, 0);
+});
+
+test('disposes a prepared strip workspace when the input size changes during compilation', async () => {
+  const { color, executor, attempts, frame } = createLayeredCandidate();
+  executor.compilation = deferred();
+  for (let i = 0; i < 4; i++) assert.equal(await frame(), false);
+  assert.equal(await frame({color: {...color, width: 320}}), false);
+  executor.compilation.resolve();
+  for (let i = 0; i < 3; i++) await Promise.resolve();
+  assert.equal(executor.disposed, 1);
+  assert.deepEqual(attempts, [[color.width, color.height]]);
 });
 
 test('an aborted P1 frame does not qualify its size for row strips', async () => {
@@ -381,6 +423,7 @@ test('an aborted P1 frame does not qualify its size for row strips', async () =>
   unet._device.queue.onSubmittedWorkDone = async () => {};
   assert.equal(await frame(), false);
   assert.deepEqual(attempts, []);
+  assert.equal(await frame(), false);
   assert.equal(await frame(), true);
 });
 
@@ -389,10 +432,11 @@ test('leaves a size on P1 after strip allocation runs out of eligible bands', as
     const { color, executor, attempts, frame } = createLayeredCandidate();
     executor.fits = admitted;
     for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
+    assert.equal(await frame(), false);
     assert.equal(await frame(), admitted);
     executor.fits = false;
-    assert.equal(await frame(), false);
     await frame({ color: { ...color, width: 320 } });
+    assert.equal(await frame(), false);
     executor.fits = true;
     for (let i = 0; i < 5; i++) assert.equal(await frame(), false);
     assert.equal(attempts.length, admitted ? 2 : 1);

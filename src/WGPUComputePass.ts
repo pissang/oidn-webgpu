@@ -152,6 +152,15 @@ export class WGPUComputePass<I extends string, O extends string> {
     return this._outputBuffers[name].buffer;
   }
 
+  bufferBytes(includeOutputs = true) {
+    let bytes = 0;
+    for (const buffer of Object.values<GPUBuffer>(this._uniformBuffers)) bytes += buffer.size;
+    if (includeOutputs) {
+      for (const output of Object.values<{ buffer: GPUBuffer }>(this._outputBuffers)) bytes += output.buffer.size;
+    }
+    return bytes;
+  }
+
   dispose(destroyOutputBuffers = true) {
     Object.keys(this._uniformBuffers).forEach((key) => {
       (this._uniformBuffers as any)[key].destroy();

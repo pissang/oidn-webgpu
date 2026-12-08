@@ -10,6 +10,7 @@ const { values } = parseArgs({ options: {
   cases: { type: 'string', default: 'rt_hdr_calb_cnrm_large:960x540,rt_hdr_alb_nrm:960x540,rt_hdr_alb_nrm_small:640x360' },
   quality: { type: 'string', default: 'high' },
   limits: { type: 'string', default: 'max' },
+  bundle: { type: 'string', default: 'dist/oidn.js' },
   output: { type: 'string', default: 'benchmarks/results/p2-switch.json' }
 } });
 const cases = values.cases.split(',').map((entry) => {
@@ -21,10 +22,10 @@ if (!['high', 'fast'].includes(values.quality) || !['default', 'max'].includes(v
   throw new Error('Expected --quality high|fast and --limits default|max');
 }
 const server = await startServer(new Map([
-  ['/oidn.js', 'dist/oidn.js'],
+  ['/oidn.js', values.bundle],
   ...cases.map(({model}) => [`/${model}.tza`, `weights/${model}.tza`])
 ]));
-const report = { quality: values.quality, limits: values.limits, cases: [] };
+const report = { quality: values.quality, limits: values.limits, bundle: values.bundle, cases: [] };
 await mkdir(dirname(values.output), {recursive: true});
 let browser;
 try {
@@ -67,9 +68,9 @@ try {
         const run = (net, wholeImage) => new Promise((done, error) => net.tileExecute({
           color: inputs[0], albedo: inputs[1], normal: inputs[2], wholeImage, done, error
         }));
-        const make = async (precision = 'fp16', setting = quality) => {
+        const make = async (precision = 'fp16', setting = quality, warm = true) => {
           const net = await initUNetFromBuffer(weights, {device}, {hdr, aux, precision, quality: setting});
-          await net.prepareForImage(width, height);
+          if (warm) await net.prepareForImage(width, height);
           return net;
         };
         const mapped = device.createBuffer({size: pixels * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
@@ -104,25 +105,57 @@ try {
           const band = tileOverlap === 0 ? net._nativeExecutor._layered?.plan.band : undefined;
           return {output, record: {ms, grid: [tileColumns, tileRows], band, longestFenceMs: tileTimeMs.max}};
         };
-        const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', 'high');
-        const expected = await snapshot(await run(reference, true));
+        const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', 'high', false);
+        const aligned = (value) => Math.ceil(value / 16) * 16;
+        const footprint = reference._nativeExecutor.tileFootprint(aligned(width), aligned(height));
+        const bindingLimit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+        const wholeFits = footprint && Math.max(footprint.largestStorageBuffer, mapped.size) <= bindingLimit &&
+          footprint.maxWorkgroups <= device.limits.maxComputeWorkgroupsPerDimension;
+        let expected = wholeFits ? await snapshot(await run(reference, true)) : undefined;
         reference.dispose();
+        if (!expected) {
+          const fallback = await make();
+          fallback._layeredRoutes.set(sizeKey, 'tiles');
+          for (let i = 0; i < 8; i++) await run(fallback);
+          expected = await snapshot(await run(fallback));
+          fallback.dispose();
+        }
         const automatic = await make();
         const prepare = automatic._nativeExecutor.prepareLayered.bind(automatic._nativeExecutor);
         let preparationMs;
+        let activationMs;
+        let currentFrame;
+        const preparations = [];
         automatic._nativeExecutor.prepareLayered = (...args) => {
           const start = performance.now();
           const result = prepare(...args);
+          const startedFrame = currentFrame;
           return result instanceof Promise ? result.then((workspace) => {
             preparationMs = performance.now() - start;
+            preparations.push({ startedFrame, readyFrame: currentFrame, ms: preparationMs,
+              staged: workspace && 'workspace' in workspace });
             return workspace;
           }) : result;
         };
+        if (automatic._nativeExecutor.activateLayered) {
+          const activate = automatic._nativeExecutor.activateLayered.bind(automatic._nativeExecutor);
+          automatic._nativeExecutor.activateLayered = async (...args) => {
+            const start = performance.now();
+            const workspace = await activate(...args);
+            activationMs = performance.now() - start;
+            return workspace;
+          };
+        }
         const trace = [];
-        for (let frame = 1; frame <= 12; frame++) {
+        const traceDeadline = performance.now() + 30_000;
+        for (let frame = 1; frame <= 12 || automatic._layeredPreparation; frame++) {
+          if (performance.now() >= traceDeadline) throw new Error('Automatic strip preparation timed out');
+          currentFrame = frame;
           preparationMs = undefined;
+          activationMs = undefined;
           const {output, record} = await sample(automatic);
-          trace.push({frame, ...record, preparationMs, error: await snapshot(output).then((value) => compare(value, expected))});
+          trace.push({frame, ...record, preparationMs, activationMs,
+            error: await snapshot(output).then((value) => compare(value, expected))});
         }
         automatic.dispose();
         const tiles = await make(), strips = await make();
@@ -130,6 +163,11 @@ try {
         strips._layeredRoutes.set(sizeKey, 'strips');
         const nets = {tiles, strips};
         for (let i = 0; i < 8; i++) for (const net of Object.values(nets)) await run(net);
+        const warmupDeadline = performance.now() + 30_000;
+        while (strips._layeredPreparation) {
+          if (performance.now() >= warmupDeadline) throw new Error('Forced strip preparation timed out');
+          await run(strips);
+        }
         const accuracy = {};
         for (const [name, net] of Object.entries(nets)) accuracy[name] = compare(await snapshot(await run(net)), expected);
         const blocks = [];
@@ -192,7 +230,9 @@ try {
         for (const net of Object.values(nets)) net.dispose();
         device.destroy();
         if (errors.length) throw new Error(errors.join('\n'));
-        return {vendor: adapter.info.vendor, architecture: adapter.info.architecture, trace, accuracy, blocks, longestGpuMs};
+        return {vendor: adapter.info.vendor, architecture: adapter.info.architecture,
+          reference: wholeFits ? (quality === 'fast' ? 'fp32 whole image' : 'fp16 whole image') : 'forced P1',
+          footprint, bindingLimit, preparations, trace, accuracy, blocks, longestGpuMs};
       }, {...entry, quality: values.quality, limits: values.limits});
       const stats = (values) => ({...summarize(values), maxMs: Math.max(...values)});
       const summary = Object.fromEntries(['tiles', 'strips'].map((name) => {

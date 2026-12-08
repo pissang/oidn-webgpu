@@ -2,7 +2,8 @@ import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 import { FastWinograd, winogradDimensions, winogradGroups } from './fastWinograd.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
-  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_PARAM_ALLOWANCE, layeredMinimumArena, planLayeredImage, splitLayeredDispatches
+  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_PARAM_ALLOWANCE, layeredMinimumArena, planLayeredImage, splitLayeredDispatches,
+  type LayeredPlan
 } from './layeredPlan.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
@@ -62,6 +63,16 @@ const pendingPipelinesByDevice = new WeakMap<
   Map<string, Promise<OIDNGPUComputePipeline>>
 >();
 
+interface CompiledLayered {
+  plan: LayeredPlan;
+  width: number;
+  height: number;
+  jobs: ReturnType<typeof LayeredExecution.describe>;
+  pipelines: Map<string, GPUComputePipeline>;
+}
+
+export type PreparedLayered = { workspace: LayeredExecution } | { bands: CompiledLayered[] };
+
 /**
  * Native, model-driven OIDN U-Net executor for browser WebGPU devices. The
  * device must also provide the asynchronous WebGPU operations.
@@ -70,7 +81,6 @@ export class NativeUNetExecutor extends NativeUNetCore {
   private _lastExecutionProfile?: Promise<NativeUNetExecutionProfile>;
   private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
   private _layered?: LayeredExecution;
-  private _layeredRejected?: { width: number; height: number; bands: Set<number> };
   private _layeredMiss?: { width: number; height: number; band?: number };
   private _fastWinograd?: FastWinograd;
   private _fastExecutions = new WeakSet<CachedExecution>();
@@ -238,23 +248,37 @@ export class NativeUNetExecutor extends NativeUNetCore {
     return { bytes, largestStorageBuffer, maxWorkgroups };
   }
 
-  /** @internal Prepares the browser's row-ranged graph before any dispatch. */
+  /** @internal Returns the resident strip workspace for the requested image. */
+  currentLayered(width: number, height: number) {
+    const active = this._layered;
+    return active?.width === width && active.height === height ? active : undefined;
+  }
+
+  private _tileWorkspaceBytes(shapes: readonly { width: number; height: number }[]) {
+    let bytes = 0;
+    for (const execution of [...this._executionCache.values(), ...this._retiredExecutions]) {
+      for (const slot of execution.slots) bytes += slot.buffer.size;
+      for (const buffer of execution.ownedBuffers) bytes += buffer.size;
+    }
+    for (const { width, height } of shapes) {
+      if (!this._executionCache.has(`${width}x${height}`)) bytes += this.tileFootprint(width, height)?.bytes ?? Infinity;
+    }
+    return bytes;
+  }
+
+  /** @internal Compiles a strip layout and stages its buffers when both paths fit. */
   prepareLayered(
     width: number,
     height: number,
     hdr: boolean,
     transfer: HDRTransfer,
-    isActive: () => boolean,
-    releaseTileOutput: () => void,
+    isCurrent: () => boolean,
+    tileShapes: readonly { width: number; height: number }[],
+    conversionBytes: () => number,
     bandOverride?: number
   ) {
     const device = this._device as unknown as GPUDevice;
     const { limits } = device;
-    const active = this._layered;
-    if (active && active.width === width && active.height === height &&
-        (bandOverride === undefined || bandOverride === active.plan.band)) {
-      return active;
-    }
     const miss = this._layeredMiss;
     if (miss?.width === width && miss.height === height && miss.band === bandOverride) return undefined;
     const image = planModelExecution(
@@ -269,32 +293,30 @@ export class NativeUNetExecutor extends NativeUNetCore {
       this._layeredMiss = { width, height, band: bandOverride };
       return undefined;
     }
-    return this._allocateLayered(image, width, height, weightBytes, hdr, transfer, isActive, releaseTileOutput, bandOverride);
+    return this._compileLayered(image, width, height, weightBytes, hdr, transfer, isCurrent, tileShapes, conversionBytes, bandOverride);
   }
 
-  private async _allocateLayered(
+  private async _compileLayered(
     image: ReturnType<typeof planModelExecution>,
     width: number,
     height: number,
     weightBytes: number,
     hdr: boolean,
     transfer: HDRTransfer,
-    isActive: () => boolean,
-    releaseTileOutput: () => void,
+    isCurrent: () => boolean,
+    tileShapes: readonly { width: number; height: number }[],
+    conversionBytes: () => number,
     bandOverride?: number
-  ) {
+  ): Promise<PreparedLayered | undefined> {
     const device = this._device as unknown as GPUDevice;
     const { limits } = device;
     const stride = LayeredExecution.uniformStride(limits);
-    let rejected = this._layeredRejected;
-    if (rejected?.width !== width || rejected.height !== height) {
-      rejected = this._layeredRejected = { width, height, bands: new Set() };
-    }
+    const bands: CompiledLayered[] = [];
     const large = this._model.spec.family === 'oidn-unet-large';
     const forceMiddleRows = large && width * height >= 1920 * 1080;
     const availableBands = large && width === 1920 && height === 1080 ? LAYERED_BANDS.slice(1) : LAYERED_BANDS;
     for (const band of bandOverride === undefined ? availableBands : [bandOverride]) {
-      if (rejected.bands.has(band)) continue;
+      if (!isCurrent() || this._disposed) return undefined;
       const layout = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment);
       if (!layout) return undefined;
       const plan = splitLayeredDispatches(layout, forceMiddleRows);
@@ -323,41 +345,71 @@ export class NativeUNetExecutor extends NativeUNetCore {
       const pipelines = new Map(await Promise.all([...specs.values()].map(async ({ key, code }) =>
         [key, await this._pipelineAsync(key, code) as GPUComputePipeline] as const
       )));
-      await device.queue.onSubmittedWorkDone();
+      if (!isCurrent() || this._disposed) return undefined;
+      const compiled = { plan, width, height, jobs, pipelines };
+      if (!bands.length && peak + this._tileWorkspaceBytes(tileShapes) + conversionBytes() <= LAYERED_BUDGET) {
+        const workspace = await this._allocateLayered(compiled);
+        if (!isCurrent() || this._disposed) {
+          workspace?.dispose();
+          return undefined;
+        }
+        if (workspace) return { workspace };
+      }
+      // The preferred band may fit after releasing P1. Compile the fallback
+      // bands now as well so activation never has to compile a shader.
+      bands.push(compiled);
+    }
+    if (bands.length) return { bands };
+    this._layeredMiss = { width, height, band: bandOverride };
+    return undefined;
+  }
+
+  private async _allocateLayered({ plan, width, height, jobs, pipelines }: CompiledLayered) {
+    const device = this._device as unknown as GPUDevice;
+    device.pushErrorScope('validation');
+    device.pushErrorScope('out-of-memory');
+    let output: GPUBuffer | undefined;
+    let workspace: LayeredExecution | undefined;
+    let failure: unknown;
+    try {
+      output = this._resources.track('gpu-buffer', device.createBuffer({
+        label: 'oidn/rows/output', size: plan.outputBytes, usage: GPUBufferUsage.STORAGE |
+          GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      }));
+      workspace = new LayeredExecution(device, this._resources, plan, width, height, output, jobs, pipelines);
+    } catch (error) {
+      failure = error;
+    }
+    const [oom, validation] = await Promise.all([device.popErrorScope(), device.popErrorScope()]);
+    if (workspace && !oom && !validation) return workspace;
+    if (workspace) workspace.dispose();
+    else this._releaseBuffer(output);
+    if (!oom && (failure || validation)) throw failure ?? validation;
+    return undefined;
+  }
+
+  /** @internal Transfers a prepared workspace to the strip path at a frame boundary. */
+  async activateLayered(prepared: PreparedLayered, isActive: () => boolean, releaseTileOutput: () => void) {
+    let workspace = 'workspace' in prepared ? prepared.workspace : undefined;
+    try {
+      await this._asyncDevice.queue.onSubmittedWorkDone();
       if (!isActive() || this._disposed) return undefined;
       this._destroyLayered();
       this._retainTileShapes([]);
       releaseTileOutput();
-      device.pushErrorScope('validation');
-      device.pushErrorScope('out-of-memory');
-      let output: GPUBuffer | undefined;
-      let workspace: LayeredExecution | undefined;
-      let failure: unknown;
-      try {
-        output = this._resources.track('gpu-buffer', device.createBuffer({
-          label: 'oidn/rows/output', size: plan.outputBytes, usage: GPUBufferUsage.STORAGE |
-            GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
-        }));
-        workspace = new LayeredExecution(device, this._resources, plan, width, height, output, jobs, pipelines);
-      } catch (error) {
-        failure = error;
+      if ('bands' in prepared) {
+        for (const compiled of prepared.bands) {
+          workspace = await this._allocateLayered(compiled);
+          if (workspace || !isActive() || this._disposed) break;
+        }
       }
-      const [oom, validation] = await Promise.all([device.popErrorScope(), device.popErrorScope()]);
-      if (workspace && !oom && !validation && isActive() && !this._disposed) {
-        this._layered = workspace;
-        return workspace;
-      }
-      if (workspace) workspace.dispose();
-      else this._releaseBuffer(output);
-      if (oom) {
-        rejected.bands.add(band);
-        continue;
-      }
-      if (failure || validation) throw failure ?? validation;
-      return undefined;
+      if (!isActive() || this._disposed) return undefined;
+      this._layered = workspace;
+      workspace = undefined;
+      return this._layered;
+    } finally {
+      workspace?.dispose();
     }
-    this._layeredMiss = { width, height, band: bandOverride };
-    return undefined;
   }
 
   /** @internal Retires the other path's workspace before allocating tiles. */

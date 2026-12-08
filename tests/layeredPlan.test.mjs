@@ -15,6 +15,34 @@ function model(large = false) {
   return validateUNetModel(parseTZA(Uint8Array.from(readFileSync(path)).buffer));
 }
 
+test('activates compiled bands after retiring P1 and retries a narrower band on allocation failure', async () => {
+  const order = [];
+  const workspace = { dispose: () => assert.fail('the active workspace was disposed') };
+  const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
+    _device: { queue: { async onSubmittedWorkDone() { order.push('fence'); } } },
+    _executionCache: new Map(),
+    async _allocateLayered({ band }) {
+      order.push(band);
+      return band === 128 ? workspace : undefined;
+    }
+  });
+  const result = await executor.activateLayered({ bands: [{band: 256}, {band: 128}] },
+    () => true, () => order.push('release P1'));
+  assert.deepEqual(order, ['fence', 'release P1', 256, 128]);
+  assert.equal(result, workspace);
+});
+
+test('disposes a staged workspace when the frame is cancelled during activation', async () => {
+  const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
+    _device: { queue: { async onSubmittedWorkDone() {} } }
+  });
+  let releases = 0;
+  const ready = { workspace: { dispose() { releases++; } } };
+  assert.equal(await executor.activateLayered(ready, () => false,
+    () => assert.fail('cancellation released P1')), undefined);
+  assert.equal(releases, 1);
+});
+
 function imagePlan(width, height, large = false) {
   return planModelExecution(model(large), Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16,
     { fuseConvPool: !large });
@@ -38,9 +66,9 @@ for (const [reason, width, height, bufferMiB, bindingMiB] of [
       _convPoolOptions: () => ({ fuseConvPool: false }),
       _nodePipelineSpec: () => assert.fail('a layout beyond the limits reached GPU preparation')
     });
-    const release = () => assert.fail('rejected strips retired the tile workspace');
-    assert.equal(await executor.prepareLayered(width, height, true, 'pu', () => true, release), undefined);
-    assert.equal(executor.prepareLayered(width, height, true, 'pu', () => true, release), undefined);
+    const conversion = () => assert.fail('rejected strips queried the tile workspace');
+    assert.equal(await executor.prepareLayered(width, height, true, 'pu', () => true, [], conversion), undefined);
+    assert.equal(executor.prepareLayered(width, height, true, 'pu', () => true, [], conversion), undefined);
   });
 }
 

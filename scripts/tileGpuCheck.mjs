@@ -97,7 +97,9 @@ try {
           let actual = await run(unet, inputs, undefined);
           if (edge === undefined) {
             // Give automatic routing time to collect warm tile timings.
-            for (let frame = 1; frame < 8 && unet.getRuntimeInfo().lastExecution.tileOverlap !== 0; frame++) {
+            const deadline = performance.now() + 30_000;
+            for (let frame = 1; (frame < 8 || unet._layeredPreparation) &&
+                unet.getRuntimeInfo().lastExecution.tileOverlap !== 0 && performance.now() < deadline; frame++) {
               actual = await run(unet, inputs, undefined);
             }
           }

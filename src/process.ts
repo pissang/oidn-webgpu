@@ -507,6 +507,11 @@ ${colorOutputCode(isHDR, denoiseAlpha)}
     if (!commandEncoder) this._device.queue.submit([encoder.finish()]);
   }
 
+  bufferBytes() {
+    return this._inputPassAux.bufferBytes() + this._inputPassColor.bufferBytes() +
+      this._outputPass.bufferBytes() + this._copyPass.bufferBytes(false) + (this._packedInputUniform?.size ?? 0);
+  }
+
   dispose() {
     this._packedInputUniform?.destroy();
     this._packedInputPipelines.clear();
