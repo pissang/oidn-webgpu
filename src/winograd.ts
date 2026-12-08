@@ -1,7 +1,7 @@
 import type { HostTensor } from './tza.js';
 
 // Browser-only Winograd F(2×2, 3×3). Intermediate transforms stay in the workgroup.
-// The optional mixed variant rounds both operands and four-term sums to FP16.
+// Both operands and four-term sums use FP16, followed by FP32 accumulation.
 const G = [[1, 0, 0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0, 0, 1]];
 const roundChannels = (count: number) => Math.ceil(count / 4) * 4;
 
@@ -62,17 +62,15 @@ interface WinogradOptions {
   tiles: number;
   chunkBlocks: number;
   outputPerGroup: number;
-  mixed?: boolean;
   strips?: boolean;
 }
 
 export function createWinogradShader({
-  inputChannels, outputChannels, outputFP32, relu, pool, tiles, chunkBlocks, outputPerGroup, mixed = false, strips = false
+  inputChannels, outputChannels, outputFP32, relu, pool, tiles, chunkBlocks, outputPerGroup, strips = false
 }: WinogradOptions) {
   const input = roundChannels(inputChannels), inBlocks = input / 4, outBlocks = roundChannels(outputChannels) / 4;
   const workgroup = Math.min(outputPerGroup, outBlocks);
   const storage = outputFP32 ? 'vec4f' : 'vec4<f16>';
-  const coefficientType = mixed ? 'vec4<f16>' : 'vec4f';
   const round = relu ? 'max(value, vec4f(0))' : 'value';
   const scale = pool ? 2 : 1;
   const outputTileRow = strips ? 'params.firstRow + group.y' + (pool ? '' : ' * 2u') : pool ? 'group.y' : 'group.y * 2u';
@@ -81,14 +79,13 @@ export function createWinogradShader({
   const sums = ts.map(t => `var sum${t} = vec4f(0);`).join('\n  ');
   const mul = ts.map(t => {
     const value = `transformed[(${t}u * ${chunkBlocks}u + block) * 16u + coeff]`;
-    const target = mixed ? 'partial' : `sum${t}`;
     const fmas = ['x', 'y', 'z', 'w'].map((channel, i) =>
-      `${target} = fma(w${i}, ${coefficientType}(value.${channel}), ${target});`).join('\n      ');
+      `partial = fma(w${i}, vec4<f16>(value.${channel}), partial);`).join('\n      ');
     return `{
       let value = ${value};
-      ${mixed ? 'var partial = vec4<f16>(0.0h);' : ''}
+      var partial = vec4<f16>(0.0h);
       ${fmas}
-      ${mixed ? `sum${t} += vec4f(partial);` : ''}
+      sum${t} += vec4f(partial);
     }`;
   }).join('\n    ');
   const stores = ts.map(t => `product[(${t}u * 16u + coeff) * ${workgroup}u + outLane] = sum${t};`).join('\n  ');
@@ -123,11 +120,11 @@ struct Params {
   outputRing: u32,` : ''}
 }
 @group(0) @binding(0) var<storage, ${strips ? 'read_write' : 'read'}> data: array<vec4<f16>>;
-@group(0) @binding(1) var<storage, read> filters: array<${coefficientType}>;
+@group(0) @binding(1) var<storage, read> filters: array<vec4<f16>>;
 @group(0) @binding(2) var<storage, read> biases: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> output: array<${storage}>;
 @group(0) @binding(4) var<uniform> params: Params;
-var<workgroup> transformed: array<${coefficientType}, ${tiles * chunkBlocks * 16}>;
+var<workgroup> transformed: array<vec4<f16>, ${tiles * chunkBlocks * 16}>;
 var<workgroup> product: array<vec4f, ${tiles * 16 * workgroup}>;
 
 fn loadInput(xy: vec2i, block: u32) -> vec4f {
@@ -170,7 +167,7 @@ fn main(@builtin(local_invocation_id) local: vec3u, @builtin(workgroup_id) group
       var tile: array<vec4f, 16>;
       if (inputBlock < ${inBlocks}u) { tile = transformInput(origin, inputBlock); }
       for (var coefficient = 0u; coefficient < 16u; coefficient++) {
-        transformed[i * 16u + coefficient] = ${coefficientType}(tile[coefficient]);
+        transformed[i * 16u + coefficient] = vec4<f16>(tile[coefficient]);
       }
     }
     workgroupBarrier();

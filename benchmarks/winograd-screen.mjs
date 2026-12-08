@@ -6,7 +6,7 @@ const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     output: { type: 'string' },
-    quality: { type: 'string', default: 'high' },
+    quality: { type: 'string', default: 'fast' },
     check: { type: 'boolean', default: false },
     'per-layer': { type: 'boolean', default: false },
     help: { type: 'boolean', default: false }
@@ -14,7 +14,8 @@ const { values: options, positionals } = parseArgs({
 });
 if (options.help) {
   console.log(`Usage: node benchmarks/winograd-screen.mjs REPORT.json [REPORT.json ...] --quality high|fast --output layers.json
-       node benchmarks/winograd-screen.mjs --check [--per-layer] SELECTED.json`);
+       node benchmarks/winograd-screen.mjs --check [--per-layer] SELECTED.json
+  Use --quality high only for archived FP32-coefficient reports.`);
   process.exit(0);
 }
 if (!['high', 'fast'].includes(options.quality) ||

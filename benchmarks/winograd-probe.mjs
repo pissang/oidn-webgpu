@@ -22,7 +22,6 @@ const { values: options } = parseArgs({ options: {
   tiles: { type: 'string', default: '4' },
   chunks: { type: 'string', default: '4' },
   'output-blocks': { type: 'string', default: '8' },
-  mixed: { type: 'boolean', default: false },
   'layer-plan': { type: 'string' },
   'require-vendor': { type: 'string' },
   headed: { type: 'boolean', default: false },
@@ -32,7 +31,7 @@ const { values: options } = parseArgs({ options: {
 } });
 if (options.help) {
   console.log(`Usage: node benchmarks/winograd-probe.mjs [--models MODEL,MODEL] [--sizes 360p,540p,720p,1080p,1440p,4k,odd]
-  [--layout whole|default] [--output FILE] [--runs 21] [--tiles 4] [--chunks 4] [--output-blocks 8] [--mixed]
+  [--layout whole|default] [--output FILE] [--runs 21] [--tiles 4] [--chunks 4] [--output-blocks 8]
   [--layer-plan FILE] [--require-vendor nvidia] [--verify-only] [--headed] [--chrome PATH] [--reference-tile PIXELS]
   Layer plans map MODEL:SIZE to arrays of convolution IDs. An empty array keeps the baseline kernels.`);
   process.exit(0);
@@ -40,7 +39,7 @@ if (options.help) {
 const selectedModels = options.models.split(',');
 const selectedSizes = options.sizes.split(',');
 const settings = {
-  tiles: Number(options.tiles), chunkBlocks: Number(options.chunks), outputPerGroup: Number(options['output-blocks']), mixed: options.mixed
+  tiles: Number(options.tiles), chunkBlocks: Number(options.chunks), outputPerGroup: Number(options['output-blocks'])
 };
 const runs = Number(options.runs);
 const referenceTile = options['reference-tile'] === undefined ? undefined : Number(options['reference-tile']);
@@ -85,7 +84,7 @@ const server = await startServer(new Map([
 const report = {
   revision: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
   bundleSha256: hash(await readFile(bundle)), prototypeSha256: hash(await readFile(source)),
-  settings, layout: options.layout, runs, warmup: 8, blockWarmup: 4, layerPlan,
+  settings: { ...settings, mixed: true }, layout: options.layout, runs, warmup: 8, blockWarmup: 4, layerPlan,
   requiredVendor: options['require-vendor'], headed: options.headed, cases: []
 };
 const executablePath = options.chrome ?? defaultChrome();
@@ -205,8 +204,7 @@ try {
           };
           const tile = await compile(false);
           const strips = layout === 'default' ? await compile(true) : undefined;
-          const coeffs = transformWinogradWeights(weight, inputChannels, outputChannels);
-          const transformed = settings.mixed ? new Float16Array(coeffs) : coeffs;
+          const transformed = new Float16Array(transformWinogradWeights(weight, inputChannels, outputChannels));
           const weightBuffer = device.createBuffer({size: transformed.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
           weights.push(weightBuffer);
           device.queue.writeBuffer(weightBuffer, 0, transformed);

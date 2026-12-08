@@ -6,7 +6,7 @@ import { fastWinogradTable, selectFastWinogradLayers } from './quality.js';
 import type { OIDNResourceTracker } from './resourceTracker.js';
 import { createWinogradShader, transformWinogradWeights } from './winograd.js';
 
-const settings = { tiles: 8, chunkBlocks: 4, outputPerGroup: 8, mixed: true } as const;
+const settings = { tiles: 8, chunkBlocks: 4, outputPerGroup: 8 } as const;
 // Transformed inputs are FP16 and the workgroup's product is FP32.
 const workgroupBytes = settings.tiles * 16 * (settings.chunkBlocks * 8 + settings.outputPerGroup * 16);
 
@@ -88,7 +88,7 @@ export class FastWinograd {
       if (kernelHeight !== 3 || kernelWidth !== 3) return;
       const outputFP32 = node.id === this._model.spec.output;
       const makeShader = async (strips: boolean) => {
-        const key = `winograd/f23/mixed/${inputChannels}:${outputChannels}/${pool}/${conv.activation}/${outputFP32}/${strips}`;
+        const key = `winograd/f23/${inputChannels}:${outputChannels}/${pool}/${conv.activation}/${outputFP32}/${strips}`;
         const { code, outputPerGroup } = createWinogradShader({
           ...settings, inputChannels, outputChannels, outputFP32,
           relu: conv.activation === 'relu', pool, strips
