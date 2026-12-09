@@ -17,7 +17,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 - `DenoiserOptions.experimental` groups `engine`, `kernel`, `gemm` and `subgroupMatrix`, which are not covered by semver.
 - The `oidn-webgpu/advanced` entry point exports the low-level APIs: `parseTZA`, model descriptors and validation, graph and tile planning, `NativeUNetExecutor` and `WebNNUNetExecutor`. The package now has an `exports` map; existing `lib/*`, `dist/*` and `src/*` deep imports keep resolving, and `require('oidn-webgpu')` loads the UMD bundle.
 - `getRuntimeInfo()` reports `aux`, `hdr`, the default `tiling` and `targetSubmitMs`.
-- Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` currently uses the `'high'` policy. `'fast'` is experimental and outside semver guarantees.
+- Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` and `'fast'` currently use the `'high'` policy.
 
 ### Changed
 

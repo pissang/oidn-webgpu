@@ -45,7 +45,7 @@ A string or URL is fetched; a non-OK HTTP status rejects. The promise resolves a
 | `hdr` | `boolean` | `false` | Color is linear HDR. Must match the weights. |
 | `hdrTransfer` | `'pu' \| 'log'` | `'pu'` | `'log'` for RTLightmap weights. Ignored for LDR. |
 | `precision` | `'auto' \| 'fp16' \| 'fp32'` | `'auto'` | `auto` uses FP16 when the device has `shader-f16`. `fp16` throws without it. FP16 output differs slightly from FP32. |
-| `quality` | `'high' \| 'balanced' \| 'fast'` | `'high'` | Selects a [quality tier](#quality). `fast` is experimental. |
+| `quality` | `'high' \| 'balanced' \| 'fast'` | `'high'` | Selects a [quality tier](#quality). `balanced` and `fast` currently use the `high` policy. |
 | `tiling` | `Tiling` | `'auto'` | Default spatial partitioning of each `denoise` call: `'auto'`, `'none'`, `'tiles'` or `{ tileSize }`; see [Tiling](#tiling-and-scheduling). |
 | `targetSubmitMs` | `number` | `16` | GPU time to aim for per submission, in milliseconds, for rectangular tiles and row strips. |
 | `modelSpec` | `UNetModelSpec` | detected | Graph for weights that no built-in descriptor matches; see [New or custom OIDN models](#new-or-custom-oidn-models). |
@@ -229,22 +229,9 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 | --- | --- | --- | --- |
 | `'high'` | `Quality::High` | `OIDNW_QUALITY_HIGH` | Default kernel policy. |
 | `'balanced'` | `Quality::Balanced` | `OIDNW_QUALITY_BALANCED` | Currently uses the `high` policy. |
-| `'fast'` | `Quality::Fast` | `OIDNW_QUALITY_FAST` | Experimental. Uses mixed-precision Winograd on selected FP16 WGSL layers. |
+| `'fast'` | `Quality::Fast` | `OIDNW_QUALITY_FAST` | Currently uses the `high` policy. |
 
-Native `Quality::Fast` selects FP16 matrix accumulation when supported. Browser `fast` needs extra GPU storage for transformed weights, and its effect on output error varies by weights. Explicit `experimental.kernel`, `gemm` or `subgroupMatrix` settings take precedence. FP32 and WebNN use their usual kernels.
-
-Browser `fast` uses separate layer-selection tables for rectangular tiles and row strips. When the automatic switch selects different kernels, the output changes once. The default `high` output is bit-identical across the switch.
-
-For the Large `rt_hdr_calb_cnrm_large` weights in a paired 2000 × 1100 HDR test, switching from default FP16 to `fast` increased the mean normalized RGB error (`avgerror`) against the same FP32 reference from 0.00076 to 0.00124. The maximum absolute error rose from 19.63 to 47.80 in linear HDR units.
-
-The browser Winograd table currently applies to Apple adapters with `shader-f16`, `subgroups` and at least 20 KiB of compute workgroup storage. Each eligible layer has a verified pixel range. For rectangular tiles, count the pixels of the aligned input tile, including overlap and padding. For row strips, count the pixels of the padded network image and check the strip height. Outside the verified area or strip height, the layer uses its original kernel.
-
-| Built-in weights | Aligned input tile pixels | Padded network pixels and strip height |
-| --- | --- | --- |
-| Small | 235,520–3,686,400 | 2,088,960–3,686,400 pixels with strips of at least 256 rows |
-| Standard and Large | 921,600–3,686,400 | — |
-
-The 4K strip path uses the original kernels. On an M4 Max in Chrome 158, enabling Winograd for Small at 3840 × 2160 with 16-row strips moved P95 latency from 348.00 to 422.40 ms in one paired batch and from 452.90 to 242.00 ms in another.
+`'balanced'` and `'fast'` are kept for parity with the native tiers; in the browser both currently produce the same output as `'high'`. Native `Quality::Fast` selects FP16 matrix accumulation when supported.
 
 ## Inspect and profile
 

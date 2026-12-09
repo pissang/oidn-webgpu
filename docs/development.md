@@ -155,7 +155,6 @@ Browser scripts drive headless Chrome through `playwright-core`. All of them hon
 | --- | --- |
 | `npm run benchmark -- --width 512 --height 512 --runs 5` | Current WGSL runtime (FP32/FP16) vs. the nearest ancestor commit that still used TensorFlow.js, built in a temporary worktree. Writes `benchmarks/results/latest.{json,md}`. `--help` lists options (`--baseline`, `--kernels`, `--weights`, ...). |
 | `node benchmarks/small-layer-profile.mjs` | Per-layer GPU time and effective TFLOPS for the default Small FP16 path at 360p, 720p and 1080p, one tile per image. Requires `shader-f16`, `subgroups` and `timestamp-query`. Writes `benchmarks/results/small-layer-profile.json`. |
-| `node benchmarks/winograd-probe.mjs` | Compare mixed-precision Winograd to FP16 auto kernels with alternating end-to-end and per-layer timing, plus error against FP32. See [Winograd verification](#winograd-verification). |
 | `node benchmarks/first-frame.mjs --bundle NAME=PATH` | Cold latency and layout for the first frames of a new denoiser with default options, one browser without the GPU shader disk cache per bundle and case. Repeat `--bundle` to compare builds; `--limits default\|max`. |
 | `node benchmarks/p2-switch.mjs` | Record automatic GPU layouts frame by frame, then compare rectangular tiles and row strips at the same dimensions. Saves ABBA/BAAB latency samples, longest GPU submissions and error against whole-image output. |
 | `node benchmarks/native-compare.mjs` | Native network vs. browser on the same input; expects bit-identical output for the same kernel and precision. Needs the native crate built. |
@@ -183,37 +182,6 @@ OIDN_LIBRARY=/absolute/path/to/libOpenImageDenoise.dylib node benchmarks/mac-per
 ```
 
 When one case is slower in every column, OIDN Metal included, remeasure only that case, for example `--models large --sizes 720p`.
-
-### Winograd verification
-
-Run the mixed-precision probe from the repository root with Chrome and Node.js 22 or newer. The vendor guard checks the actual WebGPU adapter. Record the GPU model, driver, Chrome version and graphics backend from `chrome://gpu` alongside the report.
-
-```sh
-npm ci
-npm run build:lib
-npm run build
-node benchmarks/winograd-probe.mjs --require-vendor apple --tiles 8 --runs 21 --layout whole --output benchmarks/results/fast-wg-whole.json
-```
-
-Generate a candidate layer plan and rerun it with the normal layout for each size.
-
-```sh
-node benchmarks/winograd-screen.mjs benchmarks/results/fast-wg-whole.json --quality fast --output benchmarks/results/winograd-layers.json
-node benchmarks/winograd-probe.mjs --require-vendor apple --tiles 8 --runs 21 --layout default --layer-plan benchmarks/results/winograd-layers.json --output benchmarks/results/fast-wg-selected.json
-node benchmarks/winograd-screen.mjs --check --per-layer benchmarks/results/fast-wg-selected.json
-```
-
-Screen by weight, measured image size and convolution. A layer must improve in both ABBA and BAAB in every input report. Its median reduction must reach 5% and cover the spread of the four baseline block medians. Upsample/concat convolutions keep their existing kernels.
-
-Gate runtime selection on `GPUDevice.adapterInfo.vendor` and the validated model signature. For each layer, record the verified range of aligned input tile areas, or of padded network areas and strip heights. Verify intermediate sizes in the normal layout before expanding the range. Layers outside the range use their existing kernels.
-
-Check end-to-end P50 and P95 in the normal layout, including any row strips. Compare per-layer GPU medians at matching layouts and repeat pairs within baseline variation. Check `avgerror` and maximum absolute error against FP32, along with non-finite values and alpha differences. Keep the benchmark reports together so each ratio can be traced to its own run.
-
-#### NVIDIA FP32-coefficient result
-
-The FP32-coefficient prototype was removed. To reproduce its historical results, use the probe and build from revision `b68f0cc`. The screening tool still accepts archived reports with `--quality high`.
-
-The FP32-coefficient `high` candidate failed verification on an RTX 4060 Laptop GPU in Chrome 158 on Windows 11 using D3D12 (driver 617.42, revision `b68f0cc`). Whole-image P50 increased in all 24 model and size pairs, even though `avgerror` decreased in all 24. With the screened layers in the default layout, P50 increased in two of the five pairs that used Winograd and P95 increased in three. No layer passed across its full measured size range. NVIDIA uses the existing kernels, and the runtime Winograd vendor allowlist remains Apple-only.
 
 ### Native Metal interoperability checks
 

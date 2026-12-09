@@ -69,7 +69,7 @@ export interface DenoiserOptions {
   hdrTransfer?: HDRTransfer;
   /** `auto` selects FP16 when shader-f16 was enabled on the GPUDevice. */
   precision?: NativeUNetPrecisionSetting;
-  /** Denoising quality. Defaults to 'high'; 'balanced' currently aliases 'high'. The 'fast' tier is experimental. */
+  /** Denoising quality. Defaults to 'high'; 'balanced' and 'fast' currently use the 'high' policy. */
   quality?: Quality;
   /**
    * Default spatial partitioning of each `denoise` call. Defaults to `'auto'`.
