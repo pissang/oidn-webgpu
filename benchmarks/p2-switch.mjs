@@ -102,12 +102,12 @@ try {
           const output = await run(net);
           const ms = performance.now() - start;
           const {tileColumns, tileRows, tileOverlap, tileTimeMs} = net.getRuntimeInfo().lastExecution;
-          const band = tileOverlap === 0 ? net._nativeExecutor._layered?.plan.band : undefined;
+          const band = tileOverlap === 0 ? net._session.native._layered?.plan.band : undefined;
           return {output, record: {ms, grid: [tileColumns, tileRows], band, longestFenceMs: tileTimeMs.max}};
         };
         const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', 'high', false);
         const aligned = (value) => Math.ceil(value / 16) * 16;
-        const footprint = reference._nativeExecutor.tileFootprint(aligned(width), aligned(height));
+        const footprint = reference._session.native.tileFootprint(aligned(width), aligned(height));
         const bindingLimit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
         const wholeFits = footprint && Math.max(footprint.largestStorageBuffer, mapped.size) <= bindingLimit &&
           footprint.maxWorkgroups <= device.limits.maxComputeWorkgroupsPerDimension;
@@ -115,19 +115,19 @@ try {
         reference.dispose();
         if (!expected) {
           const fallback = await make();
-          fallback._layeredRoutes.set(sizeKey, 'tiles');
+          fallback._session.layeredRoutes.set(sizeKey, 'tiles');
           for (let i = 0; i < 8; i++) await run(fallback);
           expected = await snapshot(await run(fallback));
           fallback.dispose();
         }
         // No prepareForImage: the trace includes the first frame's own preparation.
         const automatic = await make('fp16', quality, false);
-        const prepare = automatic._nativeExecutor.prepareLayered.bind(automatic._nativeExecutor);
+        const prepare = automatic._session.native.prepareLayered.bind(automatic._session.native);
         let preparationMs;
         let activationMs;
         let currentFrame;
         const preparations = [];
-        automatic._nativeExecutor.prepareLayered = (...args) => {
+        automatic._session.native.prepareLayered = (...args) => {
           const start = performance.now();
           const result = prepare(...args);
           const startedFrame = currentFrame;
@@ -138,9 +138,9 @@ try {
             return workspace;
           }) : result;
         };
-        if (automatic._nativeExecutor.activateLayered) {
-          const activate = automatic._nativeExecutor.activateLayered.bind(automatic._nativeExecutor);
-          automatic._nativeExecutor.activateLayered = async (...args) => {
+        if (automatic._session.native.activateLayered) {
+          const activate = automatic._session.native.activateLayered.bind(automatic._session.native);
+          automatic._session.native.activateLayered = async (...args) => {
             const start = performance.now();
             const workspace = await activate(...args);
             activationMs = performance.now() - start;
@@ -160,8 +160,8 @@ try {
         }
         automatic.dispose();
         const tiles = await make(), strips = await make();
-        tiles._layeredRoutes.set(sizeKey, 'tiles');
-        strips._layeredRoutes.set(sizeKey, 'strips');
+        tiles._session.layeredRoutes.set(sizeKey, 'tiles');
+        strips._session.layeredRoutes.set(sizeKey, 'strips');
         const nets = {tiles, strips};
         for (let i = 0; i < 8; i++) for (const net of Object.values(nets)) await run(net);
         const accuracy = {};
@@ -217,8 +217,8 @@ try {
         }
         const longestGpuMs = {tiles: [], strips: []};
         for (const net of Object.values(nets)) {
-          net._dynamicTileController.observe = () => false;
-          net._defaultGPUTilePlanner.observe = () => {};
+          net._session.tiling.defaultController.observe = () => false;
+          net._session.defaultGPUTilePlanner.observe = () => {};
         }
         for (const order of orders) for (const name of order) {
           for (let i = 0; i < 6; i++) longestGpuMs[name].push(await gpuSpans(nets[name]));

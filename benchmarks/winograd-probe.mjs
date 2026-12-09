@@ -131,7 +131,7 @@ try {
         const reference = await makeNet('fp32', referenceTile === undefined ? {} : {maxTileSize: referenceTile, dynamicTile: false});
         const checkWhole = (net) => {
           const shape = (n) => Math.ceil(n / 16) * 16;
-          return net._nativeExecutor.tileFootprint(shape(width), shape(height));
+          return net._session.native.tileFootprint(shape(width), shape(height));
         };
         const coverage = {fp16: checkWhole(before), fp32: checkWhole(reference)};
         const fits = (footprint) => footprint.largestStorageBuffer <= Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) &&
@@ -163,8 +163,8 @@ try {
         const execute = (net, whole = wholeImage) => new Promise((done, error) => net.tileExecute({
           color: inputs[0], albedo: inputs[1], normal: inputs[2], wholeImage: whole, done, error
         }));
-        const executor = after._nativeExecutor;
-        const baselineExecutor = before._nativeExecutor;
+        const executor = after._session.native;
+        const baselineExecutor = before._session.native;
         const {plan} = executor._executionCache.values().next().value;
         const weights = [];
         const variants = new Map();
@@ -306,13 +306,13 @@ try {
         const nets={before,after};
         const executionLayout = (net) => {
           const {tileColumns, tileRows, tileCount} = net.getRuntimeInfo().lastExecution;
-          const band = net._nativeExecutor._layered?.plan.band;
+          const band = net._session.native._layered?.plan.band;
           return {path: band ? 'strips' : 'tiles', tileColumns, tileRows, tileCount, band};
         };
         for(let i=0;i<warmup && !verifyOnly;i++) for(const net of Object.values(nets)) await execute(net);
         const beforeOutput = await read(before), afterOutput = await read(after);
         const accuracyLayouts = {before: executionLayout(before), after: executionLayout(after)};
-        const stripJobs = after._nativeExecutor._layered?.plan.jobs;
+        const stripJobs = after._session.native._layered?.plan.jobs;
         const stripGeometry = stripJobs && Object.fromEntries(layers.filter(({changed}) => changed).map((layer) => [
           layer.id, stripJobs.filter(({node}) => (node?.node.conv?.id ?? node?.node.id) === layer.id).map(({rows, node}) => ({
             start: rows.start, end: rows.end, width: node.outputShape.width, height: node.outputShape.height
