@@ -41,8 +41,6 @@ function loadImage(url: string) {
   });
 }
 
-let abortDenoising;
-
 function clamp(v: number) {
   return Math.min(1.0, Math.max(0.0, v));
 }
@@ -86,8 +84,7 @@ output.color = vec4(
   return displayPass;
 }
 
-initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', undefined, {
-  aux: true,
+initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
   hdr: true
 }).then((unet) => {
   Promise.all([
@@ -140,15 +137,12 @@ initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', undefined, {
     device.queue.writeBuffer(colorBuffer, 0, colorData.data);
     device.queue.writeBuffer(albedoBuffer, 0, albedoF32Array);
     device.queue.writeBuffer(normalBuffer, 0, normF32Array);
-    abortDenoising = unet.tileExecute({
+    const inputs = {
       color: { data: colorBuffer, width: w, height: h },
       albedo: { data: albedoBuffer, width: w, height: h },
-      normal: { data: normalBuffer, width: w, height: h },
-      done(finalBuffer) {
-        requestAnimationFrame(() => {
-          console.timeEnd('denoising');
-        });
-      },
+      normal: { data: normalBuffer, width: w, height: h }
+    };
+    unet.denoise(inputs, {
       progress(finalBuffer) {
         const texture = device!.createTexture({
           size: { width: w, height: h, depthOrArrayLayers: 1 },
@@ -178,6 +172,10 @@ initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', undefined, {
         });
         device!.queue.submit([commandEncoder.finish()]);
       }
-    });
+    }).then(() => {
+      requestAnimationFrame(() => {
+        console.timeEnd('denoising');
+      });
+    }, console.error);
   });
 });

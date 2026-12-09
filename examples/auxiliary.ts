@@ -7,8 +7,6 @@ const denoisedCtx = (
   document.getElementById('denoised') as HTMLCanvasElement
 ).getContext('2d')!;
 
-let abortDenoising;
-
 function loadImage(url: string) {
   return new Promise<HTMLImageElement>((resolve) => {
     const image = new Image();
@@ -19,9 +17,7 @@ function loadImage(url: string) {
   });
 }
 
-initUNetFromURL('../weights/rt_ldr_alb_nrm.tza', undefined, {
-  aux: true
-}).then((unet) => {
+initUNetFromURL('../weights/rt_ldr_alb_nrm.tza').then((unet) => {
   Promise.all([
     loadImage('./test/noisy.png'),
     loadImage('./test/albedo.png'),
@@ -46,16 +42,15 @@ initUNetFromURL('../weights/rt_ldr_alb_nrm.tza', undefined, {
     const colorData = rawCtx.getImageData(0, 0, w, h);
     console.time('denoising');
 
-    abortDenoising = unet.tileExecute({
-      color: colorData,
-      albedo: albedoData,
-      normal: normData,
-      done() {
-        console.timeEnd('denoising');
-      },
-      progress(_, tileData, tile) {
-        denoisedCtx.putImageData(tileData, tile.x, tile.y);
-      }
-    });
+    unet
+      .denoise(
+        { color: colorData, albedo: albedoData, normal: normData },
+        {
+          progress(_, tileData, tile) {
+            denoisedCtx.putImageData(tileData!, tile.x, tile.y);
+          }
+        }
+      )
+      .then(() => console.timeEnd('denoising'), console.error);
   });
 });

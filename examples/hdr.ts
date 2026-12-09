@@ -40,8 +40,6 @@ function loadImage(url: string) {
   });
 }
 
-let abortDenoising;
-
 function clamp(v: number) {
   return Math.min(1.0, Math.max(0.0, v));
 }
@@ -68,8 +66,7 @@ function convertHDRDataToImageData(hdrData: {
   return new ImageData(newData, width, height);
 }
 
-initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', undefined, {
-  aux: true,
+initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
   hdr: true
 }).then((unet) => {
   Promise.all([
@@ -94,20 +91,19 @@ initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', undefined, {
     rawCtx.putImageData(convertHDRDataToImageData(colorData), 0, 0);
 
     console.time('denoising');
-    abortDenoising = unet.tileExecute({
-      color: colorData,
-      albedo: albedoData,
-      normal: normData,
-      done() {
-        console.timeEnd('denoising');
-      },
-      progress(_, tileData, tile) {
-        denoisedCtx.putImageData(
-          convertHDRDataToImageData(tileData),
-          tile.x,
-          tile.y
-        );
-      }
-    });
+    unet
+      .denoise(
+        { color: colorData, albedo: albedoData, normal: normData },
+        {
+          progress(_, tileData, tile) {
+            denoisedCtx.putImageData(
+              convertHDRDataToImageData(tileData!),
+              tile.x,
+              tile.y
+            );
+          }
+        }
+      )
+      .then(() => console.timeEnd('denoising'), console.error);
   });
 });

@@ -7,12 +7,11 @@ const denoisedCtx = (
   document.getElementById('denoised') as HTMLCanvasElement
 ).getContext('2d')!;
 
-let abortDenoising;
+let denoising: AbortController | undefined;
 
 function denoise(rawImage: HTMLImageElement, unet: UNet) {
-  if (abortDenoising) {
-    abortDenoising();
-  }
+  denoising?.abort();
+  denoising = new AbortController();
 
   const width = +(document.getElementById('width') as HTMLInputElement).value;
   const height = +(document.getElementById('height') as HTMLInputElement).value;
@@ -29,21 +28,23 @@ function denoise(rawImage: HTMLImageElement, unet: UNet) {
   const rawData = rawCtx.getImageData(0, 0, width, height);
   console.time('denoising');
 
-  abortDenoising = unet.tileExecute({
-    color: rawData,
-    done(denoised) {
-      console.timeEnd('denoising');
-      // denoisedCtx.putImageData(denoised, 0, 0);
-    },
-    progress(_, tileData, tile) {
-      denoisedCtx.putImageData(tileData, tile.x, tile.y);
-    }
-  });
+  unet
+    .denoise(
+      { color: rawData },
+      {
+        signal: denoising.signal,
+        progress(_, tileData, tile) {
+          denoisedCtx.putImageData(tileData!, tile.x, tile.y);
+        }
+      }
+    )
+    .then(() => console.timeEnd('denoising'))
+    .catch((error) => {
+      if (error.name !== 'AbortError') console.error(error);
+    });
 }
 
-initUNetFromURL('../weights/rt_ldr.tza', undefined, {
-  aux: false
-}).then((unet) => {
+initUNetFromURL('../weights/rt_ldr.tza').then((unet) => {
   const rawImage = new Image();
   rawImage.src = './test/noisy.png';
   rawImage.onload = () => {
