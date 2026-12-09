@@ -1,6 +1,6 @@
 import { parseTZA } from './tza';
 import UNet from './UNet';
-import type { UNetEngineSetting, UNetExecutionStats } from './UNet';
+import type { UNetEngineSetting, UNetExecutionStats, UNetTiling } from './UNet';
 import type { Quality } from './quality.js';
 import { initWebGPUBackend } from './backend';
 import type { DynamicTileSetting } from './tileScheduler';
@@ -94,7 +94,7 @@ export interface UNetOptions {
   modelSpec?: UNetModelSpec;
 }
 
-export type { UNetEngineSetting, UNetExecutionStats } from './UNet';
+export type { UNetEngineSetting, UNetExecutionStats, UNetTiling } from './UNet';
 export type { Quality } from './quality.js';
 export type { HDRTransfer } from './process';
 export { WebNNUNetExecutor } from './webnnUNet';

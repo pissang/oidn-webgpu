@@ -9,6 +9,7 @@ import {
   type NativeUNetKernel,
   type NativeUNetPrecision,
   type Quality,
+  type UNetTiling,
   type ValidatedUNetModel
 } from '../../lib/main.js';
 
@@ -37,6 +38,13 @@ async function denoiseWithFloatGuides() {
   const byteImage = new ImageData(64, 64);
   denoiser.tileExecute({ color: floatImage, albedo: floatImage, normal: byteImage, done() {} });
   denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: floatImage, done() {} });
+  const tiling: UNetTiling = 'none';
+  denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: byteImage, tiling, done() {} });
+  void denoiser.prepareForImage(64, 64, { tiling: 'tiles' });
+  const ran: 'none' | 'tiles' | 'strips' | undefined = denoiser.getRuntimeInfo().lastExecution?.tiling;
+  // @ts-expect-error Unknown tiling mode.
+  denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: byteImage, tiling: 'whole', done() {} });
+  void ran;
   return quality;
 }
 

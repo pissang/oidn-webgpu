@@ -83,7 +83,8 @@ const abort: () => void = unet.tileExecute({ color, albedo, normal, done, progre
 | `progress(output, tileData, tile, index, count)` | callback, may return a promise | | Called after each tile is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
 | `error(reason)` | callback | logs to console | Asynchronous failures: GPU errors, device loss, and exceptions thrown by `progress` or `done`. |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between tiles; see [Tiling](#tiling-and-scheduling). |
-| `wholeImage` | `boolean` | omitted | `true` forces one tile and ignores `maxTileSize`. The image must fit the device's buffer and dispatch limits. `false` uses the configured tile size. |
+| `tiling` | `'auto' \| 'none' \| 'tiles'` | `'auto'` | Spatial partitioning. `'none'` processes the image as one tile, ignoring `maxTileSize`, when it fits the device's buffer and dispatch limits; otherwise it uses `'auto'`. `'tiles'` uses rectangular tiles of at most `maxTileSize`. See [Tiling](#tiling-and-scheduling). |
+| `wholeImage` | `boolean` | omitted | Deprecated alias: `true` is `tiling: 'none'`, `false` is `tiling: 'tiles'`. `tiling` takes precedence. |
 | `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Context added on each edge shared with another tile. Smaller is faster, with a risk of visible seams. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
 
@@ -162,10 +163,10 @@ Shape-specific GPU buffers and pipelines are created the first time a tile shape
 
 ```ts
 await unet.prepareForImage(width, height); // prepare the automatic layout
-await unet.prepareForImage(width, height, { wholeImage: true }); // when you pass wholeImage
+await unet.prepareForImage(width, height, { tiling: 'none' }); // when you pass tiling
 ```
 
-`prepareForImage` also accepts `tileOverlap`. Pass the same values you will pass to `tileExecute`. With default options it prepares the row strips that FP16 GPUBuffer inputs use, when the image takes several tiles. Automatic larger tiles may allocate GPU buffers later.
+`prepareForImage` also accepts `tiling` and `tileOverlap`. Pass the same values you will pass to `tileExecute`. With default options it prepares the row strips that FP16 GPUBuffer inputs use, when the image takes several tiles. Automatic larger tiles may allocate GPU buffers later.
 
 ### Tiling and scheduling
 
@@ -192,7 +193,7 @@ The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 G
 | `targetTileTimeMs` | `16` | GPU time per tile to aim for |
 | `adjustmentStep` | `16` | Pixels added or removed per adjustment |
 
-Set `maxTileSize`, `dynamicTile: false`, `wholeImage` or `tileOverlap` to control tiling explicitly; these bypass row strips and automatic larger tiles. `DynamicTileOptions` keep automatic routing: `initialTileSize` decides whether an image needs several tiles, and `targetTileTimeMs` also sets the strip submission target. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
+Set `maxTileSize`, `dynamicTile: false`, `tiling: 'tiles'` or `tileOverlap` to control tiling explicitly; these bypass row strips and automatic larger tiles. `tiling: 'none'` processes the image as one tile when it fits; one tile is about 6–10% faster than row strips on an Apple M4 Max but submits the whole network at once. `DynamicTileOptions` keep automatic routing: `initialTileSize` decides whether an image needs several tiles, and `targetTileTimeMs` also sets the strip submission target. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
 
 With the default overlap, the default WGSL kernels produce the same output for whole-image and tiled execution at a given precision. Setting `tileOverlap` bypasses automatic switching. Reducing it can change the output near tile boundaries.
 
@@ -238,10 +239,12 @@ The 4K strip path uses the original kernels. On an M4 Max in Chrome 158, enablin
   inputChannels: 9, hdrTransfer: 'pu',
   kernel: { configured, gemm, subgroupMatrix, ... },
   dynamicTile: { enabled, currentTileSize, minTileSize, maxTileSize, targetTileTimeMs },
-  lastExecution: { tileCount, tileColumns, tileRows, durationMs, tileTimeMs: { min, median, mean, max }, ... },
+  lastExecution: { tiling, tileCount, tileColumns, tileRows, durationMs, tileTimeMs: { min, median, mean, max }, ... },
   resources: { ... }, activeExecutionCount: 0
 }
 ```
+
+`lastExecution.tiling` reports the partitioning that ran: `'none'` (one tile), `'tiles'` (rectangular tiles) or `'strips'` (row strips; `tileRows` counts strips).
 
 Per-layer GPU timings need `timestamp-query` on the device. Request a profile right before an execution:
 

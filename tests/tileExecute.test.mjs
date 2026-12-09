@@ -41,6 +41,11 @@ function createUNet(executeTile, queueDone = async () => {}, deviceLost) {
   unet._dynamicTileController = { tileSize: 16, observe() {} };
   unet._device = {
     queue: { onSubmittedWorkDone: queueDone },
+    limits: {
+      maxBufferSize: 256 * 1024 * 1024,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxComputeWorkgroupsPerDimension: 65_535
+    },
     ...(deviceLost ? { lost: deviceLost } : {})
   };
   unet._processImageData = () => new Float32Array(32 * 16 * 3);
@@ -115,6 +120,7 @@ test('CPU HDR tiles share whole-image exposure and zero-pad after HDR transfer',
       const { tiles } = planTileGrid(width, height, wholeImage ? 64 : 32, 16);
       let tileIndex = 0;
       unet._nativeExecutor = {
+        tileFootprint: () => undefined,
         async executeCPU(tensor, tensorWidth, tensorHeight) {
           const tile = tiles[tileIndex++].input;
           assert.equal(tensorWidth, tile.width);
@@ -262,19 +268,19 @@ test('animation-frame scheduling completes when RAF never delivers', async () =>
   });
 });
 
-test('wholeImage executes an unaligned image as a single tile', async () => {
-  const tiles = [];
-  const unet = createUNet(async (_input, _tileData, _output, tile) => {
-    tiles.push(tile);
-  });
-  unet._processImageData = () => new Float32Array(40 * 24 * 3);
-  const result = await run(unet, {
-    color: new ImageData(40, 24),
-    wholeImage: true
-  });
-  assert.equal(result.type, 'done');
-  assert.equal(tiles.length, 1);
-  assert.deepEqual(tiles[0].output, { x: 0, y: 0, width: 40, height: 24 });
+test('tiling none and its wholeImage alias execute an unaligned image as a single tile', async () => {
+  for (const options of [{ tiling: 'none' }, { wholeImage: true }, { tiling: 'none', wholeImage: false }]) {
+    const tiles = [];
+    const unet = createUNet(async (_input, _tileData, _output, tile) => {
+      tiles.push(tile);
+    });
+    unet._processImageData = () => new Float32Array(40 * 24 * 3);
+    const result = await run(unet, { color: new ImageData(40, 24), ...options });
+    assert.equal(result.type, 'done');
+    assert.equal(tiles.length, 1);
+    assert.deepEqual(tiles[0].output, { x: 0, y: 0, width: 40, height: 24 });
+    assert.equal(unet._lastExecution.tiling, 'none');
+  }
 });
 
 function createWarmedGPUTileExecution(executeTile) {
@@ -362,6 +368,30 @@ test('uses row strips from the first frame of a multi-tile size', async () => {
   assert.equal(await frame({ color: { ...color, width: 320 } }), true);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height], [320, color.height], [color.width, color.height]]);
+});
+
+test('tiling none runs one tile when it fits and falls back to strips otherwise', async () => {
+  const { unet, color, executor, frame } = createLayeredCandidate();
+  const footprint = { bytes: 1, largestStorageBuffer: 1, maxWorkgroups: 1 };
+  executor.tileFootprint = () => footprint;
+  assert.equal(await frame({ tiling: 'none' }), false);
+  assert.equal(unet._lastExecution.tileCount, 1);
+  assert.equal(unet._lastExecution.tiling, 'none');
+  footprint.largestStorageBuffer = unet._device.limits.maxStorageBufferBindingSize + 1;
+  assert.equal(await frame({ tiling: 'none' }), true);
+  assert.equal(unet._lastExecution.tiling, 'strips');
+  footprint.largestStorageBuffer = 1;
+  footprint.maxWorkgroups = unet._device.limits.maxComputeWorkgroupsPerDimension + 1;
+  assert.equal(await frame({ tiling: 'none', color: { ...color, width: 640 } }), true);
+});
+
+test('tiling tiles and wholeImage false keep rectangular tiles', async () => {
+  for (const options of [{ tiling: 'tiles' }, { wholeImage: false }, { tiling: 'tiles', wholeImage: true }]) {
+    const { unet, fallback, frame } = createLayeredCandidate();
+    assert.equal(await frame(options), false);
+    assert.equal(unet._lastExecution.tileCount, fallback.tiles.length);
+    assert.equal(unet._lastExecution.tiling, 'tiles');
+  }
 });
 
 test('a tiles route ignores a resident strip workspace', async () => {

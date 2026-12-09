@@ -16,6 +16,7 @@ import {
   OIDN_TILE_ALIGNMENT
 } from './tileScheduler';
 import { DefaultGPUTilePlanner, tileInputShapes } from './defaultGPUTilePlanner';
+import { WORKGROUP_SIZE } from './WGPUComputePass';
 import type { LayeredExecution } from './layeredExecution';
 import {
   detectUNetModelSpec,
@@ -59,9 +60,18 @@ interface GPUImageDataOutput {
   height: number;
 }
 
+/**
+ * Spatial partitioning of an image. `'auto'` lets the library choose,
+ * `'none'` processes the whole image at once when it fits the device limits,
+ * and `'tiles'` uses rectangular tiles of at most `maxTileSize`.
+ */
+export type UNetTiling = 'auto' | 'none' | 'tiles';
+
 export interface UNetExecutionStats {
   width: number;
   height: number;
+  /** Partitioning that ran: one tile, rectangular tiles, or row strips. */
+  tiling: 'none' | 'tiles' | 'strips';
   tileCount: number;
   tileColumns: number;
   tileRows: number;
@@ -204,6 +214,27 @@ class UNet {
     return workspace?.size === size && workspace.version === version && workspace.conversion === this._dataProcessGPU;
   }
 
+  private _resolveTiling(width: number, height: number, tiling?: UNetTiling, wholeImage?: boolean): UNetTiling {
+    const requested = tiling ?? (wholeImage === undefined ? 'auto' : wholeImage ? 'none' : 'tiles');
+    if (requested !== 'none' || this._wholeImageFits(width, height)) return requested;
+    return 'auto';
+  }
+
+  /** Checks one whole-image tile against the device's buffer and dispatch limits. */
+  private _wholeImageFits(width: number, height: number) {
+    const executor = this._nativeExecutor;
+    if (!executor) return true;
+    const limits = this._device.limits;
+    const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+    const dispatchLimit = limits.maxComputeWorkgroupsPerDimension;
+    if (width * height * 16 > bufferLimit) return false;
+    const alignedWidth = roundUp(width, OIDN_TILE_ALIGNMENT);
+    const alignedHeight = roundUp(height, OIDN_TILE_ALIGNMENT);
+    if (Math.ceil(Math.max(alignedWidth, alignedHeight) / WORKGROUP_SIZE) > dispatchLimit) return false;
+    const footprint = executor.tileFootprint(alignedWidth, alignedHeight);
+    return !footprint || (footprint.largestStorageBuffer <= bufferLimit && footprint.maxWorkgroups <= dispatchLimit);
+  }
+
   private async _activateLayeredNow(
     executor: NativeUNetExecutor,
     width: number,
@@ -265,8 +296,9 @@ class UNet {
   async prepareForImage(
     width: number,
     height: number,
-    options: { tileOverlap?: number; wholeImage?: boolean } = {}
+    options: { tileOverlap?: number; tiling?: UNetTiling; wholeImage?: boolean } = {}
   ) {
+    const tiling = this._resolveTiling(width, height, options.tiling, options.wholeImage);
     const defaultTileOverlap = roundUp(
       this._modelSpec.receptiveField / 2,
       OIDN_TILE_ALIGNMENT
@@ -277,7 +309,7 @@ class UNet {
     const plan = planTileGrid(
       width,
       height,
-      options.wholeImage
+      tiling === 'none'
         ? roundUp(Math.max(width, height), OIDN_TILE_ALIGNMENT)
         : this._dynamicTileController.tileSize,
       resolvedTileOverlap
@@ -288,7 +320,7 @@ class UNet {
     const size = `${width}x${height}`;
     const executor = this._nativeExecutor;
     const route = this._layeredRoutes.get(size);
-    if (options.wholeImage === undefined && options.tileOverlap === undefined && executor &&
+    if (tiling === 'auto' && options.tileOverlap === undefined && executor &&
         this._preferLargerGPUTiles && route !== 'tiles' && !this._layeredInUse &&
         (executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC) && plan.tiles.length > 1) {
       // Matches the automatic route that GPUBuffer inputs take on their first frame.
@@ -641,6 +673,7 @@ class UNet {
     progress,
     denoiseAlpha,
     tileOverlap,
+    tiling: requestedTiling,
     wholeImage,
     scheduling = 'event-loop',
     error
@@ -653,8 +686,14 @@ class UNet {
      */
     denoiseAlpha?: boolean;
     /**
-     * Execute the complete input image as one tile, ignoring `maxTileSize`.
-     * The image must fit the device's buffer and dispatch limits.
+     * Spatial partitioning. Defaults to `'auto'`. `'none'` processes the
+     * image as one tile when it fits the device's buffer and dispatch limits
+     * and otherwise falls back to `'auto'`.
+     */
+    tiling?: UNetTiling;
+    /**
+     * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is
+     * `tiling: 'tiles'`; `tiling` takes precedence.
      */
     wholeImage?: boolean;
     /**
@@ -697,7 +736,8 @@ class UNet {
     const imageSize = `${width}x${height}`;
     const adaptiveTileSize = this._dynamicTileController.tileSize;
     // The planner aligns the maximum down, so round up to keep one tile.
-    const requestedTileSize = wholeImage
+    const tiling = this._resolveTiling(width, height, requestedTiling, wholeImage);
+    const requestedTileSize = tiling === 'none'
       ? roundUp(Math.max(width, height), OIDN_TILE_ALIGNMENT)
       : adaptiveTileSize;
     const defaultTileOverlap = roundUp(
@@ -715,7 +755,7 @@ class UNet {
     );
     let plan = fallbackPlan;
     let defaultPlanner: DefaultGPUTilePlanner | undefined;
-    if (this._preferLargerGPUTiles && wholeImage === undefined && tileOverlap === undefined && !denoiseAlpha) {
+    if (this._preferLargerGPUTiles && tiling === 'auto' && tileOverlap === undefined && !denoiseAlpha) {
       const limits = this._device.limits;
       const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
       if ([color, albedo, normal].every((image) =>
@@ -912,6 +952,7 @@ class UNet {
         this._lastExecution = {
           width,
           height,
+          tiling: plan.tiles.length === 1 ? 'none' : 'tiles',
           tileCount: plan.tiles.length,
           tileColumns: plan.columns,
           tileRows: plan.rows,
@@ -1003,7 +1044,7 @@ class UNet {
         const times = tileTimesMs.toSorted((a, b) => a - b);
         const middle = Math.floor(times.length / 2);
         this._lastExecution = {
-          width, height, tileCount: stripeCount, tileColumns: 1, tileRows: stripeCount, tileOverlap: 0,
+          width, height, tiling: 'strips', tileCount: stripeCount, tileColumns: 1, tileRows: stripeCount, tileOverlap: 0,
           inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1,
           durationMs: now() - executionStartTime,
           tileTimeMs: {

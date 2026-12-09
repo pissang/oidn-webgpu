@@ -8,11 +8,16 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Added
 
+- `tileExecute` and `prepareForImage` accept `tiling: 'auto' | 'none' | 'tiles'`. `'none'` processes the whole image as one tile when it fits the device's buffer and dispatch limits and otherwise falls back to `'auto'` instead of failing. `getRuntimeInfo().lastExecution.tiling` reports `'none'`, `'tiles'` or `'strips'`.
 - Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` currently uses the `'high'` policy. `'fast'` is experimental and outside semver guarantees.
 
 ### Changed
 
 - Default FP16 browser tiling runs an image that needs more than one tile as full-width row strips from its first frame. Strips process the downsampled layers over the whole image and recompute almost no tile overlap. They use a fixed 448 MiB library buffer budget and are subject to device limits; other images use rectangular tiles that grow from warmed GPU timings. `DynamicTileOptions` keep this automatic routing, and `prepareForImage` prepares the strips. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling) and [Default tiling performance](#default-tiling-performance).
+
+### Deprecated
+
+- `wholeImage` is an alias of `tiling`: `true` is `'none'` and `false` is `'tiles'`. `wholeImage: true` now falls back to automatic tiling when the image exceeds the device limits instead of failing.
 
 ### Fixed
 
@@ -29,7 +34,7 @@ Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.0 with de
 | 1920 × 1080 | 52.50 → 25.40 | 106.30 → 56.50 | 481.05 → 162.50 |
 | 2560 × 1440 | 84.60 → 48.05 | 183.20 → 101.10 | 1044.35 → 320.05 |
 
-Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses row strips and includes their shader compilation, about 140–170 ms on an NVIDIA RTX 4060 Laptop GPU with D3D12; call `prepareForImage` during loading to compile them earlier. Over the first eight cold frames, total latency fell by 3–46% relative to 0.6.2 on that GPU, and for Large at 1920 × 1080 on the M4 Max the first frame fell from 309 to 216 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to `wholeImage` processing in all measured cases.
+Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses row strips and includes their shader compilation, about 140–170 ms on an NVIDIA RTX 4060 Laptop GPU with D3D12; call `prepareForImage` during loading to compile them earlier. Over the first eight cold frames, total latency fell by 3–46% relative to 0.6.2 on that GPU, and for Large at 1920 × 1080 on the M4 Max the first frame fell from 309 to 216 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to whole-image processing in all measured cases.
 
 ## [0.6.2] - 2026-12-02
 
