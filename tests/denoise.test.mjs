@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { Denoiser, UNet, initUNetFromBuffer, initUNetFromURL, loadDenoiser } from '../dist/oidn.js';
+import { TilingPolicy, normalizeDenoiserOptions } from '../lib/denoiserConfig.js';
+import {
+  createDenoiser,
+  deferred,
+  fakeDevice as harnessDevice,
+  fakeNativeExecutor,
+  lastExecution,
+  smallTileOptions
+} from './denoiserHarness.mjs';
 
 globalThis.GPUBuffer ??= class GPUBuffer {};
 globalThis.GPUTexture ??= class GPUTexture {};
@@ -55,36 +64,15 @@ function fakeDevice(features = ['shader-f16']) {
   };
 }
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
+// A 32x16 denoiser with 16 px tiles and no overlap, whose tile execution is replaced.
+function mockUNet(executeTile = async () => {}, { features, native, weights, options } = {}) {
+  return createDenoiser({
+    device: harnessDevice({ features }),
+    executeTile,
+    native,
+    weights,
+    options: { ...smallTileOptions(), ...options }
   });
-  return { promise, resolve, reject };
-}
-
-// A UNet whose tile execution is replaced, as in tileExecute.test.mjs.
-function mockUNet(executeTile = async () => {}, features) {
-  const unet = Object.create(Denoiser.prototype);
-  unet._aux = false;
-  unet._hdr = false;
-  unet._modelSpec = { receptiveField: 0 };
-  unet._layeredRoutes = new Map();
-  unet._dynamicTileController = { tileSize: 16, observe() {} };
-  unet._device = {
-    queue: { onSubmittedWorkDone: async () => {} },
-    limits: {
-      maxBufferSize: 256 * 1024 * 1024,
-      maxStorageBufferBindingSize: 128 * 1024 * 1024,
-      maxComputeWorkgroupsPerDimension: 65_535
-    },
-    ...(features ? { features: new Set(features) } : {})
-  };
-  unet._processImageData = () => new Float32Array(32 * 16 * 3);
-  unet._executeTile = executeTile;
-  return unet;
 }
 
 test('UNet is a deprecated alias of the Denoiser class', () => {
@@ -220,33 +208,32 @@ test('denoise resolves with the output and execution statistics', async () => {
   });
   assert.ok(result.output instanceof ImageData);
   assert.equal(result.output.width, 32);
-  assert.equal(result.stats, unet._lastExecution);
+  assert.equal(result.stats, lastExecution(unet));
   assert.equal(result.stats.tileCount, 2);
   assert.equal('profile' in result, false);
   assert.deepEqual(progress, [[0, 0, 2], [16, 1, 2]]);
 });
 
 test('per-call tiling overrides the default tiling', async () => {
-  const unet = mockUNet();
-  unet._defaultTiling = 'none';
+  const unet = mockUNet(undefined, { options: { tiling: 'none' } });
   const color = new ImageData(32, 16);
   assert.equal((await unet.denoise({ color })).stats.tiling, 'none');
-  assert.equal((await unet.denoise({ color }, { tiling: 'tiles' })).stats.tileCount, 2);
+  assert.equal((await unet.denoise({ color }, { tiling: { tileSize: 16 } })).stats.tileCount, 2);
   // The deprecated wholeImage alias is still read by tileExecute.
   const legacy = await new Promise((resolve, reject) => {
     unet.tileExecute({ color, wholeImage: false, done: resolve, error: reject });
   });
   assert.ok(legacy instanceof ImageData);
-  assert.equal(unet._lastExecution.tileCount, 2);
+  assert.equal(lastExecution(unet).tileCount, 2);
 });
 
 test('denoise returns a profile only when requested and supported', async () => {
   let captured = 0;
-  const unet = mockUNet(async () => {}, ['timestamp-query']);
-  unet._nativeExecutor = {
+  const native = fakeNativeExecutor({
     profileNextExecution() { captured++; return true; },
     getLastExecutionProfile: async () => ({ totalMs: 1, layers: [{ id: 'conv', durationMs: 1 }] })
-  };
+  });
+  const unet = mockUNet(async () => {}, { features: ['timestamp-query'], native });
   const color = new ImageData(32, 16);
   const profiled = await unet.denoise({ color }, { profile: true });
   assert.deepEqual(profiled.profile, { totalMs: 2, layers: [{ id: 'conv', durationMs: 2 }] });
@@ -261,8 +248,7 @@ test('denoise returns a profile only when requested and supported', async () => 
   assert.equal('profile' in await unet.denoise({ color }), false);
   assert.equal(captured, 4);
 
-  const unsupported = mockUNet(async () => {});
-  unsupported._nativeExecutor = unet._nativeExecutor;
+  const unsupported = mockUNet(async () => {}, { native });
   assert.equal('profile' in await unsupported.denoise({ color }, { profile: true }), false);
   assert.equal(captured, 4);
 });
@@ -277,7 +263,7 @@ test('an already-aborted signal rejects without submitting work', async () => {
   });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(executed, 0);
-  assert.equal(unet._activeExecutionFailures?.size ?? 0, 0);
+  assert.equal(unet.getRuntimeInfo().activeExecutionCount, 0);
 });
 
 test('aborting mid-run rejects with AbortError and the next call still works', async () => {
@@ -291,7 +277,7 @@ test('aborting mid-run rejects with AbortError and the next call still works', a
   assert.equal(calls, 1);
   controller.abort(new Error('custom reason'));
   await assert.rejects(pending, (reason) => reason instanceof DOMException && reason.name === 'AbortError');
-  assert.equal(unet._activeExecutionFailures.size, 0);
+  assert.equal(unet.getRuntimeInfo().activeExecutionCount, 0);
   inFlight.resolve();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(calls, 1);
@@ -302,8 +288,7 @@ test('aborting mid-run rejects with AbortError and the next call still works', a
 });
 
 test('denoise rejects validation, execution and progress failures', async () => {
-  const unet = mockUNet();
-  unet._aux = true;
+  const unet = mockUNet(undefined, { weights: 'rt_hdr_alb_nrm_small.tza', options: { hdr: true } });
   const missingGuides = unet.denoise({ color: new ImageData(32, 16) });
   assert.ok(missingGuides instanceof Promise);
   await assert.rejects(missingGuides, /Normal map and albedo map are both required/);
@@ -321,34 +306,38 @@ test('denoise rejects validation, execution and progress failures', async () => 
 test('tiling options resolve against the deprecated maxTileSize and dynamicTile', async () => {
   const device = fakeDevice();
   const load = (options) => loadDenoiser(weights('rt_hdr_alb_nrm_small.tza'), { device, hdr: true, ...options });
-  const plain = await load({});
-  assert.equal(plain._resolveTiling(1280, 720).preferLarger, true);
-  assert.equal(plain._resolveTiling(1280, 720, 'tiles').controller.maxTileSize, 512);
+  // Tiling policy of a denoiser whose kernels support automatic routing.
+  const policy = (options) => new TilingPolicy(normalizeDenoiserOptions({ hdr: true, ...options }), true);
+  const resolve = (tiling, tiles, wholeImage) => tiling.resolve(tiles, wholeImage, () => true);
+  const plain = policy({});
+  assert.equal(resolve(plain).preferLarger, true);
+  assert.equal(resolve(plain, 'tiles').controller.maxTileSize, 512);
 
   for (const legacy of [{ maxTileSize: 256 }, { dynamicTile: false }, { maxTileSize: 256, dynamicTile: false }]) {
-    const denoiser = await load(legacy);
-    const implicit = denoiser._resolveTiling(1280, 720);
+    const tiling = policy(legacy);
+    const implicit = resolve(tiling);
     assert.equal(implicit.preferLarger, false);
-    assert.equal(implicit.controller, denoiser._dynamicTileController);
-    for (const tiling of ['auto', 'tiles']) {
-      const explicit = denoiser._resolveTiling(1280, 720, tiling);
+    assert.equal(implicit.controller, tiling.defaultController);
+    for (const tiles of ['auto', 'tiles']) {
+      const explicit = resolve(tiling, tiles);
       assert.equal(explicit.preferLarger, true);
       assert.equal(explicit.controller.maxTileSize, 512);
       assert.equal(explicit.controller.enabled, true);
     }
-    const byDefault = await load({ ...legacy, tiling: 'auto' });
-    assert.equal(byDefault._resolveTiling(1280, 720).preferLarger, true);
+    assert.equal(resolve(policy({ ...legacy, tiling: 'auto' })).preferLarger, true);
     // getRuntimeInfo keeps reporting the deprecated controller.
+    const denoiser = await load(legacy);
     assert.equal(denoiser.getRuntimeInfo().dynamicTile.maxTileSize, legacy.maxTileSize ?? 512);
   }
 
-  const fixed = await load({ tiling: { tileSize: 300 }, targetSubmitMs: 10, maxTileSize: 128 });
+  const fixedOptions = { tiling: { tileSize: 300 }, targetSubmitMs: 10, maxTileSize: 128 };
+  const fixed = await load(fixedOptions);
   assert.deepEqual(fixed.getRuntimeInfo().tiling, { tileSize: 300 });
   assert.equal(fixed.getRuntimeInfo().targetSubmitMs, 10);
-  const resolved = fixed._resolveTiling(1280, 720);
+  const resolved = resolve(policy(fixedOptions));
   assert.equal(resolved.fixedTileSize, 288);
   assert.equal(resolved.preferLarger, false);
-  assert.equal(fixed._resolveTiling(1280, 720, 'auto').fixedTileSize, undefined);
+  assert.equal(resolve(policy(fixedOptions), 'auto').fixedTileSize, undefined);
   for (const tileSize of [0, 2.5, '64']) {
     await assert.rejects(load({ tiling: { tileSize } }), /Unsupported tiling/);
   }

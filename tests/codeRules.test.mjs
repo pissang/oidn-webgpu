@@ -41,7 +41,6 @@ const MAX_FILE_LINES = 800;
 // Files above the limit may shrink but not grow. Lower a cap when a file shrinks; never raise one.
 const FILE_LINE_CAPS = {
   'src/nativeUNetCore.ts': 4144,
-  'src/UNet.ts': 1397,
   'src/webnnUNet.ts': 812
 };
 
@@ -59,7 +58,7 @@ test('source files stay within their line limits', () => {
 });
 
 // Assignments to underscore-prefixed fields from tests. Lower when tests move to seams; never raise.
-const MAX_PRIVATE_FIELD_ASSIGNMENTS = 49;
+const MAX_PRIVATE_FIELD_ASSIGNMENTS = 1;
 
 test('tests do not add new private-field assignments', () => {
   let count = 0;

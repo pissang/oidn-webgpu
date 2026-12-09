@@ -20,7 +20,8 @@ TZA file
  └─ NativeUNetCore               src/nativeUNetCore.ts  WGSL generation, buffers, dispatches
       │                                                 (against OIDNGPUDevice, src/gpuTypes.ts)
       ├─ Browser ─ NativeUNetExecutor  src/nativeUNet.ts   async pipelines on a GPUDevice
-      │            Denoiser            src/UNet.ts         tiling, scheduling, callbacks
+      │            Denoiser            src/UNet.ts         public API, options, runtime info
+      │            DenoiseRun          src/denoiseRun.ts   one run: routing, tiles, strips, settlement
       │            GPUDataProcess      src/process.ts      input/output conversion passes
       │
       └─ Native ── program.ts          src/native/         records a run on RecordingDevice
@@ -40,7 +41,7 @@ The browser and native runtimes share one TypeScript core. The native build comp
 
 | Compiled into the native core (shared) | Browser-only |
 | --- | --- |
-| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
+| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
 
 Consequences:
 
@@ -56,7 +57,11 @@ Consequences:
 | --- | --- |
 | `src/main.ts` | Main npm entry (`oidn-webgpu`), `loadDenoiser`, deprecated wrappers and re-exports |
 | `src/advanced.ts` | `oidn-webgpu/advanced` low-level exports |
-| `src/UNet.ts` | `Denoiser` (deprecated alias `UNet`), `DenoiserOptions`, `denoise`, deprecated `tileExecute`, `prepareForImage`, runtime info, profiling, device-loss handling |
+| `src/UNet.ts` | `Denoiser` (deprecated alias `UNet`), `DenoiserOptions`, `denoise`, deprecated `tileExecute`, `prepareForImage`, runtime info, profiling |
+| `src/denoiserConfig.ts` | Option normalization (deprecated aliases, experimental fields) and the tiling policy |
+| `src/denoiseSession.ts` | Per-denoiser state shared by runs: backends, tile planners, strip routes, device-loss monitor |
+| `src/denoiseRun.ts` | One `denoise` run: input preparation, route selection (none, tiles, strips), scheduling, abort and settlement |
+| `src/tileProcessor.ts` | Per-tile input conversion and execution on CPU and GPU inputs |
 | `src/tileScheduler.ts` | Tile planning (`planTileGrid`) and adaptive tile size |
 | `src/nativeUNetCore.ts` | Kernel selection, WGSL generation, precision; experimental `gemm` / `subgroupMatrix` options |
 | `src/modelSpec.ts` | `OIDN_UNET_SMALL_SPEC`, `OIDN_UNET_LARGE_SPEC`, detection and validation |

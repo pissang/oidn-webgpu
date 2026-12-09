@@ -1,73 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { NativeUNetExecutor, UNet } from '../dist/oidn.js';
+import { NativeUNetExecutor } from '../lib/nativeUNet.js';
+import { TileProcessor } from '../lib/tileProcessor.js';
 import { avgLogLum, hdrTransferFuncCPU } from '../lib/hdrTransfer.js';
 import { planTileGrid } from '../lib/tileScheduler.js';
 import { DefaultGPUTilePlanner } from '../lib/defaultGPUTilePlanner.js';
+import {
+  DEVICE_LIMITS,
+  OIDN_UNET_SMALL_SPEC,
+  createDenoiser,
+  deferred,
+  fakeDevice,
+  fakeNativeExecutor,
+  lastExecution,
+  run,
+  smallTileOptions
+} from './denoiserHarness.mjs';
 
-if (typeof globalThis.GPUBuffer === 'undefined') {
-  globalThis.GPUBuffer = class GPUBuffer {};
-}
-if (typeof globalThis.GPUTexture === 'undefined') {
-  globalThis.GPUTexture = class GPUTexture {};
-}
-if (typeof globalThis.ImageData === 'undefined') {
-  globalThis.ImageData = class ImageData {
-    constructor(width, height) {
-      this.width = width;
-      this.height = height;
-      this.data = new Uint8ClampedArray(width * height * 4);
-    }
-  };
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
+// A 32x16 denoiser with 16 px tiles and no overlap, whose tile execution is replaced.
 function createUNet(executeTile, queueDone = async () => {}, deviceLost) {
-  const unet = Object.create(UNet.prototype);
-  unet._aux = false;
-  unet._hdr = false;
-  unet._modelSpec = { receptiveField: 0 };
-  unet._layeredRoutes = new Map();
-  unet._dynamicTileController = { tileSize: 16, observe() {} };
-  unet._device = {
-    queue: { onSubmittedWorkDone: queueDone },
-    limits: {
-      maxBufferSize: 256 * 1024 * 1024,
-      maxStorageBufferBindingSize: 128 * 1024 * 1024,
-      maxComputeWorkgroupsPerDimension: 65_535
-    },
-    ...(deviceLost ? { lost: deviceLost } : {})
-  };
-  unet._processImageData = () => new Float32Array(32 * 16 * 3);
-  unet._executeTile = executeTile;
-  return unet;
-}
-
-function run(unet, overrides = {}) {
-  return new Promise((resolve) => {
-    const abort = unet.tileExecute({
-      color: new ImageData(32, 16),
-      done: (output) => resolve({ type: 'done', output }),
-      error: (reason) => resolve({ type: 'error', reason }),
-      ...overrides
-    });
-    if (overrides.captureAbort) overrides.captureAbort(abort);
+  return createDenoiser({
+    device: fakeDevice({ queueDone, lost: deviceLost }),
+    executeTile,
+    options: smallTileOptions()
   });
 }
 
 test('normalizes CPU auxiliary images by their own storage type', () => {
-  const unet = Object.create(UNet.prototype);
-  unet._aux = true;
+  const tiles = new TileProcessor(fakeDevice(), true, 'pu');
   const image = (data) => ({ data, width: 2, height: 1 });
   const albedo8 = new Uint8ClampedArray([51, 102, 153, 255, 204, 255, 0, 255]);
   const normal8 = new Uint8ClampedArray([0, 128, 255, 255, 255, 64, 0, 255]);
@@ -86,18 +47,17 @@ test('normalizes CPU auxiliary images by their own storage type', () => {
     }
     for (const albedo of [albedo8, normalized(albedo8)]) {
       for (const normal of [normal8, normalized(normal8)]) {
-        assert.deepEqual(unet._processImageData(color, image(albedo), image(normal), hdr), expected);
+        assert.deepEqual(tiles.processImageData(color, image(albedo), image(normal), hdr), expected);
       }
     }
   }
 });
 
 test('validates sizes of floating-point CPU auxiliary images', () => {
-  const unet = Object.create(UNet.prototype);
-  unet._aux = true;
+  const tiles = new TileProcessor(fakeDevice(), true, 'pu');
   const image = (width, height) => ({ data: new Float32Array(width * height * 4), width, height });
-  assert.throws(() => unet._processImageData(image(2, 1), image(1, 2), image(1, 2), true), /Image size mismatch/);
-  assert.throws(() => unet._processImageData(image(2, 1), image(2, 1), image(1, 2), true), /Image size mismatch/);
+  assert.throws(() => tiles.processImageData(image(2, 1), image(1, 2), image(1, 2), true), /Image size mismatch/);
+  assert.throws(() => tiles.processImageData(image(2, 1), image(2, 1), image(1, 2), true), /Image size mismatch/);
 });
 
 test('CPU HDR tiles share whole-image exposure and zero-pad after HDR transfer', async () => {
@@ -111,16 +71,9 @@ test('CPU HDR tiles share whole-image exposure and zero-pad after HDR transfer',
     const inputScale = avgLogLum({ data: color.data, channels: 4 });
     let wholeOutput;
     for (const wholeImage of [true, false]) {
-      const unet = createUNet();
-      delete unet._executeTile;
-      delete unet._processImageData;
-      unet._hdr = true;
-      unet._aux = true;
-      unet._dynamicTileController.tileSize = 32;
       const { tiles } = planTileGrid(width, height, wholeImage ? 64 : 32, 16);
       let tileIndex = 0;
-      unet._nativeExecutor = {
-        tileFootprint: () => undefined,
+      const native = fakeNativeExecutor({
         async executeCPU(tensor, tensorWidth, tensorHeight) {
           const tile = tiles[tileIndex++].input;
           assert.equal(tensorWidth, tile.width);
@@ -153,7 +106,13 @@ test('CPU HDR tiles share whole-image exposure and zero-pad after HDR transfer',
           }
           return output;
         }
-      };
+      });
+      // Real input conversion and tile execution on the 9-channel weights.
+      const unet = createDenoiser({
+        weights: 'rt_hdr_alb_nrm_small.tza',
+        native,
+        options: { hdr: true, maxTileSize: 32, dynamicTile: false }
+      });
       const result = await run(unet, { color, albedo, normal, wholeImage, tileOverlap: 16 });
       if (result.type === 'error') throw result.reason;
       assert.equal(tileIndex, tiles.length);
@@ -174,13 +133,16 @@ test('CPU HDR tiles share whole-image exposure and zero-pad after HDR transfer',
 
 test('profiles every tile and sums matching network nodes for the complete image', async () => {
   let captured = 0;
-  const unet = createUNet(async () => {});
-  unet._device.features = new Set(['timestamp-query']);
-  unet._nativeExecutor = {
-    profileNextExecution() { captured++; return true; },
-    getLastExecutionProfile: async () => ({ totalMs: captured + 0.5,
-      layers: [{ id: 'input-pack', durationMs: 0.5 }, { id: 'conv', durationMs: captured }] })
-  };
+  const unet = createDenoiser({
+    device: fakeDevice({ features: ['timestamp-query'] }),
+    executeTile: async () => {},
+    native: fakeNativeExecutor({
+      profileNextExecution() { captured++; return true; },
+      getLastExecutionProfile: async () => ({ totalMs: captured + 0.5,
+        layers: [{ id: 'input-pack', durationMs: 0.5 }, { id: 'conv', durationMs: captured }] })
+    }),
+    options: smallTileOptions()
+  });
   assert.equal(unet.profileNextExecution(), true);
   assert.equal((await run(unet)).type, 'done');
   assert.equal(captured, 2);
@@ -274,43 +236,49 @@ test('tiling none and its wholeImage alias execute an unaligned image as a singl
     const unet = createUNet(async (_input, _tileData, _output, tile) => {
       tiles.push(tile);
     });
-    unet._processImageData = () => new Float32Array(40 * 24 * 3);
     const result = await run(unet, { color: new ImageData(40, 24), ...options });
     assert.equal(result.type, 'done');
     assert.equal(tiles.length, 1);
     assert.deepEqual(tiles[0].output, { x: 0, y: 0, width: 40, height: 24 });
-    assert.equal(unet._lastExecution.tiling, 'none');
+    assert.equal(lastExecution(unet).tiling, 'none');
   }
 });
 
-function createWarmedGPUTileExecution(executeTile) {
+/**
+ * An HDR Small denoiser on automatic routing (432 px adaptive tiles, 96 px
+ * overlap) whose first 1280x720 planner already has warm tile timings.
+ */
+function createWarmedGPUTileExecution(executeTile, native, { warm = true, device = fakeDevice(), options = {} } = {}) {
   const width = 1280;
   const height = 720;
   const fallback = planTileGrid(width, height, 432, 96);
-  const planner = new DefaultGPUTilePlanner(width, height);
-  const times = fallback.tiles.map(({ input }) => input.width * input.height * 0.0000115);
-  planner.observe(fallback, times);
-  planner.observe(fallback, times);
-  const unet = createUNet(executeTile);
-  unet._preferLargerGPUTiles = true;
-  unet._defaultGPUTilePlanner = planner;
-  unet._hdr = true;
-  unet._modelSpec = { receptiveField: 174 };
-  unet._dynamicTileController = { tileSize: 432, minTileSize: 256, targetTileTimeMs: 16 };
-  unet._device.limits = {
-    maxBufferSize: 256 * 1024 * 1024,
-    maxStorageBufferBindingSize: 128 * 1024 * 1024,
-    maxComputeWorkgroupsPerDimension: 65_535
-  };
+  let planner;
+  if (warm) {
+    planner = new DefaultGPUTilePlanner(width, height);
+    const times = fallback.tiles.map(({ input }) => input.width * input.height * 0.0000115);
+    planner.observe(fallback, times);
+    planner.observe(fallback, times);
+  }
+  const unet = createDenoiser({
+    device,
+    executeTile,
+    native,
+    createTilePlanner(plannerWidth, plannerHeight) {
+      const warmed = planner;
+      planner = undefined;
+      return warmed && plannerWidth === width && plannerHeight === height
+        ? warmed : new DefaultGPUTilePlanner(plannerWidth, plannerHeight);
+    },
+    options: { hdr: true, modelSpec: OIDN_UNET_SMALL_SPEC, ...options }
+  });
   const color = { data: Object.assign(new GPUBuffer(), { size: width * height * 16 }), width, height };
   return { unet, color, fallback };
 }
 
-function createLayeredCandidate() {
-  const { unet, color, fallback } = createWarmedGPUTileExecution(async () => new GPUBuffer());
+function createLayeredCandidate(settings = {}) {
   const layeredOutput = new GPUBuffer();
   const attempts = [];
-  const executor = unet._nativeExecutor = {
+  const executor = fakeNativeExecutor({
     tileWorkspaceVersion: 1,
     subgroupsAvailable: true,
     weightBuffers: [],
@@ -347,7 +315,8 @@ function createLayeredCandidate() {
       if (!this.fits) return undefined;
       return this.compilation ? this.compilation.promise.then(() => ({workspace})) : {workspace};
     }
-  };
+  });
+  const { unet, color, fallback } = createWarmedGPUTileExecution(async () => new GPUBuffer(), executor, settings);
   const frame = async (overrides = {}) => {
     const result = await run(unet, { color, ...overrides });
     assert.equal(result.type, 'done');
@@ -357,8 +326,7 @@ function createLayeredCandidate() {
 }
 
 test('uses row strips from the first frame of a multi-tile size', async () => {
-  const { unet, color, attempts, frame } = createLayeredCandidate();
-  unet._defaultGPUTilePlanner = undefined;
+  const { color, attempts, frame } = createLayeredCandidate({ warm: false });
   assert.equal(await frame(), true);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height]]);
@@ -375,13 +343,13 @@ test('tiling none runs one tile when it fits and falls back to strips otherwise'
   const footprint = { bytes: 1, largestStorageBuffer: 1, maxWorkgroups: 1 };
   executor.tileFootprint = () => footprint;
   assert.equal(await frame({ tiling: 'none' }), false);
-  assert.equal(unet._lastExecution.tileCount, 1);
-  assert.equal(unet._lastExecution.tiling, 'none');
-  footprint.largestStorageBuffer = unet._device.limits.maxStorageBufferBindingSize + 1;
+  assert.equal(lastExecution(unet).tileCount, 1);
+  assert.equal(lastExecution(unet).tiling, 'none');
+  footprint.largestStorageBuffer = DEVICE_LIMITS.maxStorageBufferBindingSize + 1;
   assert.equal(await frame({ tiling: 'none' }), true);
-  assert.equal(unet._lastExecution.tiling, 'strips');
+  assert.equal(lastExecution(unet).tiling, 'strips');
   footprint.largestStorageBuffer = 1;
-  footprint.maxWorkgroups = unet._device.limits.maxComputeWorkgroupsPerDimension + 1;
+  footprint.maxWorkgroups = DEVICE_LIMITS.maxComputeWorkgroupsPerDimension + 1;
   assert.equal(await frame({ tiling: 'none', color: { ...color, width: 640 } }), true);
 });
 
@@ -389,21 +357,28 @@ test('tiling tiles and wholeImage false keep rectangular tiles', async () => {
   for (const options of [{ tiling: 'tiles' }, { wholeImage: false }, { tiling: 'tiles', wholeImage: true }]) {
     const { unet, fallback, frame } = createLayeredCandidate();
     assert.equal(await frame(options), false);
-    assert.equal(unet._lastExecution.tileCount, fallback.tiles.length);
-    assert.equal(unet._lastExecution.tiling, 'tiles');
+    assert.equal(lastExecution(unet).tileCount, fallback.tiles.length);
+    assert.equal(lastExecution(unet).tiling, 'tiles');
   }
 });
 
 test('a tiles route ignores a resident strip workspace', async () => {
-  const { unet, color, frame } = createLayeredCandidate();
-  assert.equal(await frame(), true);
-  unet._layeredRoutes.set(`${color.width}x${color.height}`, 'tiles');
+  const { color, executor, attempts, frame } = createLayeredCandidate();
+  // No strip layout fits, so the size takes the tiles route.
+  executor.fits = false;
   assert.equal(await frame(), false);
+  executor.fits = true;
+  executor.active = { ...color, output: new GPUBuffer() };
+  assert.ok(executor.currentLayered(color.width, color.height));
+  assert.equal(await frame(), false);
+  assert.equal(attempts.length, 1);
 });
 
 test('profiles a first frame on tiles and switches to strips on the next frame', async () => {
-  const { unet, color, attempts, frame } = createLayeredCandidate();
-  unet._profileNextImage = true;
+  const { unet, color, attempts, frame } = createLayeredCandidate({
+    device: fakeDevice({ features: ['timestamp-query'] })
+  });
+  assert.equal(unet.profileNextExecution(), true);
   assert.equal(await frame(), false);
   assert.deepEqual(attempts, []);
   assert.equal(await frame(), true);
@@ -464,15 +439,13 @@ test('falls back before the first GPU tile is emitted when the larger workspace 
   const attempts = [];
   const scopes = [];
   const emitted = [];
-  const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
-    assert.ok(allocationFailed);
-    assert.deepEqual(scopes, []);
-    emitted.push(tile);
-    return new GPUBuffer();
-  });
   const evictions = [];
-  unet._nativeExecutor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
-    _device: unet._device,
+  const device = fakeDevice();
+  const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
+    precision: 'fp16',
+    kernelSetting: 'auto',
+    _device: device,
+    getResourceInfo: () => ({}),
     _executionCache: new Map(),
     _packedConvs: new Map(),
     _retiredExecutions: new Set(),
@@ -489,8 +462,14 @@ test('falls back before the first GPU tile is emitted when the larger workspace 
       }
     }
   });
-  unet._device.pushErrorScope = (scope) => scopes.push(scope);
-  unet._device.popErrorScope = async () => {
+  const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
+    assert.ok(allocationFailed);
+    assert.deepEqual(scopes, []);
+    emitted.push(tile);
+    return new GPUBuffer();
+  }, executor, { device });
+  device.pushErrorScope = (scope) => scopes.push(scope);
+  device.popErrorScope = async () => {
     if (scopes.pop() === 'out-of-memory' && !allocationFailed) {
       allocationFailed = true;
       return { message: 'OOM' };
@@ -503,7 +482,7 @@ test('falls back before the first GPU tile is emitted when the larger workspace 
   assert.deepEqual(evictions, ['1280x720']);
   assert.equal(attempts.length, 2);
   assert.ok(emitted.length > 1 && emitted.length < fallback.tiles.length);
-  assert.equal(unet._lastExecution.tileCount, emitted.length);
+  assert.equal(lastExecution(unet).tileCount, emitted.length);
 });
 
 test('explicit wholeImage false bypasses the warmed default GPU tile plan', async () => {
@@ -511,8 +490,7 @@ test('explicit wholeImage false bypasses the warmed default GPU tile plan', asyn
   const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
     emitted.push(tile);
     return new GPUBuffer();
-  });
-  unet._nativeExecutor = { tileFootprint: () => assert.fail('explicit tiling requested a footprint') };
+  }, fakeNativeExecutor({ tileFootprint: () => assert.fail('explicit tiling requested a footprint') }));
   assert.equal((await run(unet, { color, wholeImage: false })).type, 'done');
   assert.deepEqual(emitted, fallback.tiles);
 });
@@ -535,7 +513,7 @@ test('final GPU progress can queue a consumer before denoising completes', async
     }
   });
   assert.equal((await result).type, 'done');
-  assert.equal(unet._lastExecution.tileCount, 1);
+  assert.equal(lastExecution(unet).tileCount, 1);
 });
 
 test('routes queue and callback failures through the error callback', async () => {
@@ -606,61 +584,62 @@ test('uses one device-loss observer and releases completed execution closures', 
       return lost.promise.then(onFulfilled, onRejected);
     }
   };
-  const unet = createUNet(async () => {}, async () => {}, observedLost);
+  let executeTile = async () => {};
+  const unet = createUNet((...args) => executeTile(...args), async () => {}, observedLost);
+  const active = () => unet.getRuntimeInfo().activeExecutionCount;
 
   for (let execution = 0; execution < 4; execution++) {
     assert.equal((await run(unet)).type, 'done');
-    assert.equal(unet._activeExecutionFailures.size, 0);
+    assert.equal(active(), 0);
   }
   assert.equal(observerCount, 1);
 
   const failure = new Error('later execution failed');
-  unet._executeTile = async () => { throw failure; };
+  executeTile = async () => { throw failure; };
   const failed = await run(unet);
   assert.equal(failed.type, 'error');
   assert.equal(failed.reason, failure);
-  assert.equal(unet._activeExecutionFailures.size, 0);
+  assert.equal(active(), 0);
   assert.equal(observerCount, 1);
 
   const inFlight = deferred();
-  unet._executeTile = () => inFlight.promise;
+  executeTile = () => inFlight.promise;
   const abort = unet.tileExecute({
     color: new ImageData(16, 16),
     done: () => assert.fail('cancelled execution completed'),
     error: () => assert.fail('cancelled execution failed')
   });
-  assert.equal(unet._activeExecutionFailures.size, 1);
+  assert.equal(active(), 1);
   abort();
-  assert.equal(unet._activeExecutionFailures.size, 0);
+  assert.equal(active(), 0);
   assert.equal(observerCount, 1);
   inFlight.resolve();
   lost.resolve({ message: 'loss after every execution settled' });
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(unet._activeExecutionFailures.size, 0);
+  assert.equal(active(), 0);
 });
 
 test('tiling tileSize runs fixed rectangular tiles without strips or adaptation', async () => {
   const { unet, color, attempts, frame } = createLayeredCandidate();
-  let observed = 0;
-  unet._dynamicTileController = { tileSize: 432, minTileSize: 256, targetTileTimeMs: 16, enabled: true,
-    observe() { observed++; } };
+  const tileSize = () => unet.getRuntimeInfo().dynamicTile;
+  assert.deepEqual([tileSize().enabled, tileSize().currentTileSize], [true, 432]);
   for (const [tileSize, aligned] of [[256, 256], [250, 240], [8, 16]]) {
     assert.equal(await frame({ tiling: { tileSize } }), false);
     const expected = planTileGrid(color.width, color.height, aligned, 96);
-    assert.equal(unet._lastExecution.tileCount, expected.tiles.length);
-    assert.equal(unet._lastExecution.tiling, 'tiles');
+    assert.equal(lastExecution(unet).tileCount, expected.tiles.length);
+    assert.equal(lastExecution(unet).tiling, 'tiles');
   }
   assert.deepEqual(attempts, []);
-  assert.equal(observed, 0);
+  // Two observations of fast tiles would grow the adaptive size.
+  assert.equal(tileSize().currentTileSize, 432);
   // A size that fits one fixed tile reports 'none'.
   assert.equal(await frame({ tiling: { tileSize: 2048 } }), false);
-  assert.equal(unet._lastExecution.tiling, 'none');
+  assert.equal(lastExecution(unet).tiling, 'none');
   // The default tiling can be fixed too; a per-call value overrides it.
-  unet._defaultTiling = { tileSize: 640 };
-  unet._defaultTilingExplicit = true;
-  assert.equal(await frame(), false);
-  assert.equal(unet._lastExecution.tileCount, planTileGrid(color.width, color.height, 640, 96).tiles.length);
-  assert.equal(await frame({ tiling: 'auto' }), true);
+  const fixed = createLayeredCandidate({ options: { tiling: { tileSize: 640 } } });
+  assert.equal(await fixed.frame(), false);
+  assert.equal(lastExecution(fixed.unet).tileCount, planTileGrid(color.width, color.height, 640, 96).tiles.length);
+  assert.equal(await fixed.frame({ tiling: 'auto' }), true);
 });
 
 test('invalid tiling values throw from tileExecute and reject from denoise', async () => {
@@ -673,25 +652,20 @@ test('invalid tiling values throw from tileExecute and reject from denoise', asy
 });
 
 test('explicit tiling overrides the deprecated maxTileSize and dynamicTile false', async () => {
-  const { unet, color, frame } = createLayeredCandidate();
-  // State of a denoiser created with maxTileSize or dynamicTile: false.
-  unet._preferLargerGPUTiles = false;
-  unet._autoRoutingKernels = true;
-  unet._dynamicTileController = { tileSize: 128, minTileSize: 128, targetTileTimeMs: 16, enabled: false, observe() {} };
-  unet._tilingTileController = { tileSize: 432, minTileSize: 256, targetTileTimeMs: 16, enabled: true, observe() {} };
+  const legacy = { maxTileSize: 128, dynamicTile: false };
+  const { unet, color, frame } = createLayeredCandidate({ options: legacy });
   const legacyPlan = planTileGrid(color.width, color.height, 128, 96);
   const adaptivePlan = planTileGrid(color.width, color.height, 432, 96);
   // Without tiling, the deprecated options keep their behavior.
   assert.equal(await frame(), false);
-  assert.equal(unet._lastExecution.tileCount, legacyPlan.tiles.length);
+  assert.equal(lastExecution(unet).tileCount, legacyPlan.tiles.length);
   assert.equal(await frame({ wholeImage: false }), false);
-  assert.equal(unet._lastExecution.tileCount, legacyPlan.tiles.length);
+  assert.equal(lastExecution(unet).tileCount, legacyPlan.tiles.length);
   // Explicit 'tiles' uses adaptive 512 px tiles and 'auto' routes to strips.
   assert.equal(await frame({ tiling: 'tiles' }), false);
-  assert.equal(unet._lastExecution.tileCount, adaptivePlan.tiles.length);
+  assert.equal(lastExecution(unet).tileCount, adaptivePlan.tiles.length);
   assert.equal(await frame({ tiling: 'auto' }), true);
   // An explicit default counts as explicit too.
-  unet._defaultTilingExplicit = true;
-  unet._defaultTiling = 'auto';
-  assert.equal(await frame(), true);
+  const byDefault = createLayeredCandidate({ options: { ...legacy, tiling: 'auto' } });
+  assert.equal(await byDefault.frame(), true);
 });
