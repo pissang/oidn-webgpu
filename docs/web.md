@@ -161,19 +161,19 @@ const lightmap = await initUNetFromURL('/weights/rtlightmap_hdr.tza', undefined,
 Shape-specific GPU buffers and pipelines are created the first time a tile shape is seen. Prepare them while a loading state is visible:
 
 ```ts
-await unet.prepareForImage(width, height); // prepare the initial tile sizes
+await unet.prepareForImage(width, height); // prepare the automatic layout
 await unet.prepareForImage(width, height, { wholeImage: true }); // when you pass wholeImage
 ```
 
-`prepareForImage` also accepts `tileOverlap`. Pass the same values you will pass to `tileExecute`. Automatic larger tiles and row strips may allocate GPU buffers later.
+`prepareForImage` also accepts `tileOverlap`. Pass the same values you will pass to `tileExecute`. With default options it prepares the row strips that FP16 GPUBuffer inputs use, when the image takes several tiles. Automatic larger tiles may allocate GPU buffers later.
 
 ### Tiling and scheduling
 
 Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
-For built-in models using FP16 GPUBuffer inputs, automatic tiling starts with rectangular tiles and aims for 16 ms per tile. It skips the first frame after workspace creation, then uses two completed, unprofiled frames to choose the next layout. A size that fits in one tile within the time and memory limits stays on rectangular tiling. Larger rectangular layouts use up to 256 MiB of library buffers and must fit the device limits.
+For built-in models using FP16 GPUBuffer inputs, an image that needs more than one initial tile runs as full-width row strips from its first frame. Strips compute the full-resolution layers in row bands and the downsampled layers over the whole image, so they recompute almost no overlap; on an Apple M4 Max they took 6–10% longer than one whole-image tile. Small and Standard weights require subgroups for this path. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. The first frame of each image size waits for strip shader compilation. Budget separately for the input buffers supplied by the caller.
 
-When the next layout would use multiple tiles, the automatic WGSL FP16 path prepares full-width row strips in the background while rectangular tiles continue to run. Each image size can switch to strips once per denoiser. Small and Standard weights require subgroups for this path. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. If both workspaces cannot fit together, the library compiles the strip shaders first and allocates the buffers at the switch. Budget separately for the input buffers supplied by the caller.
+An image that fits in one initial tile, a profiled frame, and a size without a fitting strip layout use rectangular tiles. Automatic rectangular tiling aims for 16 ms per tile. It skips the first frame after workspace creation, then uses two completed, unprofiled frames to choose larger tiles. Larger rectangular layouts use up to 256 MiB of library buffers and must fit the device limits.
 
 The device's `maxBufferSize`, `maxStorageBufferBindingSize`, and `maxComputeWorkgroupsPerDimension` also limit row-strip coverage. Buffer-offset alignment can affect the estimated peak. The library tries shorter strips when a layout exceeds a limit or allocation fails. If no strip layout fits, that size uses rectangular tiles for the rest of the denoiser's lifetime.
 
@@ -192,7 +192,7 @@ The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 G
 | `targetTileTimeMs` | `16` | GPU time per tile to aim for |
 | `adjustmentStep` | `16` | Pixels added or removed per adjustment |
 
-Set `maxTileSize`, `dynamicTile` options, `wholeImage` or `tileOverlap` to control tiling explicitly. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
+Set `maxTileSize`, `dynamicTile: false`, `wholeImage` or `tileOverlap` to control tiling explicitly; these bypass row strips and automatic larger tiles. `DynamicTileOptions` keep automatic routing: `initialTileSize` decides whether an image needs several tiles, and `targetTileTimeMs` also sets the strip submission target. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
 
 With the default overlap, the default WGSL kernels produce the same output for whole-image and tiled execution at a given precision. Setting `tileOverlap` bypasses automatic switching. Reducing it can change the output near tile boundaries.
 

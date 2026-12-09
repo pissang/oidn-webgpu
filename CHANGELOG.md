@@ -12,7 +12,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Changed
 
-- Default FP16 browser tiling uses warmed GPU timings to choose larger tiles or switch once per image size to full-width row strips. Rectangular tiles continue running while strip shaders compile in the background. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling) and [Default tiling performance](#default-tiling-performance).
+- Default FP16 browser tiling runs an image that needs more than one tile as full-width row strips from its first frame. Strips process the downsampled layers over the whole image and recompute almost no tile overlap. They use a fixed 448 MiB library buffer budget and are subject to device limits; other images use rectangular tiles that grow from warmed GPU timings. `DynamicTileOptions` keep this automatic routing, and `prepareForImage` prepares the strips. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling) and [Default tiling performance](#default-tiling-performance).
 
 ### Fixed
 
@@ -24,12 +24,12 @@ Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.0 with de
 
 | Resolution | Small | Standard | Large |
 | --- | ---: | ---: | ---: |
-| 960 × 540 | 11.90 → 6.30 | 22.60 → 12.60 | 76.00 → 37.50 |
-| 1280 × 720 | 21.50 → 10.60 | 40.70 → 23.60 | 128.80 → 66.00 |
-| 1920 × 1080 | 52.10 → 25.55 | 101.00 → 53.40 | 409.90 → 154.30 |
-| 2560 × 1440 | 84.20 → 47.30 | 165.60 → 97.80 | 1016.70 → 307.15 |
+| 960 × 540 | 11.90 → 6.80 | 22.70 → 13.90 | 79.30 → 39.10 |
+| 1280 × 720 | 21.50 → 11.30 | 41.80 → 24.60 | 134.90 → 68.70 |
+| 1920 × 1080 | 52.50 → 25.40 | 106.30 → 56.50 | 481.05 → 162.50 |
+| 2560 × 1440 | 84.60 → 48.05 | 183.20 → 101.10 | 1044.35 → 320.05 |
 
-Small and Standard ran about 1.7–2.0× as fast, and Large 2.0–3.3×. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), the median reduction in median latency was 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to `wholeImage` processing in all measured cases.
+Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses the final layout: for Large at 1920 × 1080, cold first-frame latency fell from 291 to 169 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to `wholeImage` processing in all measured cases.
 
 ## [0.6.2] - 2026-12-02
 

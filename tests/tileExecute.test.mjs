@@ -314,8 +314,9 @@ function createLayeredCandidate() {
       if (this.active?.width === width && this.active.height === height) return this.active;
     },
     async retireLayered() { this.active = undefined; },
+    admits: true,
     async activateLayered({workspace}) {
-      if (!this.fits) {
+      if (!this.admits) {
         workspace.dispose();
         return undefined;
       }
@@ -349,97 +350,75 @@ function createLayeredCandidate() {
   return { unet, color, fallback, executor, attempts, frame };
 }
 
-test('waits for two valid P1 timings after each workspace cold frame', async () => {
-  const { unet, color, executor, attempts, frame } = createLayeredCandidate();
-  for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
-  assert.equal(attempts.length, 0);
-  // Simulate preparation allocating a new shape between two executions.
-  executor.tileWorkspaceVersion++;
-  assert.equal(await frame(), false);
-  unet._profileNextImage = true;
-  assert.equal(await frame(), false);
-  assert.equal(await frame(), false);
-  assert.equal(await frame(), false);
-  assert.deepEqual(attempts, []);
-  assert.equal(await frame(), false);
+test('uses row strips from the first frame of a multi-tile size', async () => {
+  const { unet, color, attempts, frame } = createLayeredCandidate();
+  unet._defaultGPUTilePlanner = undefined;
+  assert.equal(await frame(), true);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height]]);
-  // An explicit smaller overlap bypasses automatic routing. A return to the
-  // original size and settings can warm its remembered route immediately.
+  // An explicit overlap bypasses automatic routing. Another size takes the
+  // strip workspace; returning prepares the original size again.
   assert.equal(await frame({ tileOverlap: 16 }), false);
-  assert.equal(await frame({ color: { ...color, width: 320 } }), false);
+  assert.equal(await frame({ color: { ...color, width: 320 } }), true);
+  assert.equal(await frame(), true);
+  assert.deepEqual(attempts, [[color.width, color.height], [320, color.height], [color.width, color.height]]);
+});
+
+test('profiles a first frame on tiles and switches to strips on the next frame', async () => {
+  const { unet, color, attempts, frame } = createLayeredCandidate();
+  unet._profileNextImage = true;
   assert.equal(await frame(), false);
+  assert.deepEqual(attempts, []);
+  assert.equal(await frame(), true);
+  assert.deepEqual(attempts, [[color.width, color.height]]);
+});
+
+test('keeps a size that fits one initial tile on rectangular tiling', async () => {
+  const { color, attempts, frame } = createLayeredCandidate();
+  const small = { ...color, width: 320, height: 240 };
+  assert.equal(await frame({ color: small }), false);
+  assert.equal(await frame({ color: small }), false);
+  assert.deepEqual(attempts, []);
+});
+
+test('waits for strip compilation on the first frame', async () => {
+  const { executor, frame } = createLayeredCandidate();
+  executor.compilation = deferred();
+  let settled = false;
+  const pending = frame().then((strips) => { settled = true; return strips; });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.equal(settled, false);
+  executor.compilation.resolve();
+  assert.equal(await pending, true);
+  assert.equal(executor.disposed, 0);
+});
+
+test('disposes a prepared strip workspace when its frame is cancelled during compilation', async () => {
+  const { unet, color, executor, attempts, frame } = createLayeredCandidate();
+  executor.compilation = deferred();
+  const abort = unet.tileExecute({ color, done: () => assert.fail('cancelled frame completed'), error: assert.fail });
+  for (let i = 0; i < 3; i++) await Promise.resolve();
+  abort();
+  executor.compilation.resolve();
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.equal(executor.disposed, 1);
+  executor.compilation = undefined;
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height], [color.width, color.height]]);
 });
 
-test('keeps a single automatic tile after warmup', async () => {
-  const { unet, color, fallback, attempts, frame } = createLayeredCandidate();
-  for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
-  const whole = planTileGrid(color.width, color.height, color.width, fallback.overlap);
-  unet._defaultGPUTilePlanner.select = () => whole;
-  assert.equal(await frame(), false);
-  assert.equal(unet._lastExecution.tileCount, 1);
-  assert.deepEqual(attempts, []);
-});
-
-test('continues P1 while one strip preparation is pending and switches on a later frame', async () => {
-  const { color, executor, attempts, frame } = createLayeredCandidate();
-  executor.compilation = deferred();
-  for (let i = 0; i < 7; i++) assert.equal(await frame(), false);
-  assert.deepEqual(attempts, [[color.width, color.height]]);
-  executor.compilation.resolve();
-  for (let i = 0; i < 3; i++) await Promise.resolve();
-  assert.equal(await frame(), true);
-  assert.equal(await frame(), true);
-  assert.equal(executor.disposed, 0);
-});
-
-test('disposes a prepared strip workspace when the input size changes during compilation', async () => {
-  const { color, executor, attempts, frame } = createLayeredCandidate();
-  executor.compilation = deferred();
-  for (let i = 0; i < 4; i++) assert.equal(await frame(), false);
-  assert.equal(await frame({color: {...color, width: 320}}), false);
-  executor.compilation.resolve();
-  for (let i = 0; i < 3; i++) await Promise.resolve();
-  assert.equal(executor.disposed, 1);
-  assert.deepEqual(attempts, [[color.width, color.height]]);
-});
-
-test('an aborted P1 frame does not qualify its size for row strips', async () => {
-  const { unet, color, attempts, frame } = createLayeredCandidate();
-  assert.equal(await frame(), false);
-  assert.equal(await frame(), false);
-  const ready = deferred();
-  const finish = deferred();
-  unet._device.queue.onSubmittedWorkDone = () => {
-    ready.resolve();
-    return finish.promise;
-  };
-  const abort = unet.tileExecute({color, done: () => assert.fail('aborted frame completed'), error: assert.fail});
-  await ready.promise;
-  abort();
-  finish.resolve();
-  unet._device.queue.onSubmittedWorkDone = async () => {};
-  assert.equal(await frame(), false);
-  assert.deepEqual(attempts, []);
-  assert.equal(await frame(), false);
-  assert.equal(await frame(), true);
-});
-
-test('leaves a size on P1 after strip allocation runs out of eligible bands', async () => {
-  for (const admitted of [false, true]) {
+test('leaves a size on tiles when no strip layout fits', async () => {
+  for (const stage of ['prepare', 'activate']) {
     const { color, executor, attempts, frame } = createLayeredCandidate();
-    executor.fits = admitted;
-    for (let i = 0; i < 3; i++) assert.equal(await frame(), false);
-    assert.equal(await frame(), false);
-    assert.equal(await frame(), admitted);
-    executor.fits = false;
-    await frame({ color: { ...color, width: 320 } });
-    assert.equal(await frame(), false);
+    if (stage === 'prepare') executor.fits = false;
+    else executor.admits = false;
+    for (let i = 0; i < 4; i++) assert.equal(await frame(), false);
+    assert.equal(attempts.length, 1);
     executor.fits = true;
-    for (let i = 0; i < 5; i++) assert.equal(await frame(), false);
-    assert.equal(attempts.length, admitted ? 2 : 1);
+    executor.admits = true;
+    assert.equal(await frame({ color: { ...color, width: 320 } }), true);
+    assert.equal(await frame(), false);
+    assert.equal(attempts.length, 2);
   }
 });
 

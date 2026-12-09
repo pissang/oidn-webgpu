@@ -120,7 +120,8 @@ try {
           expected = await snapshot(await run(fallback));
           fallback.dispose();
         }
-        const automatic = await make();
+        // No prepareForImage: the trace includes the first frame's own preparation.
+        const automatic = await make('fp16', quality, false);
         const prepare = automatic._nativeExecutor.prepareLayered.bind(automatic._nativeExecutor);
         let preparationMs;
         let activationMs;
@@ -148,7 +149,7 @@ try {
         }
         const trace = [];
         const traceDeadline = performance.now() + 30_000;
-        for (let frame = 1; frame <= 12 || automatic._layeredPreparation; frame++) {
+        for (let frame = 1; frame <= 12; frame++) {
           if (performance.now() >= traceDeadline) throw new Error('Automatic strip preparation timed out');
           currentFrame = frame;
           preparationMs = undefined;
@@ -163,11 +164,6 @@ try {
         strips._layeredRoutes.set(sizeKey, 'strips');
         const nets = {tiles, strips};
         for (let i = 0; i < 8; i++) for (const net of Object.values(nets)) await run(net);
-        const warmupDeadline = performance.now() + 30_000;
-        while (strips._layeredPreparation) {
-          if (performance.now() >= warmupDeadline) throw new Error('Forced strip preparation timed out');
-          await run(strips);
-        }
         const accuracy = {};
         for (const [name, net] of Object.entries(nets)) accuracy[name] = compare(await snapshot(await run(net)), expected);
         const blocks = [];
