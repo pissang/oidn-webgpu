@@ -52,6 +52,18 @@ Use `npm run test:fast -- <related test files>` during iteration; it builds only
 9. **Plans stay local.** Do not add or commit files under `plans/`.
 10. **Keep validation reports in the conversation.** Do not include testing or validation details in notes, code comments, or commit messages. Report them separately in the conversation.
 
+## Code structure rules
+
+These rules keep the runtime maintainable. `tests/codeRules.test.mjs` enforces the mechanical parts.
+
+1. **Generate code from structure; never patch generated text.** WGSL and other generated code come from generators whose variants are typed options. Do not derive a variant by applying `replace`, `replaceAll`, regular expressions, `split`/`indexOf` or string concatenation to code that another function already produced. Add an option to the generator instead and branch on it where the code is built. The test rejects `replace`, `replaceAll`, `exec` and `new RegExp` in `src/`. Its exception list holds only existing lines; never add to it.
+2. **Fix the abstraction, not the symptom.** If a change only works through a workaround (text patching, reaching into private fields, duplicating a code path with small edits, special-casing one model or size by name), stop and change the owning abstraction. If that is too large for the task, report it instead of landing the workaround.
+3. **Normalize at the boundary.** Public options, deprecated aliases and defaults resolve in one function at the API boundary into one internal type. Internal code reads only the normalized form and never checks for deprecated names.
+4. **One definition per policy.** Budgets, limits, alignments, thresholds and kernel tables are defined once and imported. Do not copy a number or a rule into a second place.
+5. **Keep units small.** New files stay at or under 800 lines; files above that may shrink but not grow (caps in the test). Split a function that mixes concerns (validation, planning, execution, scheduling, settlement) into separate functions or modules before adding to it. Prefer one module per concern over one module per feature path.
+6. **Test through public APIs or injected seams.** New tests do not assign private (`_`-prefixed) fields. Add a small internal seam, such as an injected executor or factory, when a test needs control. The test caps the existing count; lower the cap as tests migrate.
+7. **Lower ratchets in the same change.** When a change removes an exception, shrinks a capped file or removes private-field assignments, lower the matching entry in `tests/codeRules.test.mjs`.
+
 ## Documentation rules
 
 - Update the document that owns the changed API; the ownership table is in [docs/development.md#documentation-map](docs/development.md#documentation-map). When you add, rename or re-scope a doc, update the index in [llms.txt](llms.txt) too.
@@ -65,4 +77,5 @@ Use `npm run test:fast -- <related test files>` during iteration; it builds only
 - [ ] Run native unit tests once for shared implementation, native Rust or native build dependency changes. Rust-only changes need no npm checks.
 - [ ] Build affected examples, ABI consumers or packages only when those surfaces change; ordinary runtime edits need no release package or publication dry run.
 - [ ] Docs reflect changed usage; changelog entries follow rule 7.
+- [ ] The change follows the [code structure rules](#code-structure-rules): no text patching of generated code, no new workaround paths, and ratchets in `tests/codeRules.test.mjs` lowered where the change allows.
 - [ ] Your summary says what was and was not verified on a GPU.
