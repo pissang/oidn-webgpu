@@ -1,3 +1,5 @@
+import { inputAccess, inputRow, outputRow, rowParams, type KernelLayout } from './kernels/layout.js';
+
 export type FinalRgbPrecision = 'fp16' | 'fp32';
 export type FinalRgbActivation = 'relu' | 'identity';
 
@@ -67,7 +69,8 @@ export function createFinalRgbShader(
   precision: FinalRgbPrecision,
   activation: FinalRgbActivation,
   inputBlocks: number,
-  cacheWeights = false
+  cacheWeights = false,
+  layout?: KernelLayout
 ) {
   if (!Number.isInteger(inputBlocks) || inputBlocks < 1) {
     throw new Error(`Final RGB shader requires positive input blocks, got ${inputBlocks}`);
@@ -84,9 +87,11 @@ export function createFinalRgbShader(
     'inputTile[patchBase + inputBlock]',
     cacheWeights ? 'weightTile' : 'weights'
   );
+  const rows = layout?.rows !== undefined;
+  const gidY = rows ? '(gid.y + params.firstRow)' : 'gid.y';
 
   return /* wgsl */ `${shaderPreamble(precision)}
-struct Params {
+struct Params {${rowParams(layout)}
   inputWidth: u32,
   inputHeight: u32,
   outputWidth: u32,
@@ -95,7 +100,7 @@ struct Params {
   outputBlocks: u32,
 }
 
-@group(0) @binding(0) var<storage, read> inputData: array<${inputType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${inputType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${inputType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${outputType}>;
@@ -123,14 +128,14 @@ fn main(
     let tileX = tilePixel % ${PATCH_SIZE}u;
     let tileY = tilePixel / ${PATCH_SIZE}u;
     let inputX = i32(workgroupId.x * ${WORKGROUP_SIZE}u + tileX) - 1;
-    let inputY = i32(workgroupId.y * ${WORKGROUP_SIZE}u + tileY) - 1;
+    let inputY = i32(workgroupId.y * ${WORKGROUP_SIZE}u + tileY${rows ? ' + params.firstRow' : ''}) - 1;
     var value = ${inputType}(0.0);
     if (
       inputX >= 0 && inputX < i32(params.inputWidth) &&
       inputY >= 0 && inputY < i32(params.inputHeight)
     ) {
       let inputIndex =
-        (u32(inputY) * params.inputWidth + u32(inputX)) *
+        (${inputRow(layout, 'u32(inputY)')} * params.inputWidth + u32(inputX)) *
         ${inputBlocks}u + inputBlock;
       value = inputData[inputIndex];
     }
@@ -150,7 +155,7 @@ ${cacheWeights ? `  for (
 
   let outputInBounds =
     gid.x < params.outputWidth &&
-    gid.y < params.outputHeight &&
+    ${gidY} < params.${rows ? 'endRow' : 'outputHeight'} &&
     gid.z < params.outputBlocks;
   if (!outputInBounds) {
     return;
@@ -158,7 +163,7 @@ ${cacheWeights ? `  for (
 
   var acc = bias[gid.z];
   for (var ky = 0u; ky < 3u; ky++) {
-    let inputY = i32(gid.y) + i32(ky) - 1;
+    let inputY = i32(${gidY}) + i32(ky) - 1;
     if (inputY < 0 || inputY >= i32(params.inputHeight)) {
       continue;
     }
@@ -179,7 +184,7 @@ ${cacheWeights ? `  for (
   }
 
   let outputIndex =
-    (gid.y * params.outputWidth + gid.x) * ${1}u + gid.z;
+    (${outputRow(layout, gidY)} * params.outputWidth + gid.x) * ${1}u + gid.z;
   outputData[outputIndex] = ${stored};
 }
 `;

@@ -28,6 +28,15 @@ import type {
 } from './modelSpec';
 import { HostTensor } from './tza.js';
 import {
+  inputAccess,
+  inputRow,
+  layoutKey,
+  outputRow,
+  rowParams,
+  type KernelLayout,
+  type RowTile
+} from './kernels/layout.js';
+import {
   OIDNResourceTracker,
   type OIDNResourceSnapshot
 } from './resourceTracker.js';
@@ -137,6 +146,8 @@ export interface NativePipelineSpec {
   kernel?: NativeUNetKernel;
   /** Quad workgroup geometry for the spatial kernel variants that use it. */
   quad?: boolean;
+  /** Dispatch geometry of a row kernel, set when the spec has a row layout. */
+  rowTile?: RowTile;
 }
 
 interface ActivationSlot {
@@ -701,7 +712,8 @@ function createConvShader(
   outputPrecision: NativeUNetPrecision,
   activation: Conv2DNodeSpec['activation'],
   inputBlocks: number,
-  outputBlocks: number
+  outputBlocks: number,
+  layout?: KernelLayout
 ) {
   const inputType = storageVecType(precision);
   const weightType = storageVecType(precision);
@@ -721,7 +733,7 @@ struct Params {
   outputBlocks: u32,
 }
 
-@group(0) @binding(0) var<storage, read> inputData: array<${inputType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${inputType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${weightType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${outputType}>;
@@ -761,7 +773,8 @@ function createSubgroupConvShader(
   outputPrecision: NativeUNetPrecision,
   activation: Conv2DNodeSpec['activation'],
   inputBlocks: number,
-  outputBlocks: number
+  outputBlocks: number,
+  layout?: KernelLayout
 ) {
   const inputType = storageVecType(precision);
   const weightType = storageVecType(precision);
@@ -780,7 +793,7 @@ struct Params {
   inputBlocks: u32,
   outputBlocks: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<${inputType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${inputType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${weightType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${outputType}>;
@@ -830,7 +843,8 @@ function createSpatialConvShader(
   outputPrecision: NativeUNetPrecision,
   activation: Conv2DNodeSpec['activation'],
   inputBlocks: number,
-  outputBlocks: number
+  outputBlocks: number,
+  layout?: KernelLayout
 ) {
   const inputType = storageVecType(precision);
   const outputType = storageVecType(outputPrecision);
@@ -852,7 +866,7 @@ struct Params {
   inputBlocks: u32,
   outputBlocks: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<${inputType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${inputType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${inputType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${outputType}>;
@@ -932,7 +946,7 @@ fn main(
  * Four neighboring pixels reuse each output-major weight load. Keep the
  * FP16 dot partials and FP32 folds used by GEMM (eight input blocks per fold).
  */
-function createQuadConvShader(inputBlocks: number, pool: boolean, tileHeight: number) {
+function createQuadConvShader(inputBlocks: number, pool: boolean, tileHeight: number, layout?: KernelLayout) {
   const outputBlocks = QUAD_OUTPUT_BLOCKS;
   const outputPairs = QUAD_OUTPUT_PAIRS;
   const workgroupThreads = QUAD_TILE_WIDTH * tileHeight / 4 * outputPairs;
@@ -966,11 +980,16 @@ function createQuadConvShader(inputBlocks: number, pool: boolean, tileHeight: nu
   const folds = blocks.flatMap((block) => quads.map((quad) =>
     `acc${block}${quad} += vec4f(partial${block}${quad});`
   )).join('\n      ');
+  const rows = layout?.rows !== undefined;
+  const inBounds = (position: string) => rows
+    ? `${position}.y >= params.firstRow && ${position}.y < params.endRow`
+    : `${position}.y < params.outputHeight`;
+  const tileOrigin = rows ? ` + vec2u(0u, ${pool ? 'params.firstRow * 2u' : '(params.firstRow & ~1u)'})` : '';
   const stores = pool
     ? /* wgsl */ `
   let position = origin / 2u;
-  if (position.x < params.outputWidth && position.y < params.outputHeight) {
-    let index = (position.y * params.outputWidth + position.x) * ${outputBlocks}u + outputBlock;
+  if (position.x < params.outputWidth && ${inBounds('position')}) {
+    let index = (${outputRow(layout, 'position.y')} * params.outputWidth + position.x) * ${outputBlocks}u + outputBlock;
     let right = origin.x + 1u < params.inputWidth;
     let bottom = origin.y + 1u < params.inputHeight;
     ${blocks.map((b) => `outputData[index + ${b}u] = vec4<f16>(max(max(max(acc${b}0, vec4f(0.0)),
@@ -979,19 +998,19 @@ function createQuadConvShader(inputBlocks: number, pool: boolean, tileHeight: nu
   }`
     : quads.map((quad) => /* wgsl */ `
   let position${quad} = origin + vec2u(${quad % 2}u, ${Math.floor(quad / 2)}u);
-  if (position${quad}.x < params.outputWidth && position${quad}.y < params.outputHeight) {
-    let index = (position${quad}.y * params.outputWidth + position${quad}.x) * ${outputBlocks}u + outputBlock;
+  if (position${quad}.x < params.outputWidth && ${inBounds(`position${quad}`)}) {
+    let index = (${outputRow(layout, `position${quad}.y`)} * params.outputWidth + position${quad}.x) * ${outputBlocks}u + outputBlock;
     ${blocks.map((b) => `outputData[index + ${b}u] = vec4<f16>(max(acc${b}${quad}, vec4f(0.0)));`).join('\n    ')}
   }`).join('');
 
   return /* wgsl */ `enable f16;
-struct Params {
+struct Params {${rowParams(layout)}
   inputWidth: u32,
   inputHeight: u32,
   outputWidth: u32,
   outputHeight: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<vec4<f16>>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<vec4<f16>>;
 @group(0) @binding(1) var<storage, read> weights: array<vec4<f16>>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<vec4<f16>>;
@@ -1005,7 +1024,7 @@ fn main(
   @builtin(local_invocation_index) localIndex: u32,
   @builtin(workgroup_id) groupId: vec3u,
 ) {
-  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${tileHeight}u);
+  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${tileHeight}u)${tileOrigin};
   let localOrigin = localId.xy * 2u;
   let origin = tile + localOrigin;
   let outputBlock = localId.z * 2u;
@@ -1016,7 +1035,7 @@ fn main(
     let xy = vec2i(tile + vec2u(pixel % ${QUAD_PATCH_WIDTH}u, pixel / ${QUAD_PATCH_WIDTH}u)) - vec2i(1);
     var value = vec4<f16>(0.0h);
     if (all(xy >= vec2i(0)) && xy.x < i32(params.inputWidth) && xy.y < i32(params.inputHeight)) {
-      let offset = (u32(xy.y) * params.inputWidth + u32(xy.x)) * ${inputBlocks}u;
+      let offset = (${inputRow(layout, 'u32(xy.y)')} * params.inputWidth + u32(xy.x)) * ${inputBlocks}u;
       value = inputData[offset + channel];
     }
     halo[pixel * ${patchStride}u + channel] = value;
@@ -1041,7 +1060,7 @@ fn main(
 }
 
 /** Stages the quarter-resolution source and the full-resolution skip separately. */
-function createQuadDecoderShader(skipBlocks: number, upBlocks: number) {
+function createQuadDecoderShader(skipBlocks: number, upBlocks: number, layout?: KernelLayout) {
   const outputBlocks = QUAD_OUTPUT_BLOCKS;
   const upWidth = QUAD_TILE_WIDTH / 2 + 2;
   const upHeight = QUAD_TILE_HEIGHT / 2 + 2;
@@ -1067,7 +1086,7 @@ function createQuadDecoderShader(skipBlocks: number, upBlocks: number) {
         let xy = vec2i(tile${up ? ' / 2u' : ''} + vec2u(pixel % ${width}u, pixel / ${width}u)) - vec2i(1);
         var v = vec4<f16>(0.0h);
         if (all(xy >= vec2i(0)) && xy.x < i32(params.${input}Width) && xy.y < i32(params.${input}Height)) {
-          v = ${input}Input[(u32(xy.y) * params.${input}Width + u32(xy.x)) * ${blocks}u + block];
+          v = ${input}Input[(${inputRow(layout, 'u32(xy.y)', up ? 0 : 1)} * params.${input}Width + u32(xy.x)) * ${blocks}u + block];
         }
         ${out}[pixel * ${stride}u + block] = v;
       }`;
@@ -1108,19 +1127,20 @@ function createQuadDecoderShader(skipBlocks: number, upBlocks: number) {
         ${blocks.flatMap((b) => phases.map((p) => `acc${b}${p} += vec4f(partial${b}${p});`)).join('\n        ')}
       }`;
   };
+  const rows = layout?.rows !== undefined;
   const stores = phases.map((p) => `
     let p${p} = xy + vec2u(${p % 2}u, ${Math.floor(p / 2)}u);
-    if (p${p}.x < params.outputWidth && p${p}.y < params.outputHeight) {
-      let dst = (p${p}.y * params.outputWidth + p${p}.x) * ${outputBlocks}u + outputBlock;
+    if (p${p}.x < params.outputWidth && ${rows ? `p${p}.y >= params.firstRow && p${p}.y < params.endRow` : `p${p}.y < params.outputHeight`}) {
+      let dst = (${outputRow(layout, `p${p}.y`)} * params.outputWidth + p${p}.x) * ${outputBlocks}u + outputBlock;
       ${blocks.map((b) => `outData[dst + ${b}u] = vec4<f16>(max(acc${b}${p}, vec4f(0.0)));`).join('\n      ')}
     }`).join('');
   return /* wgsl */ `enable f16;
-struct Params {
+struct Params {${rowParams(layout)}
   outputWidth: u32, outputHeight: u32, outputBlocks: u32, inputBlocks: u32,
   upWidth: u32, upHeight: u32, skipWidth: u32, skipHeight: u32,
 }
-@group(0) @binding(0) var<storage, read> upInput: array<vec4<f16>>;
-@group(0) @binding(1) var<storage, read> skipInput: array<vec4<f16>>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> upInput: array<vec4<f16>>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> skipInput: array<vec4<f16>>;
 @group(0) @binding(2) var<storage, read> weights: array<vec4<f16>>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> outData: array<vec4<f16>>;
@@ -1130,7 +1150,7 @@ var<workgroup> skipHalo: array<vec4<f16>, ${skipWidth * skipHeight * skipStride}
 @compute @workgroup_size(${QUAD_TILE_WIDTH / 2}, ${QUAD_TILE_HEIGHT / 2}, ${outputBlocks / 2})
 fn main(@builtin(local_invocation_id) localId: vec3u, @builtin(local_invocation_index) localIndex: u32,
         @builtin(workgroup_id) groupId: vec3u) {
-  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${QUAD_TILE_HEIGHT}u);
+  let tile = groupId.xy * vec2u(${QUAD_TILE_WIDTH}u, ${QUAD_TILE_HEIGHT}u)${rows ? ' + vec2u(0u, (params.firstRow & ~1u))' : ''};
   let xy = tile + localId.xy * 2u;
   let outputBlock = 2u * localId.z;
   ${load(true)}
@@ -1144,7 +1164,7 @@ fn main(@builtin(local_invocation_id) localId: vec3u, @builtin(local_invocation_
 }
 
 /** Precompute spatial predicates once, then advance the original flattened K order. */
-function tiledAddressCacheCode(inputBlocks: number, decoder: boolean, gemm: Readonly<Required<NativeUNetGemmOptions>>, sources?: { blocks: readonly number[]; upsampled: 0 | 1 }) {
+function tiledAddressCacheCode(inputBlocks: number, decoder: boolean, gemm: Readonly<Required<NativeUNetGemmOptions>>, sources?: { blocks: readonly number[]; upsampled: 0 | 1 }, firstSpatial = '') {
   const { workgroupX, workgroupY, tileM, tileKBlocks } = gemmTile(gemm);
   const width = decoder ? 'params.outputWidth' : 'params.inputWidth';
   const height = decoder ? 'params.outputHeight' : 'params.inputHeight';
@@ -1164,7 +1184,7 @@ function tiledAddressCacheCode(inputBlocks: number, decoder: boolean, gemm: Read
   var cachedMask: array<u32, ${loads}>;
   for (var load = 0u; load < ${loads}u; load++) {
     let loadIndex = localLinear + load * ${workgroupX * workgroupY}u;
-    let spatial = workgroupId.x * ${tileM}u + loadIndex / ${tileKBlocks}u;
+    let spatial = workgroupId.x * ${tileM}u + ${firstSpatial}loadIndex / ${tileKBlocks}u;
     let x = spatial % params.outputWidth;
     let y = spatial / params.outputWidth;
     ${baseOffset ? baseAssignments : `cachedX[load] = x;
@@ -1227,7 +1247,8 @@ function createTiledConvShader(
   activation: Conv2DNodeSpec['activation'],
   inputBlocks: number,
   outputBlocks: number,
-  gemm: Readonly<Required<NativeUNetGemmOptions>>
+  gemm: Readonly<Required<NativeUNetGemmOptions>>,
+  layout?: KernelLayout
 ) {
   const { workgroupX, workgroupY, rowsPerThread, tileM, tileNBlocks, tileKBlocks } = gemmTile(gemm);
   const { addressMode, weightLayout } = gemm;
@@ -1246,8 +1267,17 @@ function createTiledConvShader(
   const inputTileValues = tileM * tileKBlocks;
   const weightTileValues =
     tileKBlocks * tileNBlocks * 4;
+  const rows = layout?.rows;
+  if (rows && addressMode !== 'incremental') {
+    throw new Error(`Row kernels need incremental GEMM addressing, got ${addressMode}`);
+  }
+  // Row kernels offset the flattened spatial index to the first row.
+  const firstSpatial = rows ? 'params.firstRow * params.outputWidth + ' : '';
+  const outputIndex = rows && rows.output !== 'image'
+    ? `(${outputRow(layout, 'spatialIndex / params.outputWidth')} * params.outputWidth + spatialIndex % params.outputWidth)`
+    : 'spatialIndex';
   return /* wgsl */ `${shaderPreamble(precision)}
-struct Params {
+struct Params {${rowParams(layout)}
   inputWidth: u32,
   inputHeight: u32,
   outputWidth: u32,
@@ -1255,7 +1285,7 @@ struct Params {
   inputBlocks: u32,
   outputBlocks: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<${inputStorageType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${inputStorageType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${weightStorageType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${outputType}>;
@@ -1270,11 +1300,11 @@ fn main(
   @builtin(workgroup_id) workgroupId: vec3<u32>
 ) {
   let spatialBase =
-    workgroupId.x * ${tileM}u +
+    workgroupId.x * ${tileM}u +${rows ? ' params.firstRow * params.outputWidth +' : ''}
     localId.y * ${rowsPerThread}u;
   let outputBlock =
     workgroupId.y * ${tileNBlocks}u + localId.x;
-  let spatialCount = params.outputWidth * params.outputHeight;
+  let spatialCount = params.outputWidth * params.${rows ? 'endRow' : 'outputHeight'};
   var acc: array<vec4<f32>, ${rowsPerThread}>;
   if (outputBlock < ${outputBlocks}u) {
     for (var row = 0u; row < ${rowsPerThread}u; row++) {
@@ -1284,12 +1314,12 @@ fn main(
 
   let localLinear =
     localId.y * ${workgroupX}u + localId.x;
-  ${addressMode !== 'analytic' ? tiledAddressCacheCode(inputBlocks, false, gemm) : ''}
+  ${addressMode !== 'analytic' ? tiledAddressCacheCode(inputBlocks, false, gemm, undefined, firstSpatial) : ''}
   let totalK = ${inputBlocks * 9}u;
   for (var kBase = 0u; kBase < totalK; kBase += ${tileKBlocks}u) {
     ${addressMode !== 'analytic' ? tiledIncrementalInputCode(inputType, `
         ${addressMode === 'base-offset' ? `let offset = (i32(kernelY) - 1) * i32(params.inputWidth) + i32(kernelX) - 1;
-        let inputIndex = cachedBase0[load] + u32(offset * ${inputBlocks}) + inputBlock;` : `let inputIndex = (u32(inputY) * params.inputWidth + u32(inputX)) *
+        let inputIndex = cachedBase0[load] + u32(offset * ${inputBlocks}) + inputBlock;` : `let inputIndex = (${inputRow(layout, 'u32(inputY)')} * params.inputWidth + u32(inputX)) *
           ${inputBlocks}u + inputBlock;`}
         value = ${gemmLoadExpression('inputData[inputIndex]', packedInput)};
     `, gemm) : /* wgsl */ `
@@ -1369,7 +1399,7 @@ fn main(
     for (var row = 0u; row < ${rowsPerThread}u; row++) {
       let spatialIndex = spatialBase + row;
       if (spatialIndex < spatialCount) {
-        let outputIndex = spatialIndex * ${outputBlocks}u + outputBlock;
+        let outputIndex = ${outputIndex} * ${outputBlocks}u + outputBlock;
         outputData[outputIndex] = ${stored.replaceAll('acc', 'acc[row]')};
       }
     }
@@ -1382,7 +1412,8 @@ function createFusedConvPoolShader(
   precision: NativeUNetPrecision,
   activation: Conv2DNodeSpec['activation'],
   inputBlocks: number,
-  outputBlocks: number
+  outputBlocks: number,
+  layout?: KernelLayout
 ) {
   const valueType = storageVecType(precision);
   const activated = activationExpression('acc', activation);
@@ -1395,7 +1426,7 @@ struct Params {
   inputBlocks: u32,
   outputBlocks: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${valueType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${valueType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${valueType}>;
@@ -1442,18 +1473,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 function createMaxPoolShader(
   precision: NativeUNetPrecision,
   outputBlocks: number,
-  coalesced: boolean
+  coalesced: boolean,
+  layout?: KernelLayout
 ) {
   const valueType = storageVecType(precision);
+  const rows = layout?.rows !== undefined;
+  const gidY = rows ? '(gid.y + params.firstRow)' : 'gid.y';
   return /* wgsl */ `${shaderPreamble(precision)}
-struct Params {
+struct Params {${rowParams(layout)}
   inputWidth: u32,
   inputHeight: u32,
   outputWidth: u32,
   outputHeight: u32,
   outputBlocks: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${valueType}>;
 @group(0) @binding(1) var<storage, read_write> outputData: array<${valueType}>;
 @group(0) @binding(2) var<uniform> params: Params;
 
@@ -1467,25 +1501,25 @@ fn main(
   let outputX = gid.x;`}
   if (
     outputX >= params.outputWidth ||
-    gid.y >= params.outputHeight ||
+    ${gidY} >= params.${rows ? 'endRow' : 'outputHeight'} ||
     outputBlock >= ${outputBlocks}u
   ) {
     return;
   }
   var pooled = vec4<f32>(-3.402823466e+38);
   for (var py = 0u; py < 2u; py++) {
-    let inputY = gid.y * 2u + py;
+    let inputY = ${gidY} * 2u + py;
     if (inputY >= params.inputHeight) { continue; }
     for (var px = 0u; px < 2u; px++) {
       let inputX = outputX * 2u + px;
       if (inputX >= params.inputWidth) { continue; }
       let inputIndex =
-        (inputY * params.inputWidth + inputX) * ${outputBlocks}u + outputBlock;
+        (${inputRow(layout, 'inputY')} * params.inputWidth + inputX) * ${outputBlocks}u + outputBlock;
       pooled = max(pooled, vec4<f32>(inputData[inputIndex]));
     }
   }
   let outputIndex =
-    (gid.y * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock;
+    (${outputRow(layout, gidY)} * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock;
   outputData[outputIndex] = ${storeExpression('pooled', precision)};
 }
 `;
@@ -1498,7 +1532,8 @@ function createTiledDecoderShader(
   sourceBlocks: readonly number[],
   upsampledSource: 0 | 1,
   outputBlocks: number,
-  gemm: Readonly<Required<NativeUNetGemmOptions>>
+  gemm: Readonly<Required<NativeUNetGemmOptions>>,
+  layout?: KernelLayout
 ) {
   const { workgroupX, workgroupY, rowsPerThread, tileM, tileNBlocks, tileKBlocks } = gemmTile(gemm);
   const { addressMode, weightLayout } = gemm;
@@ -1552,8 +1587,8 @@ struct Params {
   source1Width: u32,
   source1Height: u32,
 }
-@group(0) @binding(0) var<storage, read> input0: array<${inputStorageType}>;
-@group(0) @binding(1) var<storage, read> input1: array<${inputStorageType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> input0: array<${inputStorageType}>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> input1: array<${inputStorageType}>;
 @group(0) @binding(2) var<storage, read> weights: array<${weightStorageType}>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${outputType}>;
@@ -1697,7 +1732,8 @@ function createTiledSubpixelDecoderShader(
   sourceBlocks: readonly number[],
   upsampledSource: 0 | 1,
   outputBlocks: number,
-  gemm: Readonly<Required<NativeUNetGemmOptions>>
+  gemm: Readonly<Required<NativeUNetGemmOptions>>,
+  layout?: KernelLayout
 ) {
   const tile = gemmTile(gemm);
   const { workgroupX, workgroupY, rowsPerThread, tileM, tileNBlocks, tileKBlocks } = tile;
@@ -1709,6 +1745,21 @@ function createTiledSubpixelDecoderShader(
   const upBlocks = sourceBlocks[upsampledSource];
   const skipSource = (1 - upsampledSource) as 0 | 1;
   const skipBlocks = sourceBlocks[skipSource];
+  const rows = layout?.rows;
+  // Row kernels start at the phase row of the first output row.
+  const firstSpatial = rows ? ' (params.firstRow / 2u) * phaseWidth +' : '';
+  // Windowed and ring inputs remap the flattened source pixel to its storage row.
+  const remapped = (source: 0 | 1) => rows !== undefined && rows.inputs[source] !== 'image';
+  let inputPixel = '';
+  for (const source of [0, 1] as const) {
+    if (!remapped(source)) continue;
+    inputPixel += `
+fn inputPixel${source}(globalPixel: u32) -> u32 {
+  let w = params.source${source}Width;
+  return ${inputRow(layout, 'globalPixel / w', source)} * w + globalPixel % w;
+}
+`;
+  }
   const reduction = (source: 0 | 1, upsampled: boolean) => {
     const blocks = sourceBlocks[source];
     const taps = upsampled ? 4 : 9;
@@ -1728,7 +1779,7 @@ function createTiledSubpixelDecoderShader(
       var value = ${valueType}(0.0);
       if (tap < ${taps}u && (mask${source}[load] & (1u << tap)) != 0u) {
         let offset = ${offset};
-        let index = u32(base${source}[load] + offset) * ${blocks}u + channel;
+        let index = ${remapped(source) ? `inputPixel${source}(u32(base${source}[load] + offset))` : `u32(base${source}[load] + offset)`} * ${blocks}u + channel;
         value = ${gemmLoadExpression(`input${source}[index]`, packedInput)};
       }
       inputTile[${gemmSharedInputIndex('i', gemm)}] = value;
@@ -1768,12 +1819,12 @@ function createTiledSubpixelDecoderShader(
     mask${source}[load] = bits${source};`;
   };
   return /* wgsl */ `${shaderPreamble(precision)}
-struct Params {
+struct Params {${rowParams(layout)}
   outputWidth: u32, outputHeight: u32, outputBlocks: u32, inputBlocks: u32,
   source0Width: u32, source0Height: u32, source1Width: u32, source1Height: u32,
 }
-@group(0) @binding(0) var<storage, read> input0: array<${packedInput ? 'vec2<u32>' : valueType}>;
-@group(0) @binding(1) var<storage, read> input1: array<${packedInput ? 'vec2<u32>' : valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> input0: array<${packedInput ? 'vec2<u32>' : valueType}>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> input1: array<${packedInput ? 'vec2<u32>' : valueType}>;
 @group(0) @binding(2) var<storage, read> weights: array<${packedWeights ? 'vec2<u32>' : valueType}>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${storageVecType(outputPrecision)}>;
@@ -1798,10 +1849,10 @@ fn main(@builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id)
   var mask0: array<u32, ${loads}>;
   var mask1: array<u32, ${loads}>;
   for (var load = 0u; load < ${loads}u; load++) {
-    let spatial = workgroupId.x * ${tileM}u + (localLinear + load * ${threads}u) / ${tileKBlocks}u;
+    let spatial = workgroupId.x * ${tileM}u +${firstSpatial} (localLinear + load * ${threads}u) / ${tileKBlocks}u;
     let x = spatial % phaseWidth;
     let y = spatial / phaseWidth;
-    let valid = x * 2u + phaseX < params.outputWidth && y * 2u + phaseY < params.outputHeight;
+    let valid = x * 2u + phaseX < params.outputWidth && y * 2u + phaseY < params.${rows ? 'endRow' : 'outputHeight'};
     ${cache(upsampledSource, true)}
     ${cache(skipSource, false)}
   }
@@ -1809,16 +1860,16 @@ fn main(@builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id)
   ${reduction(skipSource, false)}
   if (outputBlock < ${outputBlocks}u) {
     for (var row = 0u; row < ${rowsPerThread}u; row++) {
-      let spatial = workgroupId.x * ${tileM}u + localId.y * ${rowsPerThread}u + row;
+      let spatial = workgroupId.x * ${tileM}u +${firstSpatial} localId.y * ${rowsPerThread}u + row;
       let x = (spatial % phaseWidth) * 2u + phaseX;
       let y = (spatial / phaseWidth) * 2u + phaseY;
-      if (x < params.outputWidth && y < params.outputHeight) {
-        outputData[(y * params.outputWidth + x) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc[row]', activation), outputPrecision)};
+      if (x < params.outputWidth && ${rows ? 'y >= params.firstRow && y < params.endRow' : 'y < params.outputHeight'}) {
+        outputData[(${outputRow(layout, 'y')} * params.outputWidth + x) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc[row]', activation), outputPrecision)};
       }
     }
   }
 }
-`;
+${inputPixel}`;
 }
 
 function createFusedDecoderShader(
@@ -1827,7 +1878,8 @@ function createFusedDecoderShader(
   activation: Conv2DNodeSpec['activation'],
   sourceBlocks: readonly number[],
   upsampledSource: 0 | 1,
-  outputBlocks: number
+  outputBlocks: number,
+  layout?: KernelLayout
 ) {
   const valueType = storageVecType(precision);
   const outputType = storageVecType(outputPrecision);
@@ -1865,8 +1917,8 @@ struct Params {
   source1Width: u32,
   source1Height: u32,
 }
-@group(0) @binding(0) var<storage, read> input0: array<${valueType}>;
-@group(0) @binding(1) var<storage, read> input1: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> input0: array<${valueType}>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> input1: array<${valueType}>;
 @group(0) @binding(2) var<storage, read> weights: array<${valueType}>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${outputType}>;
@@ -1900,7 +1952,8 @@ function createSpatialDecoderShader(
   activation: Conv2DNodeSpec['activation'],
   sourceBlocks: readonly number[],
   upsampledSource: 0 | 1,
-  outputBlocks: number
+  outputBlocks: number,
+  layout?: KernelLayout
 ) {
   const valueType = storageVecType(precision);
   const outputType = storageVecType(outputPrecision);
@@ -1937,8 +1990,8 @@ struct Params {
   source1Width: u32,
   source1Height: u32,
 }
-@group(0) @binding(0) var<storage, read> input0: array<${valueType}>;
-@group(0) @binding(1) var<storage, read> input1: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> input0: array<${valueType}>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> input1: array<${valueType}>;
 @group(0) @binding(2) var<storage, read> weights: array<${valueType}>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${outputType}>;
@@ -2311,7 +2364,8 @@ function createSubgroupMatrixConvShader(
   outputFragments: number,
   doubleBuffer: boolean,
   decoder?: { sourceBlocks: readonly number[]; upsampledSource: 0 | 1 },
-  pool = false
+  pool = false,
+  layout?: KernelLayout
 ) {
   const size = config.size;
   const component = config.componentType;
@@ -2439,8 +2493,8 @@ function createSubgroupMatrixConvShader(
   source1Width: u32,
   source1Height: u32,
 }
-@group(0) @binding(0) var<storage, read> input0: array<${valueType}>;
-@group(0) @binding(1) var<storage, read> input1: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> input0: array<${valueType}>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> input1: array<${valueType}>;
 @group(0) @binding(2) var<storage, read> weights: array<${valueType}>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${outputType}>;
@@ -2453,7 +2507,7 @@ function createSubgroupMatrixConvShader(
   inputBlocks: u32,
   outputBlocks: u32,
 }
-@group(0) @binding(0) var<storage, read> inputData: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> inputData: array<${valueType}>;
 @group(0) @binding(1) var<storage, read> weights: array<${valueType}>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> outputData: array<${outputType}>;
@@ -2619,7 +2673,8 @@ function createSubgroupMatrixSubpixelShader(
   outputFragments: number,
   sourceBlocks: readonly number[],
   upsampledSource: 0 | 1,
-  doubleBuffer: boolean
+  doubleBuffer: boolean,
+  layout?: KernelLayout
 ) {
   const size = config.size;
   const buffers = doubleBuffer ? 2 : 1;
@@ -2764,8 +2819,8 @@ struct Params {
   source1Width: u32,
   source1Height: u32,
 }
-@group(0) @binding(0) var<storage, read> input0: array<${valueType}>;
-@group(0) @binding(1) var<storage, read> input1: array<${valueType}>;
+@group(0) @binding(0) var<storage, ${inputAccess(layout)}> input0: array<${valueType}>;
+@group(0) @binding(1) var<storage, ${inputAccess(layout)}> input1: array<${valueType}>;
 @group(0) @binding(2) var<storage, read> weights: array<${valueType}>;
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${outputType}>;
@@ -3096,11 +3151,28 @@ export class NativeUNetCore {
 
 
 
+  /**
+   * The kernel of a node. A layout selects arena bindings or row-strip
+   * addressing; kernels without row support throw for a row layout.
+   */
   protected _nodePipelineSpec(
     node: ExecutableModelNode,
     isFinal: boolean,
-    fragments = this.subgroupMatrixOutputFragments
+    fragments = this.subgroupMatrixOutputFragments,
+    layout?: KernelLayout
   ): NativePipelineSpec {
+    const spec = this._nodeKernelSpec(node, isFinal, fragments, layout);
+    if (layout?.rows && !spec.rowTile) throw new Error(`Unsupported layered kernel ${spec.key}`);
+    return layout ? { ...spec, key: layoutKey(layout) + spec.key } : spec;
+  }
+
+  private _nodeKernelSpec(
+    node: ExecutableModelNode,
+    isFinal: boolean,
+    fragments: number,
+    layout: KernelLayout | undefined
+  ): NativePipelineSpec {
+    const rows = layout?.rows !== undefined;
     if (node.op === 'conv2d') {
       const outputPrecision = isFinal ? 'fp32' : this.precision;
       const inputBlocks = blocksForChannels(
@@ -3130,10 +3202,11 @@ export class NativeUNetCore {
         return {
           key: `conv-final-rgb/${this.precision}/${node.activation}/in${inputBlocks}/weights-${cacheFinalWeights ? 'shared' : 'storage'}`,
           kernel: 'direct',
-          code: createFinalRgbShader(this.precision, node.activation, inputBlocks, cacheFinalWeights)
+          code: createFinalRgbShader(this.precision, node.activation, inputBlocks, cacheFinalWeights, layout),
+          rowTile: rows ? { kind: 'rgb', width: 8, height: 8 } : undefined
         };
       }
-      if (this._quadConvLayers.has(node.id)) return this._quadPipelineSpec(inputBlocks, false);
+      if (this._quadConvLayers.has(node.id)) return this._quadPipelineSpec(inputBlocks, false, layout);
       if (kernel === 'subgroup-matrix') {
         return this._subgroupMatrixSpec(
           `conv/${node.activation}/in${inputBlocks}/out${outputBlocks}`,
@@ -3141,7 +3214,10 @@ export class NativeUNetCore {
           node.activation,
           inputBlocks,
           outputBlocks,
-          fragments
+          fragments,
+          undefined,
+          false,
+          layout
         );
       }
       const key =
@@ -3162,7 +3238,8 @@ export class NativeUNetCore {
               node.activation,
               inputBlocks,
               outputBlocks,
-              gemm
+              gemm,
+              layout
             )
           : kernel === 'spatial'
             ? createSpatialConvShader(
@@ -3170,7 +3247,8 @@ export class NativeUNetCore {
                 outputPrecision,
                 node.activation,
                 inputBlocks,
-                outputBlocks
+                outputBlocks,
+                layout
               )
             : kernel === 'subgroup'
               ? createSubgroupConvShader(
@@ -3178,15 +3256,20 @@ export class NativeUNetCore {
                   outputPrecision,
                   node.activation,
                   inputBlocks,
-                  outputBlocks
+                  outputBlocks,
+                  layout
                 )
               : createConvShader(
                   this.precision,
                   outputPrecision,
                   node.activation,
                   inputBlocks,
-                  outputBlocks
-                )
+                  outputBlocks,
+                  layout
+                ),
+        rowTile: rows && kernel === 'implicit-gemm'
+          ? { kind: 'gemm', width: gemmTile(gemm).tileM, height: 1 }
+          : undefined
       };
     }
     if (node.op === 'maxPool2d') {
@@ -3198,7 +3281,8 @@ export class NativeUNetCore {
       return {
         key,
         kernel: 'direct',
-        code: createMaxPoolShader(this.precision, outputBlocks, coalesced)
+        code: createMaxPoolShader(this.precision, outputBlocks, coalesced, layout),
+        rowTile: rows ? { kind: 'pool', width: 8, height: 8 } : undefined
       };
     }
     if (node.op === 'fusedConvReluMaxPool2d') {
@@ -3208,11 +3292,11 @@ export class NativeUNetCore {
       const outputBlocks = blocksForChannels(
         this._model.convChannels.get(node.conv.id)!.outputChannels
       );
-      if (this._quadConvLayers.has(node.conv.id)) return this._quadPipelineSpec(inputBlocks, true);
+      if (this._quadConvLayers.has(node.conv.id)) return this._quadPipelineSpec(inputBlocks, true, layout);
       if (this._matrixPool()) {
         return this._subgroupMatrixSpec(
           `conv-pool/${node.conv.activation}/in${inputBlocks}/out${outputBlocks}`,
-          this.precision, node.conv.activation, inputBlocks, outputBlocks, fragments, undefined, true
+          this.precision, node.conv.activation, inputBlocks, outputBlocks, fragments, undefined, true, layout
         );
       }
       const key =
@@ -3225,7 +3309,8 @@ export class NativeUNetCore {
           this.precision,
           node.conv.activation,
           inputBlocks,
-          outputBlocks
+          outputBlocks,
+          layout
         )
       };
     }
@@ -3260,7 +3345,8 @@ export class NativeUNetCore {
           key: `decoder-spatial-quad/in${sourceBlocks.join('+')}`,
           kernel: 'spatial',
           quad: true,
-          code: createQuadDecoderShader(sourceBlocks[1], sourceBlocks[0])
+          code: createQuadDecoderShader(sourceBlocks[1], sourceBlocks[0], layout),
+          rowTile: rows ? { kind: 'quad-decoder', width: QUAD_TILE_WIDTH, height: QUAD_TILE_HEIGHT } : undefined
         };
       }
       if (kernel === 'subgroup-matrix' && this._subPixelDecoder(node)) {
@@ -3279,7 +3365,8 @@ export class NativeUNetCore {
             fragments,
             sourceBlocks,
             upsampledSource,
-            this.subgroupMatrixDoubleBuffer
+            this.subgroupMatrixDoubleBuffer,
+            layout
           )
         };
       }
@@ -3291,12 +3378,15 @@ export class NativeUNetCore {
           inputBlocks,
           outputBlocks,
           fragments,
-          { sourceBlocks, upsampledSource }
+          { sourceBlocks, upsampledSource },
+          false,
+          layout
         );
       }
       const gemm = this._gemmForOutput(outputBlocks);
+      const subPixel = kernel === 'implicit-gemm' && this._subPixelDecoder(node) !== undefined;
       const key =
-        `decoder-${kernel}${kernel === 'implicit-gemm' && this._subPixelDecoder(node) ? '-subpixel' : ''}/${this.precision}/${outputPrecision}/` +
+        `decoder-${kernel}${subPixel ? '-subpixel' : ''}/${this.precision}/${outputPrecision}/` +
         `${node.conv.activation}/` +
         `${sourceBlocks.join('+')}/out${outputBlocks}/up${upsampledSource}` +
         (kernel === 'implicit-gemm'
@@ -3307,14 +3397,15 @@ export class NativeUNetCore {
         key,
         kernel,
         code: kernel === 'implicit-gemm'
-          ? (this._subPixelDecoder(node) ? createTiledSubpixelDecoderShader : createTiledDecoderShader)(
+          ? (subPixel ? createTiledSubpixelDecoderShader : createTiledDecoderShader)(
               this.precision,
               outputPrecision,
               node.conv.activation,
               sourceBlocks,
               upsampledSource,
               outputBlocks,
-              gemm
+              gemm,
+              layout
             )
           : kernel === 'spatial'
             ? createSpatialDecoderShader(
@@ -3323,7 +3414,8 @@ export class NativeUNetCore {
                 node.conv.activation,
                 sourceBlocks,
                 upsampledSource,
-                outputBlocks
+                outputBlocks,
+                layout
               )
             : createFusedDecoderShader(
               this.precision,
@@ -3331,8 +3423,10 @@ export class NativeUNetCore {
               node.conv.activation,
               sourceBlocks,
               upsampledSource,
-              outputBlocks
-            )
+              outputBlocks,
+              layout
+            ),
+        rowTile: rows && subPixel ? { kind: 'subpixel', width: gemmTile(gemm).tileM, height: 1 } : undefined
       };
     }
     throw new Error(
@@ -3370,7 +3464,8 @@ export class NativeUNetCore {
     outputBlocks: number,
     fragments: number,
     decoder?: { sourceBlocks: readonly number[]; upsampledSource: 0 | 1 },
-    pool = false
+    pool = false,
+    layout?: KernelLayout
   ): NativePipelineSpec {
     const config = this.subgroupMatrix!;
     return {
@@ -3388,7 +3483,8 @@ export class NativeUNetCore {
         fragments,
         this.subgroupMatrixDoubleBuffer,
         decoder,
-        pool
+        pool,
+        layout
       )
     };
   }
@@ -3457,13 +3553,16 @@ export class NativeUNetCore {
       : QUAD_TILE_HEIGHT / 2;
   }
 
-  private _quadPipelineSpec(inputBlocks: number, pool: boolean): NativePipelineSpec {
+  private _quadPipelineSpec(inputBlocks: number, pool: boolean, layout?: KernelLayout): NativePipelineSpec {
     const tileHeight = this._quadTileHeight(inputBlocks);
     return {
       key: `conv-spatial-quad/in${inputBlocks}/${pool ? 'pool' : 'relu'}/h${tileHeight}`,
       kernel: 'spatial',
       quad: true,
-      code: createQuadConvShader(inputBlocks, pool, tileHeight)
+      code: createQuadConvShader(inputBlocks, pool, tileHeight, layout),
+      rowTile: layout?.rows
+        ? { kind: pool ? 'quad-pool' : 'quad', width: QUAD_TILE_WIDTH, height: tileHeight }
+        : undefined
     };
   }
 

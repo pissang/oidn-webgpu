@@ -3,6 +3,7 @@
   "src/gpuTypes.ts",
   "src/graphOptimizer.ts",
   "src/hdrTransfer.ts",
+  "src/kernels/layout.ts",
   "src/modelSpec.ts",
   "src/nativeUNetCore.ts",
   "src/resourceTracker.ts",

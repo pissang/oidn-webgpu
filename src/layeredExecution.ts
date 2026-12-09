@@ -2,7 +2,8 @@ import type { ExecutableModelNode, ModelValueShape } from './graphOptimizer.js';
 import { winogradDimensions, winogradGroups, type WinogradConvolution } from './fastWinograd.js';
 import { layeredWork, layerInputs, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
 import { LayeredPacing } from './layeredPacing.js';
-import { arenaKernel, createRowKernel, type RowKernel } from './layeredShaders.js';
+import { layoutKey, type KernelLayout } from './kernels/layout.js';
+import { ARENA_LAYOUT, rowGroups, rowLayout, spansEntireLayer } from './layeredShaders.js';
 import type { NativePipelineSpec, NativeUNetExecutionProfile } from './nativeUNetCore.js';
 import { createLayeredOutputShader, createPackedInputShader, type HDRTransfer } from './process.js';
 import type { OIDNResourceTracker } from './resourceTracker.js';
@@ -82,23 +83,6 @@ class LayeredProfile {
   }
 }
 
-function rowGroups(kernel: RowKernel, base: Dispatch, job: LayeredJob, shape: ModelValueShape): Dispatch {
-  const { start, end } = job.rows;
-  const height = end - start;
-  switch (kernel.kind) {
-    case 'gemm': return [Math.ceil(shape.width * height / kernel.width), base[1], base[2]];
-    case 'subpixel': {
-      const pairs = Math.ceil(end / 2) - Math.floor(start / 2);
-      return [Math.ceil(Math.ceil(shape.width / 2) * pairs / kernel.width), base[1], base[2]];
-    }
-    case 'quad-decoder':
-    case 'quad': return [base[0], Math.ceil((height + start % 2) / kernel.height), 1];
-    case 'quad-pool': return [base[0], Math.ceil(height * 2 / kernel.height), 1];
-    case 'pool':
-    case 'rgb': return [base[0], Math.ceil(height / 8), base[2]];
-  }
-}
-
 export class LayeredExecution {
   private readonly _jobs: { spec: JobSpec; pipeline: GPUComputePipeline; inputs: GPUBindGroupEntry[]; group?: GPUBindGroup }[];
   private readonly _arena: GPUBuffer;
@@ -114,13 +98,23 @@ export class LayeredExecution {
     height: number,
     hdr: boolean,
     transfer: HDRTransfer,
-    kernel: (node: ExecutableModelNode, shape: ModelValueShape) => NodePipeline
+    kernel: (node: ExecutableModelNode, shape: ModelValueShape) => NodePipeline,
+    layoutKernel: (node: ExecutableModelNode, layout: KernelLayout) => NativePipelineSpec
   ) {
     const sourceCount = plan.image.inputShape.channels / 3;
     const pack = { key: `rows/pack/${sourceCount}/${hdr}/${transfer}`, code: createPackedInputShader('fp16', sourceCount, hdr, transfer) };
     const output = { key: `rows/output/${hdr}/${transfer}`, code: createLayeredOutputShader(hdr, transfer) };
     const nodeCache = new Map<string, NodePipeline>();
-    const rowCache = new Map<string, RowKernel>();
+    const layoutCache = new Map<string, NativePipelineSpec>();
+    const layoutSpec = (node: ExecutableModelNode, base: NodePipeline, layout: KernelLayout) => {
+      const key = `${layoutKey(layout)}${base.spec.key}`;
+      let spec = layoutCache.get(key);
+      if (!spec) {
+        spec = layoutKernel(node, layout);
+        layoutCache.set(key, spec);
+      }
+      return spec;
+    };
     const specs: JobSpec[] = [];
     for (const job of plan.jobs) {
       const { rows: { start, end } } = job;
@@ -159,23 +153,12 @@ export class LayeredExecution {
         if (node.op !== 'maxPool2d' && !base.spec.quad) baseParams.push(blocks(first));
         if (!base.spec.quad) baseParams.push(blocks(outputShape));
       }
-      const spanEntireLayer = start === 0 && end === outputShape.height && job.inputs.every(({ origin, ring }) => !origin && !ring) &&
-        job.output!.origin === 0 && job.output!.ring === 0;
-      if (spanEntireLayer) {
-        specs.push({ job, pipeline: arenaKernel(base.spec), groups: base.dispatch, params: baseParams, node: base });
+      if (spansEntireLayer(job, outputShape.height)) {
+        specs.push({ job, pipeline: layoutSpec(node, base, ARENA_LAYOUT), groups: base.dispatch, params: baseParams, node: base });
         continue;
       }
-      const mode = ({ origin, ring }: { origin: number; ring: number }) => ring ? 'ring' : origin ? 'window' : 'image';
-      const addresses = job.inputs.map(mode);
-      const result = mode(job.output!);
-      const rowKey = `${base.spec.key}/${addresses.join('+')}/${result}`;
-      let rows = rowCache.get(rowKey);
-      if (!rows) {
-        rows = createRowKernel(node, base.spec, addresses, result);
-        rows.spec = arenaKernel(rows.spec);
-        rowCache.set(rowKey, rows);
-      }
-      specs.push({ job, pipeline: rows.spec, groups: rowGroups(rows, base.dispatch, job, outputShape),
+      const rows = layoutSpec(node, base, rowLayout(job));
+      specs.push({ job, pipeline: rows, groups: rowGroups(rows.rowTile!, base.dispatch, job, outputShape),
         params: [start, end, job.inputs[0].origin, job.inputs[1]?.origin ?? 0, job.output!.origin,
           job.inputs[0].ring, job.inputs[1]?.ring ?? 0, job.output!.ring, ...baseParams], node: base });
     }

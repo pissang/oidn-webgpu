@@ -339,7 +339,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
           weights: (convolution?.weight ?? packed?.weights) as GPUBuffer | undefined,
           bias: packed?.bias as GPUBuffer | undefined, convolution
         };
-      });
+      }, (node, layout) => this._nodePipelineSpec(node, node.id === image.spec.output, undefined, layout));
       if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
       const specs = new Map(jobs.map(({ pipeline }) => [pipeline.key, pipeline]));
       const pipelines = new Map(await Promise.all([...specs.values()].map(async ({ key, code }) =>
