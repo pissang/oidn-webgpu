@@ -41,6 +41,7 @@ These forms keep working without warnings. Replacements:
 ### Fixed
 
 - Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles in 0.6.2 and earlier releases that used this tiler. CPU HDR input now uses one exposure scale per image so changing the tile grid does not change exposure.
+- Node's native ESM loader can import `oidn-webgpu` and `oidn-webgpu/advanced`: relative imports in `lib/` now end in `.js`.
 
 ### Default tiling performance
 

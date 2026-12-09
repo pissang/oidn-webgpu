@@ -5,7 +5,7 @@ import type {
   UNetModelSpec,
   Upsample2DNodeSpec,
   UNetModelGraph
-} from './modelSpec';
+} from './modelSpec.js';
 
 export interface FusedConvPoolNodeSpec {
   op: 'fusedConvReluMaxPool2d';

@@ -15,7 +15,7 @@ import {
   type ModelExecutionPlan,
   type ModelValueShape
 } from './graphOptimizer.js';
-import type { UNetModelGraph, ValidatedUNetModel } from './modelSpec';
+import type { UNetModelGraph, ValidatedUNetModel } from './modelSpec.js';
 import { OIDNResourceTracker, type OIDNResourceSnapshot } from './resourceTracker.js';
 import { KernelSelection, resolveNativeUNetPrecision } from './kernelSelection.js';
 import { planActivationSlots } from './activationPlan.js';

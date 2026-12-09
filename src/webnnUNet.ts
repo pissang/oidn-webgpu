@@ -2,12 +2,12 @@ import { Float16Array } from '@petamoriken/float16';
 import type {
   Conv2DNodeSpec,
   ValidatedUNetModel
-} from './modelSpec';
-import type { HostTensor } from './tza';
+} from './modelSpec.js';
+import type { HostTensor } from './tza.js';
 import type {
   NativeUNetPrecision,
   NativeUNetPrecisionSetting
-} from './nativeUNet';
+} from './nativeUNet.js';
 import {
   OIDNResourceTracker,
   type OIDNResourceSnapshot

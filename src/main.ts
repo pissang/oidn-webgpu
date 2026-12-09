@@ -1,7 +1,7 @@
-import Denoiser from './UNet';
-import type { DenoiserOptions } from './UNet';
-import { initWebGPUBackend } from './backend';
-import * as advanced from './advanced';
+import Denoiser from './UNet.js';
+import type { DenoiserOptions } from './UNet.js';
+import { initWebGPUBackend } from './backend.js';
+import * as advanced from './advanced.js';
 
 export { Denoiser };
 export type {
@@ -23,11 +23,11 @@ export type {
   UNetEngineSetting,
   UNetExecutionStats,
   UNetOptions
-} from './UNet';
-export type { Tile } from './process';
+} from './UNet.js';
+export type { Tile } from './process.js';
 export type { Quality } from './quality.js';
-export type { HDRTransfer } from './process';
-export type { UNetModelSpec } from './modelSpec';
+export type { HDRTransfer } from './process.js';
+export type { UNetModelSpec } from './modelSpec.js';
 export type {
   NativeSubgroupMatrixOptions,
   NativeUNetExecutionProfile,
@@ -35,12 +35,12 @@ export type {
   NativeUNetKernelSetting,
   NativeUNetLayerTiming,
   NativeUNetPrecisionSetting
-} from './nativeUNet';
+} from './nativeUNet.js';
 export type {
   OIDNResourceKind,
   OIDNResourceSnapshot,
   OIDNResourceStats
-} from './resourceTracker';
+} from './resourceTracker.js';
 
 /** @deprecated Use `Denoiser`. Both names refer to the same class. */
 export const UNet = Denoiser;

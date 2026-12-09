@@ -17,7 +17,7 @@ import {
   type OIDNGPUMappableBuffer,
   type OIDNGPUQuerySet
 } from './gpuTypes.js';
-import type { ValidatedUNetModel } from './modelSpec';
+import type { ValidatedUNetModel } from './modelSpec.js';
 import type { Quality } from './quality.js';
 import {
   createInputPackShader,

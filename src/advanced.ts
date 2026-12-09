@@ -5,41 +5,41 @@
  * `oidn-webgpu/advanced`. These APIs follow semver, but they change more
  * often than the main entry point.
  */
-export { parseTZA } from './tza';
-export type { HostTensor } from './tza';
-export { planTileGrid } from './tileScheduler';
+export { parseTZA } from './tza.js';
+export type { HostTensor } from './tza.js';
+export { planTileGrid } from './tileScheduler.js';
 export type {
   DynamicTileOptions,
   DynamicTileSetting,
   PlannedTile,
   TilePlan,
   TileRect
-} from './tileScheduler';
+} from './tileScheduler.js';
 export {
   detectUNetModelSpec,
   OIDN_UNET_LARGE_SPEC,
   OIDN_UNET_SMALL_SPEC,
   validateUNetModel
-} from './modelSpec';
+} from './modelSpec.js';
 export type {
   ModelNodeSpec,
   UNetModelGraph,
   UNetModelSpec,
   ValidatedUNetModel
-} from './modelSpec';
-export { optimizeModelGraph, planModelExecution } from './graphOptimizer';
+} from './modelSpec.js';
+export { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 export type {
   ExecutableModelNode,
   GraphOptimizationOptions,
   ModelExecutionPlan,
   ModelValueShape,
   OptimizedModelGraph
-} from './graphOptimizer';
+} from './graphOptimizer.js';
 export {
   NativeUNetExecutor,
   resolveNativeUNetPrecision,
   selectSubgroupMatrixConfig
-} from './nativeUNet';
+} from './nativeUNet.js';
 export type {
   NativeSubgroupMatrixConfig,
   NativeSubgroupMatrixOptions,
@@ -52,6 +52,6 @@ export type {
   NativeUNetOptions,
   NativeUNetPrecision,
   NativeUNetPrecisionSetting
-} from './nativeUNet';
-export { WebNNUNetExecutor } from './webnnUNet';
-export type { WebNNRuntimeSupport, WebNNUNetOptions } from './webnnUNet';
+} from './nativeUNet.js';
+export { WebNNUNetExecutor } from './webnnUNet.js';
+export type { WebNNRuntimeSupport, WebNNUNetOptions } from './webnnUNet.js';
