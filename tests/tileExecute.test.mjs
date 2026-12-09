@@ -364,6 +364,13 @@ test('uses row strips from the first frame of a multi-tile size', async () => {
   assert.deepEqual(attempts, [[color.width, color.height], [320, color.height], [color.width, color.height]]);
 });
 
+test('a tiles route ignores a resident strip workspace', async () => {
+  const { unet, color, frame } = createLayeredCandidate();
+  assert.equal(await frame(), true);
+  unet._layeredRoutes.set(`${color.width}x${color.height}`, 'tiles');
+  assert.equal(await frame(), false);
+});
+
 test('profiles a first frame on tiles and switches to strips on the next frame', async () => {
   const { unet, color, attempts, frame } = createLayeredCandidate();
   unet._profileNextImage = true;

@@ -29,7 +29,7 @@ Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.0 with de
 | 1920 × 1080 | 52.50 → 25.40 | 106.30 → 56.50 | 481.05 → 162.50 |
 | 2560 × 1440 | 84.60 → 48.05 | 183.20 → 101.10 | 1044.35 → 320.05 |
 
-Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses the final layout: for Large at 1920 × 1080, cold first-frame latency fell from 309 to 216 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to `wholeImage` processing in all measured cases.
+Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses row strips and includes their shader compilation, about 140–170 ms on an NVIDIA RTX 4060 Laptop GPU with D3D12; call `prepareForImage` during loading to compile them earlier. Over the first eight cold frames, total latency fell by 3–45% relative to 0.6.2 on that GPU, and for Large at 1920 × 1080 on the M4 Max the first frame fell from 309 to 216 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to `wholeImage` processing in all measured cases.
 
 ## [0.6.2] - 2026-12-02
 

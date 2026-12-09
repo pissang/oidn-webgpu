@@ -1040,7 +1040,7 @@ class UNet {
         const limits = this._device.limits;
         const route = this._layeredRoutes.get(imageSize);
         const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;
-        let layered = this._layeredInUse ? undefined : executor.currentLayered?.(width, height);
+        let layered = this._layeredInUse || route === 'tiles' ? undefined : executor.currentLayered?.(width, height);
         // Strips cost little more than one whole tile, while several tiles
         // recompute their overlap. Choose them from the geometry alone so the
         // first frame of an image size already uses them.
