@@ -4,17 +4,32 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
 ### Added
 
 - Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` currently uses the `'high'` policy. `'fast'` is experimental and outside semver guarantees.
 
 ### Changed
 
-- Default FP16 browser tiling uses warmed GPU timings to choose larger tiles or switch once per image size to full-width row strips. Rectangular tiles continue running while strip shaders compile in the background. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling).
+- Default FP16 browser tiling uses warmed GPU timings to choose larger tiles or switch once per image size to full-width row strips. Rectangular tiles continue running while strip shaders compile in the background. Row strips use a fixed 448 MiB library buffer budget and are subject to device limits. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling) and [Default tiling performance](#default-tiling-performance).
 
 ### Fixed
 
 - Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles in 0.6.2 and earlier releases that used this tiler. CPU HDR input now uses one exposure scale per image so changing the tile grid does not change exposure.
+
+### Default tiling performance
+
+Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.0 with default options (FP16, automatic tiling) after the layout settles. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
+
+| Resolution | Small | Standard | Large |
+| --- | ---: | ---: | ---: |
+| 960 × 540 | 11.90 → 6.30 | 22.60 → 12.60 | 76.00 → 37.50 |
+| 1280 × 720 | 21.50 → 10.60 | 40.70 → 23.60 | 128.80 → 66.00 |
+| 1920 × 1080 | 52.10 → 25.55 | 101.00 → 53.40 | 409.90 → 154.30 |
+| 2560 × 1440 | 84.20 → 47.30 | 165.60 → 97.80 | 1016.70 → 307.15 |
+
+Small and Standard ran about 1.7–2.0× as fast, and Large 2.0–3.3×. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), the median reduction in median latency was 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to `wholeImage` processing in all measured cases.
 
 ## [0.6.2] - 2026-12-02
 
@@ -217,7 +232,8 @@ oidn-web 0.4.0 replaces the TensorFlow.js inference stack with a purpose-built, 
 - When supplying an existing `GPUDevice`, request `shader-f16` before creating the device if FP16 inference is desired.
 - Set `dynamicTile: false` to restore fixed-size tiling.
 
-[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/pissang/oidn-webgpu/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/pissang/oidn-webgpu/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/pissang/oidn-webgpu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/pissang/oidn-webgpu/compare/v0.5.0...v0.6.0

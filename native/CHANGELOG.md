@@ -4,6 +4,8 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-09
+
 ### Fixed
 
 - Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles. This shared tiling bug was present in native 0.2.2, browser 0.6.2, and earlier releases using the same tiler.
@@ -71,7 +73,8 @@ Native 0.2.0 adds a GPU C API for host-owned Metal, Vulkan and DX12 buffers, C++
 
 First release, published together with oidn-webgpu 0.6.0: experimental native denoising through Rust and C APIs on Metal, Vulkan or Direct3D 12, with precompiled C packages and a Rust crate for Windows x86_64 MSVC, Linux x86_64 GNU, macOS x86_64 and macOS ARM64. The [0.6.0 release notes](https://github.com/pissang/oidn-webgpu/blob/main/CHANGELOG.md#060---2026-10-25) list the native additions, fixes and performance measurements.
 
-[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.2...HEAD
+[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.3...HEAD
+[0.2.3]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.2...native-v0.2.3
 [0.2.2]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.1...native-v0.2.2
 [0.2.1]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.0...native-v0.2.1
 [0.2.0]: https://github.com/pissang/oidn-webgpu/compare/native-v0.1.1...native-v0.2.0
