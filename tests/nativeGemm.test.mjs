@@ -468,3 +468,28 @@ test('browser auto selects only measured quad layers and respects the device hal
     executor.dispose();
   }
 });
+
+test('tile footprints cover every kernel setting', async () => {
+  const bytes = readFileSync(new URL('../weights/rt_hdr_calb_cnrm_large.tza', import.meta.url));
+  const model = validateUNetModel(parseTZA(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
+  let reference;
+  for (const kernel of ['auto', 'direct', 'spatial', 'implicit-gemm', 'subgroup', 'subgroup-matrix']) {
+    const device = fakeDevice();
+    device.features.add('subgroups');
+    device.features.add('wgpu-cooperative-matrix');
+    device.adapterInfo = {
+      subgroupMinSize: 32, subgroupMaxSize: 32,
+      subgroupMatrixConfigs: [{ componentType: 'f16', resultComponentType: 'f32', M: 8, N: 8, K: 8 }]
+    };
+    device.limits.maxComputeWorkgroupsPerDimension = 65_535;
+    const executor = new NativeUNetExecutor(device, model, { precision: 'fp16', kernel });
+    await executor.prepare();
+    // A whole 1536x800 Large image needs a binding above the 128 MiB default limit.
+    const footprint = executor.tileFootprint(1536, 800);
+    assert.ok(footprint, kernel);
+    reference ??= footprint.largestStorageBuffer;
+    assert.ok(footprint.largestStorageBuffer > 128 * 1024 * 1024, kernel);
+    assert.ok(Number.isFinite(footprint.maxWorkgroups) && footprint.maxWorkgroups > 0, kernel);
+    executor.dispose();
+  }
+});

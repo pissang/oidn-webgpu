@@ -345,3 +345,13 @@ test('tiling options resolve against the deprecated maxTileSize and dynamicTile'
     await assert.rejects(load({ tiling: { tileSize } }), /Unsupported tiling/);
   }
 });
+
+test("tiling 'none' falls back when the whole-image footprint is unknown", async () => {
+  const native = fakeNativeExecutor({ tileFootprint: () => undefined });
+  const unet = mockUNet(async () => {}, { native, options: { tiling: 'none' } });
+  // The 'auto' fallback splits an image wider than one 512 px tile.
+  const { stats } = await unet.denoise({ color: new ImageData(1100, 16) });
+  assert.equal(stats.tiling, 'tiles');
+  const fits = mockUNet(async () => {}, { options: { tiling: 'none' } });
+  assert.equal((await fits.denoise({ color: new ImageData(32, 16) })).stats.tiling, 'none');
+});

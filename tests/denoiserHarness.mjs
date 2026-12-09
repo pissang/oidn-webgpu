@@ -59,7 +59,8 @@ export function fakeNativeExecutor(fields = {}) {
     precision: 'fp16',
     kernelSetting: 'auto',
     getResourceInfo: () => ({}),
-    tileFootprint: () => undefined,
+    // A whole image fits; tests that route by footprint replace this.
+    tileFootprint: () => ({ bytes: 0, largestStorageBuffer: 0, maxWorkgroups: 0 }),
     ...fields
   };
 }

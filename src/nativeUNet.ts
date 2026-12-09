@@ -241,8 +241,11 @@ export class NativeUNetExecutor extends NativeUNetCore {
       largestStorageBuffer = Math.max(largestStorageBuffer, capacity);
     }
     for (const { node, outputShape } of plan.plannedNodes) {
-      const { kernel, quad } = kernels.get(node.id)!;
-      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quad, 0);
+      const selected = kernels.get(node.id);
+      if (!selected) return undefined;
+      const { kernel, quad } = selected;
+      const fragments = kernel === 'subgroup-matrix' ? this._kernels.fragmentsFor(outputShape) : 0;
+      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quad, fragments);
       maxWorkgroups = Math.max(maxWorkgroups, x, y, z);
     }
     return { bytes, largestStorageBuffer, maxWorkgroups };
@@ -501,12 +504,16 @@ export class NativeUNetExecutor extends NativeUNetCore {
     await Promise.all(
       specs.map(({ key, code }) => this._pipelineAsync(key, code))
     );
-    if (this.kernelSetting === 'auto') {
-      this._tileKernels = new Map(graph.nodes.map(({ id }, index) => {
-        const { kernel, quad } = nodeSpecs[index];
-        return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
-      }));
-    }
+    // Footprints follow the graph that executions run, which can fuse
+    // convolution and pooling differently from the subgroup-matrix compile graph.
+    const tileGraph = this.subgroupMatrix ? optimizeModelGraph(this._model, this._convPoolOptions()) : graph;
+    const tileSpecs = tileGraph === graph
+      ? nodeSpecs
+      : tileGraph.nodes.map((node) => this._nodePipelineSpec(node, node.id === tileGraph.spec.output));
+    this._tileKernels = new Map(tileGraph.nodes.map(({ id }, index) => {
+      const { kernel, quad } = tileSpecs[index];
+      return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
+    }));
     await this._fastWinograd?.prepare(graph.nodes, (key, code) => this._pipelineAsync(key, code));
   }
 

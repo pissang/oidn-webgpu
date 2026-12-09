@@ -138,7 +138,9 @@ export class DenoiseSession {
     const alignedHeight = roundUp(height, OIDN_TILE_ALIGNMENT);
     if (Math.ceil(Math.max(alignedWidth, alignedHeight) / WORKGROUP_SIZE) > dispatchLimit) return false;
     const footprint = executor.tileFootprint(alignedWidth, alignedHeight);
-    return !footprint || (footprint.largestStorageBuffer <= bufferLimit && footprint.maxWorkgroups <= dispatchLimit);
+    // A footprint that cannot be estimated does not fit.
+    return footprint !== undefined &&
+      footprint.largestStorageBuffer <= bufferLimit && footprint.maxWorkgroups <= dispatchLimit;
   }
 
   /** Row strips need subgroups, except for Large. */
