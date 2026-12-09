@@ -40,7 +40,6 @@ test('library code does not rewrite text with replace or regular expressions', (
 const MAX_FILE_LINES = 800;
 // Files above the limit may shrink but not grow. Lower a cap when a file shrinks; never raise one.
 const FILE_LINE_CAPS = {
-  'src/nativeUNetCore.ts': 4144,
   'src/webnnUNet.ts': 812
 };
 

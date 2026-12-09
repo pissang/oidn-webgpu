@@ -17,8 +17,10 @@ TZA file
  └─ parseTZA                     src/tza.ts
  └─ detect/validateUNetModel     src/modelSpec.ts       graph descriptor + tensor validation
  └─ optimizeModelGraph           src/graphOptimizer.ts  topology-only fusions, execution plan
- └─ NativeUNetCore               src/nativeUNetCore.ts  WGSL generation, buffers, dispatches
+ └─ NativeUNetCore               src/nativeUNetCore.ts  buffers, bind groups, dispatches
       │                                                 (against OIDNGPUDevice, src/gpuTypes.ts)
+      ├─ KernelSelection          src/kernelSelection.ts  kernel per node, pipeline specs
+      ├─ WGSL generators          src/kernels/            one module per kernel family
       ├─ Browser ─ NativeUNetExecutor  src/nativeUNet.ts   async pipelines on a GPUDevice
       │            Denoiser            src/UNet.ts         public API, options, runtime info
       │            DenoiseRun          src/denoiseRun.ts   one run: routing, tiles, strips, settlement
@@ -41,7 +43,7 @@ The browser and native runtimes share one TypeScript core. The native build comp
 
 | Compiled into the native core (shared) | Browser-only |
 | --- | --- |
-| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
+| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
 
 Consequences:
 
@@ -63,7 +65,9 @@ Consequences:
 | `src/denoiseRun.ts` | One `denoise` run: input preparation, route selection (none, tiles, strips), scheduling, abort and settlement |
 | `src/tileProcessor.ts` | Per-tile input conversion and execution on CPU and GPU inputs |
 | `src/tileScheduler.ts` | Tile planning (`planTileGrid`) and adaptive tile size |
-| `src/nativeUNetCore.ts` | Kernel selection, WGSL generation, precision; experimental `gemm` / `subgroupMatrix` options |
+| `src/nativeUNetCore.ts` | Executor options and types (experimental `gemm` / `subgroupMatrix`), weight upload, per-shape executions |
+| `src/kernelSelection.ts` | Precision and kernel resolution, kernel per node, pipeline specs and dispatch sizes |
+| `src/kernels/` | WGSL generators per kernel family (`conv`, `gemm`, `decoder`, `quad`, `subgroupMatrix`, `inputPack`), row-strip layouts and weight packing |
 | `src/modelSpec.ts` | `OIDN_UNET_SMALL_SPEC`, `OIDN_UNET_LARGE_SPEC`, detection and validation |
 | `src/native/program.ts` | Native core entry; config and program wire formats |
 | `native/src/denoiser.rs` | `Model`, `Denoiser`, `PreparedDenoise`, `Error` |
