@@ -1,7 +1,7 @@
 /**
  * Low-level building blocks for tools, benchmarks and custom pipelines:
  * TZA parsing, model descriptors and validation, graph planning, tile
- * planning, and the network executors used by `UNet`. Import from
+ * planning, and the network executors used by `Denoiser`. Import from
  * `oidn-webgpu/advanced`. These APIs follow semver, but they change more
  * often than the main entry point.
  */

@@ -37,16 +37,18 @@ import {
 import { WebNNUNetExecutor } from './webnnUNet';
 import type { Quality } from './quality.js';
 
-export type UNetEngineSetting = 'auto' | 'wgsl' | 'webnn';
+export type EngineSetting = 'auto' | 'wgsl' | 'webnn';
+/** @deprecated Use `EngineSetting`. */
+export type UNetEngineSetting = EngineSetting;
 
 /**
  * Settings for benchmarking and hardware experiments. They may change or be
  * removed in any release and are not covered by semver.
  * @experimental
  */
-export interface UNetExperimentalOptions {
+export interface ExperimentalOptions {
   /** `auto` and `wgsl` use the WGSL runtime; `webnn` uses WebNN. Defaults to `auto`. */
-  engine?: UNetEngineSetting;
+  engine?: EngineSetting;
   /** Convolution kernel. `auto` (default) selects per layer. */
   kernel?: NativeUNetKernelSetting;
   /** Implicit-GEMM tuning for the WGSL runtime. */
@@ -58,7 +60,15 @@ export interface UNetExperimentalOptions {
   subgroupMatrix?: NativeSubgroupMatrixOptions;
 }
 
-export interface UNetOptions {
+/** @deprecated Use `DenoiserOptions`. */
+export type UNetOptions = DenoiserOptions;
+
+export interface DenoiserOptions {
+  /**
+   * Device to run on. Without one, `loadDenoiser` requests a high-performance
+   * adapter with every optional feature the library can use.
+   */
+  device?: GPUDevice;
   /**
    * The model reads albedo and normal images. Defaults to what the weights
    * expect: `true` for 9 input channels, `false` for 3. A value that does not
@@ -74,7 +84,7 @@ export interface UNetOptions {
   /** Denoising quality. Defaults to 'high'; 'balanced' currently aliases 'high'. The 'fast' tier is experimental. */
   quality?: Quality;
   /** Default spatial partitioning of each `denoise` call. Defaults to `'auto'`. */
-  tiling?: UNetTiling;
+  tiling?: Tiling;
   /**
    * GPU time to aim for per submission, in milliseconds, for rectangular
    * tiles and row strips. Defaults to 16.
@@ -96,9 +106,9 @@ export interface UNetOptions {
   /** Versioned topology descriptor for future/custom OIDN TZA models. */
   modelSpec?: UNetModelSpec;
   /** @experimental Not covered by semver. Takes precedence over the deprecated top-level fields. */
-  experimental?: UNetExperimentalOptions;
+  experimental?: ExperimentalOptions;
   /** @deprecated Use `experimental.engine`. */
-  engine?: UNetEngineSetting;
+  engine?: EngineSetting;
   /** @deprecated Use `experimental.kernel`. */
   kernel?: NativeUNetKernelSetting;
   /** @deprecated Use `experimental.gemm`. */
@@ -131,69 +141,69 @@ export interface GPUImageDataOutput {
   height: number;
 }
 
-export type UNetImage = ImageData | HDRImageData | GPUImageData;
+export type DenoiseImage = ImageData | HDRImageData | GPUImageData;
 
 /** Output type for a color input of type `T`. */
-export type UNetOutput<T extends UNetImage> = T extends GPUImageData ? GPUImageDataOutput : T;
+export type DenoiseOutput<T extends DenoiseImage> = T extends GPUImageData ? GPUImageDataOutput : T;
 
-export interface UNetInputs<T extends UNetImage = UNetImage> {
+export interface DenoiseInputs<T extends DenoiseImage = DenoiseImage> {
   color: T;
   /** Required exactly when the model reads auxiliary images. */
-  albedo?: UNetImage;
+  albedo?: DenoiseImage;
   /** Required exactly when the model reads auxiliary images. */
-  normal?: UNetImage;
+  normal?: DenoiseImage;
 }
 
-export type UNetProgressCallback<T extends UNetImage> = (
-  outputData: UNetOutput<T>,
-  tileData: UNetOutput<T> | undefined,
+export type DenoiseProgressCallback<T extends DenoiseImage> = (
+  outputData: DenoiseOutput<T>,
+  tileData: DenoiseOutput<T> | undefined,
   tile: Tile,
   currentIdx: number,
   totalIdx: number
 ) => void | Promise<void>;
 
-export type UNetScheduling = 'animation-frame' | 'event-loop';
+export type Scheduling = 'animation-frame' | 'event-loop';
 
-export interface UNetDenoiseOptions<T extends UNetImage = UNetImage> {
+export interface DenoiseOptions<T extends DenoiseImage = DenoiseImage> {
   /** Aborting rejects the promise with a DOMException named `AbortError`. */
   signal?: AbortSignal;
   /** Called after each tile or strip is submitted on the GPU or written on the CPU. */
-  progress?: UNetProgressCallback<T>;
-  /** Spatial partitioning. Defaults to `UNetOptions.tiling`. */
-  tiling?: UNetTiling;
+  progress?: DenoiseProgressCallback<T>;
+  /** Spatial partitioning. Defaults to `DenoiserOptions.tiling`. */
+  tiling?: Tiling;
   /**
    * Per-side context for boundaries shared with another tile. Defaults to
    * half of the model receptive field rounded up to 16 pixels.
    */
   tileOverlap?: number;
   /** How JavaScript yields between GPU submissions. Defaults to `'event-loop'`. */
-  scheduling?: UNetScheduling;
+  scheduling?: Scheduling;
   /** GPU input only: denoise the alpha channel and pass RGB through. */
   denoiseAlpha?: boolean;
   /** Return per-layer GPU timings. Needs `timestamp-query` and the WGSL engine. */
   profile?: boolean;
 }
 
-export interface UNetDenoiseResult<T extends UNetImage = UNetImage> {
-  output: UNetOutput<T>;
-  stats: UNetExecutionStats;
+export interface DenoiseResult<T extends DenoiseImage = DenoiseImage> {
+  output: DenoiseOutput<T>;
+  stats: DenoiseStats;
   /** Present when `profile: true` was passed and the device can profile. */
   profile?: NativeUNetExecutionProfile;
 }
 
-interface ExecuteParams<T extends UNetImage> extends UNetInputs<T> {
+interface ExecuteParams<T extends DenoiseImage> extends DenoiseInputs<T> {
   denoiseAlpha?: boolean;
-  tiling?: UNetTiling;
+  tiling?: Tiling;
   wholeImage?: boolean;
   tileOverlap?: number;
-  scheduling?: UNetScheduling;
-  progress?: UNetProgressCallback<T>;
+  scheduling?: Scheduling;
+  progress?: DenoiseProgressCallback<T>;
   error?: (reason: unknown) => void | Promise<void>;
 }
 
-type ExecutionComplete<T extends UNetImage> = (
-  output: UNetOutput<T>,
-  stats: UNetExecutionStats,
+type ExecutionComplete<T extends DenoiseImage> = (
+  output: DenoiseOutput<T>,
+  stats: DenoiseStats,
   profile: NativeUNetExecutionProfile | undefined
 ) => void | Promise<void>;
 
@@ -206,9 +216,12 @@ function abortError() {
  * `'none'` processes the whole image at once when it fits the device limits,
  * and `'tiles'` uses rectangular tiles of at most `maxTileSize`.
  */
-export type UNetTiling = 'auto' | 'none' | 'tiles';
+export type Tiling = 'auto' | 'none' | 'tiles';
 
-export interface UNetExecutionStats {
+/** @deprecated Use `DenoiseStats`. */
+export type UNetExecutionStats = DenoiseStats;
+
+export interface DenoiseStats {
   width: number;
   height: number;
   /** Partitioning that ran: one tile, rectangular tiles, or row strips. */
@@ -238,7 +251,7 @@ function isGPUImageData(
   return data.data instanceof GPUBuffer || data.data instanceof GPUTexture;
 }
 
-class UNet {
+class Denoiser {
   private _device: GPUDevice;
 
   private _aux;
@@ -250,9 +263,9 @@ class UNet {
   private _webNNExecutor?: WebNNUNetExecutor;
   private _modelSpec: UNetModelSpec;
   private _inputChannels: number;
-  private _engine: UNetEngineSetting;
+  private _engine: EngineSetting;
   private _quality: Quality;
-  private _defaultTiling: UNetTiling = 'auto';
+  private _defaultTiling: Tiling = 'auto';
 
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
@@ -261,7 +274,7 @@ class UNet {
   private _layeredRoutes = new Map<string, 'tiles' | 'strips'>();
   private _automaticTilePreparation?: Promise<unknown>;
   private _layeredInUse = false;
-  private _lastExecution?: UNetExecutionStats;
+  private _lastExecution?: DenoiseStats;
   private _profileNextImage = false;
   private _lastImageProfile?: NativeUNetExecutionProfile;
   private _activeExecutionFailures = new Set<(reason: unknown) => void>();
@@ -272,7 +285,7 @@ class UNet {
   constructor(
     hostTensors: Map<string, HostTensor>,
     device: GPUDevice,
-    opts: UNetOptions = {}
+    opts: DenoiserOptions = {}
   ) {
     const experimental = opts.experimental ?? {};
     const engine = experimental.engine ?? opts.engine;
@@ -347,7 +360,7 @@ class UNet {
     return workspace?.size === size && workspace.version === version && workspace.conversion === this._dataProcessGPU;
   }
 
-  private _resolveTiling(width: number, height: number, tiling?: UNetTiling, wholeImage?: boolean): UNetTiling {
+  private _resolveTiling(width: number, height: number, tiling?: Tiling, wholeImage?: boolean): Tiling {
     const requested = tiling ??
       (wholeImage === undefined ? this._defaultTiling ?? 'auto' : wholeImage ? 'none' : 'tiles');
     if (requested !== 'none' || this._wholeImageFits(width, height)) return requested;
@@ -432,7 +445,7 @@ class UNet {
     height: number,
     options: {
       tileOverlap?: number;
-      tiling?: UNetTiling;
+      tiling?: Tiling;
       /** @deprecated Use `tiling`. */
       wholeImage?: boolean;
     } = {}
@@ -825,12 +838,12 @@ class UNet {
    * promise. Aborting `signal` rejects with a DOMException named `AbortError`;
    * an already-aborted signal rejects without submitting work.
    */
-  denoise<T extends UNetImage>(
-    inputs: UNetInputs<T>,
-    options: UNetDenoiseOptions<T> = {}
-  ): Promise<UNetDenoiseResult<T>> {
+  denoise<T extends DenoiseImage>(
+    inputs: DenoiseInputs<T>,
+    options: DenoiseOptions<T> = {}
+  ): Promise<DenoiseResult<T>> {
     const { signal, profile, progress, tiling, tileOverlap, scheduling, denoiseAlpha } = options;
-    return new Promise<UNetDenoiseResult<T>>((resolve, reject) => {
+    return new Promise<DenoiseResult<T>>((resolve, reject) => {
       if (signal?.aborted) {
         reject(abortError());
         return;
@@ -871,19 +884,19 @@ class UNet {
    * @deprecated Use `denoise`, which returns a promise and takes an
    * AbortSignal. `tileExecute` keeps its callback contract.
    */
-  tileExecute<T extends UNetImage>(params: ExecuteParams<T> & {
+  tileExecute<T extends DenoiseImage>(params: ExecuteParams<T> & {
     /**
      * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is
      * `tiling: 'tiles'`; `tiling` takes precedence.
      */
     wholeImage?: boolean;
-    done: (outputData: UNetOutput<T>) => void | Promise<void>;
+    done: (outputData: DenoiseOutput<T>) => void | Promise<void>;
   }): () => void {
     const { done } = params;
     return this._execute(params, false, (output) => done(output));
   }
 
-  private _execute<T extends UNetImage>(
+  private _execute<T extends DenoiseImage>(
     {
       color,
       albedo,
@@ -946,7 +959,7 @@ class UNet {
     }
     this._defaultGPUTilePlanner = defaultPlanner;
 
-    // TODO should fixed to be hdr when UNet is created.
+    // TODO should fixed to be hdr when the denoiser is created.
     // weights of hdr and ldr is different
 
     const hdr = this._hdr || false;
@@ -1128,7 +1141,7 @@ class UNet {
         const medianTileTime = sortedTileTimes.length % 2
           ? sortedTileTimes[middle]
           : (sortedTileTimes[middle - 1] + sortedTileTimes[middle]) / 2;
-        const stats: UNetExecutionStats = this._lastExecution = {
+        const stats: DenoiseStats = this._lastExecution = {
           width,
           height,
           tiling: plan.tiles.length === 1 ? 'none' : 'tiles',
@@ -1173,7 +1186,7 @@ class UNet {
             totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers
           };
         }
-        await done(output as UNetOutput<T>, stats, imageProfile);
+        await done(output as DenoiseOutput<T>, stats, imageProfile);
         if (state === 'active') {
           state = 'settled';
         }
@@ -1187,7 +1200,7 @@ class UNet {
       this._layeredInUse = true;
       const output = { data: layered.output, width, height };
       let profile: ReturnType<LayeredExecution['createProfile']> | undefined;
-      let stats: UNetExecutionStats;
+      let stats: DenoiseStats;
       try {
         if (profileImage) profile = layered.createProfile();
         const jobs = layered.plan.jobs;
@@ -1239,7 +1252,7 @@ class UNet {
         profile?.dispose();
         this._layeredInUse = false;
       }
-      await done(output as UNetOutput<T>, stats!, imageProfile);
+      await done(output as DenoiseOutput<T>, stats!, imageProfile);
       if (state === 'active') state = 'settled';
     };
 
@@ -1323,4 +1336,5 @@ class UNet {
   }
 }
 
-export default UNet;
+export default Denoiser;
+export { Denoiser };

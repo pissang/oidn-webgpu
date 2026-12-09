@@ -1,25 +1,28 @@
-import UNet from './UNet';
-import type { UNetOptions } from './UNet';
+import Denoiser from './UNet';
+import type { DenoiserOptions } from './UNet';
 import { initWebGPUBackend } from './backend';
 import * as advanced from './advanced';
 
-export { UNet };
+export { Denoiser };
 export type {
+  DenoiseImage,
+  DenoiseInputs,
+  DenoiseOptions,
+  DenoiseOutput,
+  DenoiseProgressCallback,
+  DenoiseResult,
+  DenoiseStats,
+  DenoiserOptions,
+  EngineSetting,
+  ExperimentalOptions,
   GPUImageData,
   GPUImageDataOutput,
   HDRImageData,
-  UNetDenoiseOptions,
-  UNetDenoiseResult,
+  Scheduling,
+  Tiling,
   UNetEngineSetting,
   UNetExecutionStats,
-  UNetExperimentalOptions,
-  UNetImage,
-  UNetInputs,
-  UNetOptions,
-  UNetOutput,
-  UNetProgressCallback,
-  UNetScheduling,
-  UNetTiling
+  UNetOptions
 } from './UNet';
 export type { Tile } from './process';
 export type { Quality } from './quality.js';
@@ -40,65 +43,87 @@ export type {
   OIDNResourceStats
 } from './resourceTracker';
 
-/** Options for `initUNetFromURL` and `initUNetFromBuffer`. */
-export interface UNetInitOptions extends UNetOptions {
-  /**
-   * Device to run on. Without one, the library requests a high-performance
-   * adapter with every optional feature it can use.
-   */
-  device?: GPUDevice;
+/** @deprecated Use `Denoiser`. Both names refer to the same class. */
+export const UNet = Denoiser;
+/** @deprecated Use `Denoiser`. */
+export type UNet = Denoiser;
+
+/** TZA weights: a URL to fetch, or the file contents. */
+export type DenoiserSource = string | URL | ArrayBuffer | Uint8Array;
+
+async function createDenoiser(tzaBuffer: ArrayBuffer, options: DenoiserOptions = {}) {
+  const { device: sharedDevice, ...rest } = options;
+  const device = sharedDevice ?? await initWebGPUBackend();
+  const tensors = advanced.parseTZA(tzaBuffer);
+  const denoiser = new Denoiser(tensors, device, rest);
+  await denoiser.prepare();
+  return denoiser;
 }
 
-/** @deprecated Pass `device` in the init options instead. */
-export interface UNetBackendParams {
-  device: GPUDevice;
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer as ArrayBuffer;
+}
+
+/**
+ * Loads TZA weights, validates them and compiles the shape-independent
+ * shaders. A string or URL is fetched; a non-OK HTTP status rejects.
+ */
+export async function loadDenoiser(source: DenoiserSource, options?: DenoiserOptions): Promise<Denoiser> {
+  let buffer: ArrayBuffer;
+  if (typeof source === 'string' || source instanceof URL) {
+    const response = await fetch(source);
+    if (!response.ok) {
+      throw new Error(`Failed to load denoiser weights from ${String(source)}: HTTP ${response.status}`);
+    }
+    buffer = await response.arrayBuffer();
+  } else if (source instanceof Uint8Array) {
+    buffer = toArrayBuffer(source);
+  } else {
+    buffer = source;
+  }
+  return createDenoiser(buffer, options);
 }
 
 type InitArgs =
-  | [options?: UNetInitOptions]
-  | [backend: UNetBackendParams | undefined, options: UNetOptions | undefined];
+  | [options?: DenoiserOptions]
+  | [backend: { device: GPUDevice } | undefined, options: DenoiserOptions | undefined];
 
-/** A third argument selects the deprecated `(source, backend, options)` form. */
-function resolveInitArgs(args: InitArgs): { device?: GPUDevice; options: UNetOptions } {
+/** A third argument selects the `(source, backend, options)` form. */
+function resolveInitArgs(args: InitArgs): DenoiserOptions {
   if (args.length >= 2) {
-    return { device: args[0]?.device, options: args[1] ?? {} };
+    const device = args[0]?.device;
+    return { ...args[1], ...(device ? { device } : {}) };
   }
-  const { device, ...options } = args[0] ?? {};
-  return { device, options };
+  return args[0] ?? {};
 }
 
-async function createUNet(tzaBuffer: ArrayBuffer, args: InitArgs) {
-  const { device: sharedDevice, options } = resolveInitArgs(args);
-  const device = sharedDevice ?? await initWebGPUBackend();
-  const tensors = advanced.parseTZA(tzaBuffer);
-  const unet = new UNet(tensors, device, options);
-  await unet.prepare();
-  return unet;
-}
-
-/** Loads TZA weights from memory, validates them and compiles the shaders. */
-export function initUNetFromBuffer(tzaBuffer: ArrayBuffer, options?: UNetInitOptions): Promise<UNet>;
-/** @deprecated Use `initUNetFromBuffer(buffer, { device, ...options })`. */
+/** @deprecated Use `loadDenoiser(buffer, options)`. */
+export function initUNetFromBuffer(tzaBuffer: ArrayBuffer, options?: DenoiserOptions): Promise<Denoiser>;
+/** @deprecated Use `loadDenoiser(buffer, { device, ...options })`. */
 export function initUNetFromBuffer(
   tzaBuffer: ArrayBuffer,
-  backendParams: UNetBackendParams | undefined,
-  opts: UNetOptions | undefined
-): Promise<UNet>;
+  backendParams: { device: GPUDevice } | undefined,
+  opts: DenoiserOptions | undefined
+): Promise<Denoiser>;
 export async function initUNetFromBuffer(tzaBuffer: ArrayBuffer, ...args: InitArgs) {
-  return createUNet(tzaBuffer, args);
+  return createDenoiser(tzaBuffer, resolveInitArgs(args));
 }
 
-/** Fetches TZA weights, validates them and compiles the shaders. */
-export function initUNetFromURL(modelPath: string, options?: UNetInitOptions): Promise<UNet>;
-/** @deprecated Use `initUNetFromURL(url, { device, ...options })`. */
+/** @deprecated Use `loadDenoiser(url, options)`. */
+export function initUNetFromURL(modelPath: string, options?: DenoiserOptions): Promise<Denoiser>;
+/** @deprecated Use `loadDenoiser(url, { device, ...options })`. */
 export function initUNetFromURL(
   modelPath: string,
-  backendParams: UNetBackendParams | undefined,
-  opts: UNetOptions | undefined
-): Promise<UNet>;
+  backendParams: { device: GPUDevice } | undefined,
+  opts: DenoiserOptions | undefined
+): Promise<Denoiser>;
 export async function initUNetFromURL(modelPath: string, ...args: InitArgs) {
+  // Unlike loadDenoiser, this keeps the 0.6 behavior of not checking the HTTP status.
   const res = await fetch(modelPath);
-  return createUNet(await res.arrayBuffer(), args);
+  return createDenoiser(await res.arrayBuffer(), resolveInitArgs(args));
 }
 
 // Low-level APIs moved to `oidn-webgpu/advanced`. These re-exports keep

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { UNet, initUNetFromBuffer, initUNetFromURL } from '../dist/oidn.js';
+import { Denoiser, UNet, initUNetFromBuffer, initUNetFromURL, loadDenoiser } from '../dist/oidn.js';
 
 globalThis.GPUBuffer ??= class GPUBuffer {};
 globalThis.GPUTexture ??= class GPUTexture {};
@@ -67,7 +67,7 @@ function deferred() {
 
 // A UNet whose tile execution is replaced, as in tileExecute.test.mjs.
 function mockUNet(executeTile = async () => {}, features) {
-  const unet = Object.create(UNet.prototype);
+  const unet = Object.create(Denoiser.prototype);
   unet._aux = false;
   unet._hdr = false;
   unet._modelSpec = { receptiveField: 0 };
@@ -87,14 +87,52 @@ function mockUNet(executeTile = async () => {}, features) {
   return unet;
 }
 
-test('both init forms pass the device and options', async () => {
+test('UNet is a deprecated alias of the Denoiser class', () => {
+  assert.equal(UNet, Denoiser);
+  const unet = Object.create(UNet.prototype);
+  assert.ok(unet instanceof Denoiser);
+  assert.ok(Object.create(Denoiser.prototype) instanceof UNet);
+});
+
+test('loadDenoiser accepts an ArrayBuffer, a Uint8Array view, a string and a URL', async () => {
+  const device = fakeDevice();
+  const bytes = new Uint8Array(weights('rt_hdr.tza'));
+  const padded = new Uint8Array(bytes.byteLength + 8);
+  padded.set(bytes, 4);
+  const previousFetch = globalThis.fetch;
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    requested.push(String(url));
+    return String(url).endsWith('missing.tza')
+      ? { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      : { ok: true, status: 200, arrayBuffer: async () => bytes.slice().buffer };
+  };
+  try {
+    for (const source of [bytes.slice().buffer, bytes, padded.subarray(4, 4 + bytes.byteLength), '/w.tza',
+      new URL('https://example.test/w.tza')]) {
+      const denoiser = await loadDenoiser(source, { device, hdr: true });
+      assert.ok(denoiser instanceof Denoiser);
+      assert.equal(denoiser.getDevice(), device);
+      assert.equal(denoiser.getRuntimeInfo().model, 'oidn-unet-small-v1');
+    }
+    assert.deepEqual(requested, ['/w.tza', 'https://example.test/w.tza']);
+    await assert.rejects(loadDenoiser('/missing.tza', { device }), /HTTP 404/);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('deprecated init functions accept both forms and return a Denoiser', async () => {
   const device = fakeDevice();
   const forms = [
+    () => loadDenoiser(weights('rt_hdr.tza'), { device, hdr: true, tiling: 'tiles' }),
     () => initUNetFromBuffer(weights('rt_hdr.tza'), { device, hdr: true, tiling: 'tiles' }),
     () => initUNetFromBuffer(weights('rt_hdr.tza'), { device }, { hdr: true, tiling: 'tiles' })
   ];
   for (const init of forms) {
     const unet = await init();
+    assert.ok(unet instanceof Denoiser);
+    assert.ok(unet instanceof UNet);
     assert.equal(unet.getDevice(), device);
     const info = unet.getRuntimeInfo();
     assert.equal(info.hdr, true);
@@ -112,7 +150,8 @@ test('initUNetFromURL accepts both forms', async () => {
   const requested = [];
   globalThis.fetch = async (url) => {
     requested.push(url);
-    return { arrayBuffer: async () => weights('rt_ldr.tza') };
+    // The deprecated wrapper does not read the HTTP status, as in 0.6.
+    return { ok: false, status: 0, arrayBuffer: async () => weights('rt_ldr.tza') };
   };
   try {
     const device = fakeDevice();
@@ -120,6 +159,7 @@ test('initUNetFromURL accepts both forms', async () => {
     const legacy = await initUNetFromURL('/b.tza', { device }, { quality: 'fast' });
     assert.deepEqual(requested, ['/a.tza', '/b.tza']);
     for (const unet of [current, legacy]) {
+      assert.ok(unet instanceof Denoiser);
       assert.equal(unet.getDevice(), device);
       assert.equal(unet.getRuntimeInfo().quality, 'fast');
     }
@@ -130,14 +170,14 @@ test('initUNetFromURL accepts both forms', async () => {
 
 test('aux defaults to what the weights expect and rejects explicit mismatches', async () => {
   const device = fakeDevice();
-  const plain = await initUNetFromBuffer(weights('rt_ldr.tza'), { device });
+  const plain = await loadDenoiser(weights('rt_ldr.tza'), { device });
   assert.equal(plain.getRuntimeInfo().aux, false);
-  const guided = await initUNetFromBuffer(weights('rt_hdr_alb_nrm_small.tza'), { device, hdr: true });
+  const guided = await loadDenoiser(weights('rt_hdr_alb_nrm_small.tza'), { device, hdr: true });
   assert.equal(guided.getRuntimeInfo().aux, true);
   assert.equal(guided.getRuntimeInfo().inputChannels, 9);
-  await assert.rejects(initUNetFromBuffer(weights('rt_ldr.tza'), { device, aux: true }), /expects 3 input channels/);
+  await assert.rejects(loadDenoiser(weights('rt_ldr.tza'), { device, aux: true }), /expects 3 input channels/);
   await assert.rejects(
-    initUNetFromBuffer(weights('rt_hdr_alb_nrm.tza'), { device, hdr: true, aux: false }),
+    loadDenoiser(weights('rt_hdr_alb_nrm.tza'), { device, hdr: true, aux: false }),
     /expects 9 input channels/
   );
 });
@@ -145,11 +185,11 @@ test('aux defaults to what the weights expect and rejects explicit mismatches', 
 test('experimental options take precedence over deprecated top-level fields', async () => {
   const device = fakeDevice();
   const kernel = async (options) =>
-    (await initUNetFromBuffer(weights('rt_ldr.tza'), { device, ...options })).getRuntimeInfo().kernel.configured;
+    (await loadDenoiser(weights('rt_ldr.tza'), { device, ...options })).getRuntimeInfo().kernel.configured;
   assert.equal(await kernel({ kernel: 'direct' }), 'direct');
   assert.equal(await kernel({ experimental: { kernel: 'direct' } }), 'direct');
   assert.equal(await kernel({ kernel: 'direct', experimental: { kernel: 'auto' } }), 'auto');
-  const engine = await initUNetFromBuffer(weights('rt_ldr.tza'), {
+  const engine = await loadDenoiser(weights('rt_ldr.tza'), {
     device, engine: 'webnn', experimental: { engine: 'wgsl' }
   });
   assert.equal(engine.getRuntimeInfo().gpuEngine, 'wgsl');
@@ -159,7 +199,7 @@ test('experimental options take precedence over deprecated top-level fields', as
 test('targetSubmitMs replaces dynamicTile.targetTileTimeMs', async () => {
   const device = fakeDevice();
   const target = async (options) => {
-    const info = (await initUNetFromBuffer(weights('rt_ldr.tza'), { device, ...options })).getRuntimeInfo();
+    const info = (await loadDenoiser(weights('rt_ldr.tza'), { device, ...options })).getRuntimeInfo();
     assert.equal(info.dynamicTile.targetTileTimeMs, info.targetSubmitMs);
     return info.targetSubmitMs;
   };
@@ -167,9 +207,9 @@ test('targetSubmitMs replaces dynamicTile.targetTileTimeMs', async () => {
   assert.equal(await target({ dynamicTile: { targetTileTimeMs: 30 } }), 30);
   assert.equal(await target({ targetSubmitMs: 8 }), 8);
   assert.equal(await target({ targetSubmitMs: 8, dynamicTile: { targetTileTimeMs: 30, minTileSize: 128 } }), 8);
-  const fixed = await initUNetFromBuffer(weights('rt_ldr.tza'), { device, targetSubmitMs: 8, dynamicTile: false });
+  const fixed = await loadDenoiser(weights('rt_ldr.tza'), { device, targetSubmitMs: 8, dynamicTile: false });
   assert.equal(fixed.getRuntimeInfo().dynamicTile.enabled, false);
-  await assert.rejects(initUNetFromBuffer(weights('rt_ldr.tza'), { device, tiling: 'whole' }), /Unsupported tiling/);
+  await assert.rejects(loadDenoiser(weights('rt_ldr.tza'), { device, tiling: 'whole' }), /Unsupported tiling/);
 });
 
 test('denoise resolves with the output and execution statistics', async () => {
