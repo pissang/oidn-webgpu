@@ -498,8 +498,12 @@ int main(int argc, char **argv) {
         &failed_features, ERR) == OIDNW_ERROR_INVALID_ARGUMENT && !failed_features,
         "NULL declaration accepted or feature output retained");
     oidnw_gpu_vulkan_requirements *invalid_requirements = nullptr;
+    constexpr uint32_t known_flags = OIDNW_GPU_VULKAN_FP32 | OIDNW_GPU_VULKAN_NO_SUBGROUPS |
+                                     OIDNW_GPU_VULKAN_NO_COOPERATIVE_MATRIX;
+    // Pick the first bit outside the public flag mask for both rejection checks.
+    constexpr uint32_t unknown_flag = (known_flags + 1u) & ~known_flags;
     auto invalid_query = query;
-    invalid_query.flags = 4;
+    invalid_query.flags |= unknown_flag;
     cpp_lifecycle::ensure(oidnw_gpu_vulkan_requirements_create(&invalid_query,
         &invalid_requirements, ERR) == OIDNW_ERROR_INVALID_ARGUMENT && !invalid_requirements,
         "invalid requirements flags accepted");
@@ -579,10 +583,10 @@ int main(int argc, char **argv) {
     if (oidnw_gpu_device_import_vulkan(&desc, &rejected, ERR) != OIDNW_ERROR_INVALID_ARGUMENT || rejected)
       throw std::runtime_error("duplicate feature structs accepted");
     device_create.pNext = chain;
-    desc.flags |= 4;
-    if (oidnw_gpu_device_import_vulkan(&desc, &rejected, ERR) != OIDNW_ERROR_INVALID_ARGUMENT || rejected)
+    auto invalid_import = desc;
+    invalid_import.flags |= unknown_flag;
+    if (oidnw_gpu_device_import_vulkan(&invalid_import, &rejected, ERR) != OIDNW_ERROR_INVALID_ARGUMENT || rejected)
       throw std::runtime_error("invalid import flags accepted");
-    desc.flags &= ~4u;
     auto declared_queue_count = queue_create.queueCount;
     queue_create.queueCount = 0;
     if (oidnw_gpu_device_import_vulkan(&desc, &rejected, ERR) != OIDNW_ERROR_INVALID_ARGUMENT || rejected)
