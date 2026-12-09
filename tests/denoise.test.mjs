@@ -96,7 +96,10 @@ test('loadDenoiser accepts an ArrayBuffer, a Uint8Array view, a string and a URL
       : { ok: true, status: 200, arrayBuffer: async () => bytes.slice().buffer };
   };
   try {
-    for (const source of [bytes.slice().buffer, bytes, padded.subarray(4, 4 + bytes.byteLength), '/w.tza',
+    // Node's Buffer#slice shares memory, so a Buffer subarray must be copied by its own bytes.
+    const prefixed = Buffer.concat([Buffer.alloc(16, 7), Buffer.from(bytes)]);
+    for (const source of [bytes.slice().buffer, bytes, padded.subarray(4, 4 + bytes.byteLength),
+      prefixed.subarray(16), '/w.tza',
       new URL('https://example.test/w.tza')]) {
       const denoiser = await loadDenoiser(source, { device, hdr: true });
       assert.ok(denoiser instanceof Denoiser);

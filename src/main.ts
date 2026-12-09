@@ -63,7 +63,8 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
     return bytes.buffer;
   }
-  return bytes.slice().buffer as ArrayBuffer;
+  // Copy only the view's bytes: Buffer#slice in Node shares memory instead of copying.
+  return new Uint8Array(bytes).buffer as ArrayBuffer;
 }
 
 /**
