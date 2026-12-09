@@ -349,12 +349,12 @@ class Denoiser {
         session.layeredKernels(executor) && plan.tiles.length > 1) {
       // Matches the automatic route that GPUBuffer inputs take on their first frame.
       if (executor.currentLayered(width, height)) return;
-      const layered = await session.activateLayeredNow(executor, width, height, session.hdr, () => true);
-      session.layeredRoutes.set(size, layered ? 'strips' : 'tiles');
-      if (layered) return;
+      // Staging keeps the resident workspace and outputs; the next denoise of this size takes over.
+      const staged = await session.stageLayered(executor, width, height, session.hdr);
+      session.layeredRoutes.set(size, staged ? 'strips' : 'tiles');
+      if (staged) return;
     }
-    const retired = session.layeredInUse ? undefined : session.native?.retireLayered?.();
-    if (retired) await retired;
+    // A strip workspace stays resident until a tiled run of another size retires it.
     await session.webnn?.prewarm(shapes);
     session.native?.prewarm(shapes);
   }

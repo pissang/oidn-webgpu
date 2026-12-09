@@ -352,7 +352,10 @@ export class NativeUNetExecutor extends NativeUNetCore {
       )));
       if (!isCurrent() || this._disposed) return undefined;
       const compiled = { plan, width, height, jobs, pipelines };
-      if (!bands.length && peak + this._tileWorkspaceBytes(tileShapes) + conversionBytes() <= LAYERED_BUDGET) {
+      // The resident workspace stays allocated until activation, so it counts
+      // toward the peak; otherwise allocation waits for activation to release it.
+      const resident = this._layered?.bytes ?? 0;
+      if (!bands.length && peak + resident + this._tileWorkspaceBytes(tileShapes) + conversionBytes() <= LAYERED_BUDGET) {
         const workspace = await this._allocateLayered(compiled);
         if (!isCurrent() || this._disposed) {
           workspace?.dispose();

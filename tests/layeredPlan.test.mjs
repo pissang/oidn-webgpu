@@ -135,3 +135,74 @@ test('covers padded and odd row windows without overlapping active arena binding
     assert.deepEqual(parts.map(({ rows }) => rows.start), [job.rows.start, ...parts.slice(0,-1).map(({ rows }) => rows.end)]);
   }
 });
+
+// A device that tracks the bytes of live buffers.
+function budgetDevice() {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32,
+    UNIFORM: 64, STORAGE: 128, INDIRECT: 256, QUERY_RESOLVE: 512
+  };
+  const device = {
+    live: 0,
+    peak: 0,
+    features: new Set(['shader-f16', 'subgroups']),
+    limits: {
+      maxComputeInvocationsPerWorkgroup: 256,
+      maxComputeWorkgroupSizeX: 256,
+      maxComputeWorkgroupSizeY: 256,
+      maxComputeWorkgroupSizeZ: 64,
+      maxComputeWorkgroupStorageSize: 32768,
+      maxComputeWorkgroupsPerDimension: 65_535,
+      maxStorageBufferBindingSize: 1024 * mib,
+      maxBufferSize: 4096 * mib,
+      minStorageBufferOffsetAlignment: 256,
+      minUniformBufferOffsetAlignment: 256
+    },
+    queue: { submit() {}, writeBuffer() {}, onSubmittedWorkDone: async () => {} },
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    createBuffer({ size, mappedAtCreation }) {
+      device.live += size;
+      device.peak = Math.max(device.peak, device.live);
+      let destroyed = false;
+      const data = new ArrayBuffer(mappedAtCreation ? size : 0);
+      return {
+        size,
+        getMappedRange: () => data,
+        unmap() {},
+        destroy() {
+          if (!destroyed) device.live -= size;
+          destroyed = true;
+        }
+      };
+    },
+    createShaderModule: () => ({}),
+    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+      copyBufferToBuffer() {},
+      finish: () => ({})
+    })
+  };
+  return device;
+}
+
+test('a strip workspace allocated ahead counts the resident workspace toward the budget', async () => {
+  const device = budgetDevice();
+  const executor = new NativeUNetExecutor(device, model(true), { precision: 'fp16' });
+  await executor.prepare();
+  const prepare = (height) => executor.prepareLayered(1920, height, true, 'pu', () => true, [], () => 0);
+  const first = await prepare(1080);
+  assert.ok(first && 'workspace' in first);
+  assert.ok(await executor.activateLayered(first, () => true, () => {}));
+  // Allocating 1920x1088 next to the resident 1920x1080 workspace would exceed 448 MiB.
+  const next = await prepare(1088);
+  assert.ok(next && 'bands' in next, 'allocation waits for activation');
+  assert.ok(device.peak <= 448 * mib, `peak ${(device.peak / mib).toFixed(1)} MiB`);
+  // Activation releases the resident workspace before it allocates.
+  assert.ok(await executor.activateLayered(next, () => true, () => {}));
+  assert.ok(device.peak <= 448 * mib, `peak ${(device.peak / mib).toFixed(1)} MiB`);
+  executor.dispose();
+});

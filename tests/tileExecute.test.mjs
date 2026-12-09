@@ -295,11 +295,14 @@ function createLayeredCandidate(settings = {}) {
         workspace.dispose();
         return undefined;
       }
+      // Like the executor, activation releases the previous workspace.
+      if (this.active && this.active !== workspace) this.active.dispose();
       this.active = workspace;
       return workspace;
     },
     tileFootprint: () => undefined,
     prepareLargerTileShapes() {},
+    prewarm() {},
     profileNextExecution() {},
     async getLastExecutionProfile() { return { layers: [] }; },
     prepareLayered(width, height) {
@@ -686,4 +689,26 @@ test('an abort from the first strip progress callback stops the run', async () =
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(calls, 1);
   assert.equal(unet.getRuntimeInfo().activeExecutionCount, 0);
+});
+
+test('preparing another size keeps the resident strip workspace until a run of that size', async () => {
+  const { unet, color, executor, attempts, frame } = createLayeredCandidate();
+  assert.equal(await frame(), true);
+  const resident = executor.active;
+  const width = color.width + 16;
+  const next = { data: Object.assign(new GPUBuffer(), { size: width * color.height * 16 }), width, height: color.height };
+  await unet.prepareForImage(width, color.height);
+  // The returned output and a run of the resident size keep their workspace.
+  assert.equal(executor.active, resident);
+  assert.equal(executor.disposed, 0);
+  assert.equal(await frame(), true);
+  assert.equal(executor.active, resident);
+  assert.equal(executor.disposed, 0);
+  await unet.prepareForImage(color.width, color.height, { tiling: 'tiles' });
+  assert.equal(executor.active, resident);
+  // The next run of the prepared size takes over the staged workspace.
+  assert.equal(await frame({ color: next }), true);
+  assert.deepEqual(attempts, [[color.width, color.height], [width, color.height]]);
+  assert.notEqual(executor.active, resident);
+  assert.equal(executor.disposed, 1);
 });

@@ -80,6 +80,8 @@ export class DenoiseSession {
 
   /** Route chosen by the first automatic run of an image size. */
   readonly layeredRoutes = new Map<string, 'tiles' | 'strips'>();
+  /** Strips prepared by prepareForImage, activated by the next run of that size. */
+  private _staged?: { size: string; prepared: PreparedLayered };
   defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   defaultGPUWorkspace?: { size: string; version: number; conversion?: GPUDataProcess };
   /** Workspace preparation that later runs wait for. */
@@ -153,6 +155,24 @@ export class DenoiseSession {
     return workspace?.size === size && workspace.version === version && workspace.conversion === this.tiles.conversion;
   }
 
+  /**
+   * Prepares strips for a size without touching the resident workspace,
+   * whose output a running or returned execution may still use. The next
+   * run of that size activates the staged preparation.
+   */
+  async stageLayered(executor: NativeUNetExecutor, width: number, height: number, hdr: boolean) {
+    const size = `${width}x${height}`;
+    if (this._staged?.size === size) return true;
+    this._discardStaged();
+    const isCurrent = () => !this.deviceLoss.lost;
+    const prepared = await this._prepareLayered(executor, width, height, hdr, isCurrent);
+    if (!prepared) return false;
+    this._discardStaged();
+    this._staged = { size, prepared };
+    return true;
+  }
+
+  /** Activates strips for a run, which takes ownership of the strip and tile outputs. */
   async activateLayeredNow(
     executor: NativeUNetExecutor,
     width: number,
@@ -161,12 +181,14 @@ export class DenoiseSession {
     isActive: () => boolean
   ): Promise<LayeredExecution | undefined> {
     const isCurrent = () => isActive() && !this.deviceLoss.lost;
+    const staged = this._staged;
     let prepared: PreparedLayered | undefined;
-    try {
-      prepared = await executor.prepareLayered(width, height, hdr, this.hdrTransfer, isCurrent, [],
-        () => this.tiles.conversion?.bufferBytes() ?? 0);
-    } catch {
-      return undefined;
+    if (staged?.size === `${width}x${height}`) {
+      this._staged = undefined;
+      prepared = staged.prepared;
+    } else {
+      this._discardStaged();
+      prepared = await this._prepareLayered(executor, width, height, hdr, isCurrent);
     }
     if (!prepared) return undefined;
     if (!isCurrent()) {
@@ -177,11 +199,44 @@ export class DenoiseSession {
     return executor.activateLayered(prepared, isCurrent, () => this.tiles.releaseConversion());
   }
 
+  private async _prepareLayered(
+    executor: NativeUNetExecutor,
+    width: number,
+    height: number,
+    hdr: boolean,
+    isCurrent: () => boolean
+  ): Promise<PreparedLayered | undefined> {
+    let prepared: PreparedLayered | undefined;
+    try {
+      prepared = await executor.prepareLayered(width, height, hdr, this.hdrTransfer, isCurrent, [],
+        () => this.tiles.conversion?.bufferBytes() ?? 0);
+    } catch {
+      return undefined;
+    }
+    if (prepared && !isCurrent()) {
+      if ('workspace' in prepared) prepared.workspace.dispose();
+      return undefined;
+    }
+    return prepared;
+  }
+
+  /** The staged strip preparation's size, if any. */
+  get stagedLayeredSize() {
+    return this._staged?.size;
+  }
+
+  private _discardStaged() {
+    const staged = this._staged;
+    this._staged = undefined;
+    if (staged && 'workspace' in staged.prepared) staged.prepared.workspace.dispose();
+  }
+
   canProfile() {
     return !!this.native && !!this.device.features?.has('timestamp-query');
   }
 
   dispose() {
+    this._discardStaged();
     this.layeredRoutes.clear();
     this.tiles.dispose();
     this.native?.dispose();

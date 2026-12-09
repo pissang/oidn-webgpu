@@ -261,6 +261,11 @@ export class LayeredExecution {
     this._device.queue.submit([encoder.finish()]);
   }
 
+  /** Bytes of the buffers this workspace owns. */
+  get bytes() {
+    return this._params.size + this._arena.size + this.output.size;
+  }
+
   dispose() {
     this._disposed = true;
     for (const buffer of [this._params, this._arena, this.output]) {

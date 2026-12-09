@@ -176,6 +176,11 @@ await denoiser.prepareForImage(width, height, { tiling: 'none' }); // when you p
 
 `prepareForImage` also accepts `tiling` and `tileOverlap`. Pass the same values you will pass to `denoise`; without `tiling` it uses `DenoiserOptions.tiling`. With default options it prepares the row strips that FP16 GPUBuffer inputs use, when the image takes several tiles. Automatic larger tiles may allocate GPU buffers later.
 
+Preparing never releases buffers that a running or completed `denoise` call uses:
+
+- The strip workspace and output of the current image size stay valid. The next `denoise` of the prepared size takes over and releases the previous strips and the previous `output.data`.
+- Prepared strips are allocated ahead only when they and the resident strips together fit the 448 MiB budget. Otherwise `prepareForImage` compiles the shaders, and the next `denoise` of that size allocates the strips after releasing the previous ones.
+
 ### Tiling and scheduling
 
 `tiling` selects the spatial partitioning, as a `DenoiserOptions` default or per `denoise` and `prepareForImage` call (the per-call value wins):
