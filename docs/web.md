@@ -46,10 +46,8 @@ A string or URL is fetched; a non-OK HTTP status rejects. The promise resolves a
 | `hdrTransfer` | `'pu' \| 'log'` | `'pu'` | `'log'` for RTLightmap weights. Ignored for LDR. |
 | `precision` | `'auto' \| 'fp16' \| 'fp32'` | `'auto'` | `auto` uses FP16 when the device has `shader-f16`. `fp16` throws without it. FP16 output differs slightly from FP32. |
 | `quality` | `'high' \| 'balanced' \| 'fast'` | `'high'` | Selects a [quality tier](#quality). `fast` is experimental. |
-| `tiling` | `'auto' \| 'none' \| 'tiles'` | `'auto'` | Default spatial partitioning of each `denoise` call; see [Tiling](#tiling-and-scheduling). |
+| `tiling` | `Tiling` | `'auto'` | Default spatial partitioning of each `denoise` call: `'auto'`, `'none'`, `'tiles'` or `{ tileSize }`; see [Tiling](#tiling-and-scheduling). |
 | `targetSubmitMs` | `number` | `16` | GPU time to aim for per submission, in milliseconds, for rectangular tiles and row strips. |
-| `maxTileSize` | `number` | `512` | Hard upper bound for an output tile edge, in pixels. Setting it disables row strips and automatic larger tiles. |
-| `dynamicTile` | `boolean` | `true` | Adaptive tile size. `false` always uses `maxTileSize` for deterministic rectangular tiling. The object form is [deprecated](#deprecated-apis). |
 | `modelSpec` | `UNetModelSpec` | detected | Graph for weights that no built-in descriptor matches; see [New or custom OIDN models](#new-or-custom-oidn-models). |
 | `experimental` | `ExperimentalOptions` | `{}` | `engine`, `kernel`, `gemm`, `subgroupMatrix`; see [Experimental options](#experimental-options). |
 
@@ -90,7 +88,7 @@ const { output, stats, profile } = await denoiser.denoise({ color, albedo, norma
 | --- | --- | --- | --- |
 | `signal` | `AbortSignal` | | Cancels the run; see the contract below. |
 | `progress(output, tileData, tile, index, count)` | callback, may return a promise | | Called after each tile or strip is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
-| `tiling` | `'auto' \| 'none' \| 'tiles'` | `DenoiserOptions.tiling` | Spatial partitioning. `'none'` processes the image as one tile, ignoring `maxTileSize`, when it fits the device's buffer and dispatch limits; otherwise it uses `'auto'`. `'tiles'` uses rectangular tiles of at most `maxTileSize`. See [Tiling](#tiling-and-scheduling). |
+| `tiling` | `Tiling` | `DenoiserOptions.tiling` | Spatial partitioning; see [Tiling](#tiling-and-scheduling). |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between GPU submissions; see [Tiling](#tiling-and-scheduling). |
 | `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Advanced. Context added on each edge shared with another tile. Smaller is faster, with a risk of visible seams. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
@@ -180,7 +178,18 @@ await denoiser.prepareForImage(width, height, { tiling: 'none' }); // when you p
 
 ### Tiling and scheduling
 
-Large images are split into balanced rectangular tiles. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
+`tiling` selects the spatial partitioning, as a `DenoiserOptions` default or per `denoise` and `prepareForImage` call (the per-call value wins):
+
+| `tiling` | Behavior |
+| --- | --- |
+| `'auto'` (default) | The library chooses one tile, row strips or rectangular tiles, as described below. |
+| `'none'` | One tile for the whole image when it fits the device's buffer and dispatch limits; otherwise `'auto'`. One tile is about 6–10% faster than row strips on an Apple M4 Max but submits the whole network at once. |
+| `'tiles'` | Rectangular tiles whose output edge adapts between 256 and 512 pixels toward `targetSubmitMs`. |
+| `{ tileSize: number }` | Fixed rectangular tiles with this output edge in pixels, aligned down to a multiple of 16 (minimum 16). Deterministic: no row strips, no automatic larger tiles and no adaptation. `tileSize` must be a positive integer. |
+
+An unsupported value makes `loadDenoiser` and `denoise` reject. `stats.tiling` reports what ran: `'none'`, `'tiles'` or `'strips'`; a `{ tileSize }` run reports `'tiles'`, or `'none'` when the image fits one tile.
+
+Rectangular tiles are balanced. Each tile adds `tileOverlap` context only on edges shared with another tile. A tiled image uses up to two input tile sizes.
 
 For built-in models using FP16 GPUBuffer inputs, an image that needs more than one initial tile runs as full-width row strips from its first frame. Strips compute the full-resolution layers in row bands and the downsampled layers over the whole image, so they recompute almost no overlap; on an Apple M4 Max they took 6–10% longer than one whole-image tile. Small and Standard weights require subgroups for this path. The estimated library peak must fit within **448 MiB**, including weights, workspace and output. The first frame of each image size waits for strip shader compilation; call `prepareForImage` while a loading state is visible to compile them earlier. Budget separately for the input buffers supplied by the caller.
 
@@ -194,9 +203,9 @@ The device's `maxBufferSize`, `maxStorageBufferBindingSize`, and `maxComputeWork
 | Small (`rt_hdr_alb_nrm_small`) | 3440 × 1935 | 3840 × 2160 |
 | Large (`rt_hdr_calb_cnrm_large`) | 2208 × 1242 | 2688 × 1512 |
 
-The default `maxTileSize` is 512. With `dynamicTile` enabled, the smoothed P75 GPU time of completed rectangular tiled executions moves the tile size used by the next execution toward `targetSubmitMs`, in 16-pixel steps between 256 and `maxTileSize`, starting at 432. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
+Adaptive rectangular tiles (`'auto'` and `'tiles'`) start at 432 pixels. The smoothed P75 GPU time of completed tiled executions moves the edge used by the next execution toward `targetSubmitMs` in 16-pixel steps between 256 and 512. The cold first tile, cancelled executions and single-tile executions are ignored, and each layout is kept for at least two executions.
 
-Set `maxTileSize`, `dynamicTile: false`, `tiling: 'tiles'` or `tileOverlap` to control tiling explicitly; these bypass row strips and automatic larger tiles. `tiling: 'none'` processes the image as one tile when it fits; one tile is about 6–10% faster than row strips on an Apple M4 Max but submits the whole network at once. Pass `dynamicTile: false` to always use the configured `maxTileSize` for deterministic tiling.
+`tiling: 'tiles'`, `{ tileSize }` and an explicit `tileOverlap` bypass row strips and automatic larger tiles.
 
 With the default overlap, the default WGSL kernels produce the same output for whole-image and tiled execution at a given precision. Setting `tileOverlap` bypasses automatic switching. Reducing it can change the output near tile boundaries.
 
@@ -248,7 +257,7 @@ The 4K strip path uses the original kernels. On an M4 Max in Chrome 158, enablin
 }
 ```
 
-`tiling` is the default from `DenoiserOptions`. `lastExecution.tiling` reports the partitioning that ran: `'none'` (one tile), `'tiles'` (rectangular tiles) or `'strips'` (row strips; `tileRows` counts strips). `denoise` returns the same statistics as `stats`.
+`tiling` is the default from `DenoiserOptions` and may be a `{ tileSize }` object. `dynamicTile` reports the tile controller configured by the deprecated `maxTileSize` and `dynamicTile` options. `lastExecution.tiling` reports the partitioning that ran: `'none'` (one tile), `'tiles'` (rectangular tiles) or `'strips'` (row strips; `tileRows` counts strips). `denoise` returns the same statistics as `stats`.
 
 Per-layer GPU timings need `timestamp-query` on the device and the WGSL engine:
 
@@ -317,6 +326,9 @@ Every form below keeps working in 0.7.x without warnings.
 | `UNetOptions`, `UNetExecutionStats`, `UNetEngineSetting` types | `DenoiserOptions`, `DenoiseStats`, `EngineSetting`. |
 | `aux` that only restates the weights | Omit it; it is inferred. |
 | Top-level `engine`, `kernel`, `gemm`, `subgroupMatrix` | `experimental: { engine, kernel, gemm, subgroupMatrix }`. A field in `experimental` wins over the top-level one. |
-| `dynamicTile: { initialTileSize, minTileSize, adjustmentStep, targetTileTimeMs }` | `targetSubmitMs` for the time target; `maxTileSize` or `dynamicTile: false` for fixed sizes. The fields keep their effect; `targetTileTimeMs` applies when `targetSubmitMs` is not set. |
+| `maxTileSize: N` with `dynamicTile: false` | `tiling: { tileSize: N }`. |
+| `maxTileSize` used to opt out of row strips | `tiling: 'tiles'`. Adaptive `'tiles'` caps the edge at 512 pixels. |
+| `maxTileSize` and `dynamicTile` in general | When `tiling` is not given, both keep their behavior: `maxTileSize` disables row strips and automatic larger tiles and caps adaptive tiles; `dynamicTile: false` fixes the tile size at `maxTileSize` (default 512). An explicit `tiling`, as the default or per call, takes precedence over both. `dynamicTile: true` can be removed. |
+| `dynamicTile: { initialTileSize, minTileSize, adjustmentStep, targetTileTimeMs }` | `targetSubmitMs` for the time target; `tiling: { tileSize }` for fixed sizes. The fields keep tuning adaptive tiles, also under an explicit `tiling`; `targetTileTimeMs` applies when `targetSubmitMs` is not set. |
 | `denoiser.profileNextExecution()` and `denoiser.getLastExecutionProfile()` | `denoise(..., { profile: true })` and the result's `profile`. `profileNextExecution()` also applies to the next `denoise` call, but only `profile: true` puts the profile in the result. |
 | Low-level names from `oidn-webgpu` | The same names from `oidn-webgpu/advanced`; see [Low-level exports](#low-level-exports). |

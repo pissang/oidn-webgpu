@@ -638,3 +638,60 @@ test('uses one device-loss observer and releases completed execution closures', 
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(unet._activeExecutionFailures.size, 0);
 });
+
+test('tiling tileSize runs fixed rectangular tiles without strips or adaptation', async () => {
+  const { unet, color, attempts, frame } = createLayeredCandidate();
+  let observed = 0;
+  unet._dynamicTileController = { tileSize: 432, minTileSize: 256, targetTileTimeMs: 16, enabled: true,
+    observe() { observed++; } };
+  for (const [tileSize, aligned] of [[256, 256], [250, 240], [8, 16]]) {
+    assert.equal(await frame({ tiling: { tileSize } }), false);
+    const expected = planTileGrid(color.width, color.height, aligned, 96);
+    assert.equal(unet._lastExecution.tileCount, expected.tiles.length);
+    assert.equal(unet._lastExecution.tiling, 'tiles');
+  }
+  assert.deepEqual(attempts, []);
+  assert.equal(observed, 0);
+  // A size that fits one fixed tile reports 'none'.
+  assert.equal(await frame({ tiling: { tileSize: 2048 } }), false);
+  assert.equal(unet._lastExecution.tiling, 'none');
+  // The default tiling can be fixed too; a per-call value overrides it.
+  unet._defaultTiling = { tileSize: 640 };
+  unet._defaultTilingExplicit = true;
+  assert.equal(await frame(), false);
+  assert.equal(unet._lastExecution.tileCount, planTileGrid(color.width, color.height, 640, 96).tiles.length);
+  assert.equal(await frame({ tiling: 'auto' }), true);
+});
+
+test('invalid tiling values throw from tileExecute and reject from denoise', async () => {
+  const unet = createUNet(async () => {});
+  for (const tiling of ['whole', { tileSize: 0 }, { tileSize: -16 }, { tileSize: 1.5 }, { tileSize: '256' }, {}, null]) {
+    assert.throws(() => unet.tileExecute({ color: new ImageData(32, 16), tiling, done() {} }), /Unsupported tiling/);
+    await assert.rejects(unet.denoise({ color: new ImageData(32, 16) }, { tiling }), /Unsupported tiling/);
+  }
+  await assert.rejects(unet.prepareForImage(32, 16, { tiling: { tileSize: 0 } }), /Unsupported tiling/);
+});
+
+test('explicit tiling overrides the deprecated maxTileSize and dynamicTile false', async () => {
+  const { unet, color, frame } = createLayeredCandidate();
+  // State of a denoiser created with maxTileSize or dynamicTile: false.
+  unet._preferLargerGPUTiles = false;
+  unet._autoRoutingKernels = true;
+  unet._dynamicTileController = { tileSize: 128, minTileSize: 128, targetTileTimeMs: 16, enabled: false, observe() {} };
+  unet._tilingTileController = { tileSize: 432, minTileSize: 256, targetTileTimeMs: 16, enabled: true, observe() {} };
+  const legacyPlan = planTileGrid(color.width, color.height, 128, 96);
+  const adaptivePlan = planTileGrid(color.width, color.height, 432, 96);
+  // Without tiling, the deprecated options keep their behavior.
+  assert.equal(await frame(), false);
+  assert.equal(unet._lastExecution.tileCount, legacyPlan.tiles.length);
+  assert.equal(await frame({ wholeImage: false }), false);
+  assert.equal(unet._lastExecution.tileCount, legacyPlan.tiles.length);
+  // Explicit 'tiles' uses adaptive 512 px tiles and 'auto' routes to strips.
+  assert.equal(await frame({ tiling: 'tiles' }), false);
+  assert.equal(unet._lastExecution.tileCount, adaptivePlan.tiles.length);
+  assert.equal(await frame({ tiling: 'auto' }), true);
+  // An explicit default counts as explicit too.
+  unet._defaultTilingExplicit = true;
+  unet._defaultTiling = 'auto';
+  assert.equal(await frame(), true);
+});

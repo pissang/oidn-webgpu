@@ -83,6 +83,11 @@ const engineSetting: EngineSetting = 'wgsl';
 const legacyEngine: UNetEngineSetting = engineSetting;
 // @ts-expect-error Unknown tiling mode.
 void loadDenoiser(tza, { device, tiling: 'whole' });
+void loadDenoiser(tza, { device, tiling: { tileSize: 256 } });
+// @ts-expect-error tileSize is a number of pixels.
+void loadDenoiser(tza, { device, tiling: { tileSize: 'x' } });
+// Deprecated tiling options still type-check.
+void loadDenoiser(tza, { device, maxTileSize: 256, dynamicTile: false });
 // @ts-expect-error Unknown experimental engine.
 void loadDenoiser(tza, { experimental: { engine: 'cpu' } });
 // @ts-expect-error Weights are a URL, a string or bytes.
@@ -120,6 +125,14 @@ async function denoiseWithFloatGuides() {
   const notPixels: Float32Array = gpu.output.data;
   // @ts-expect-error Unknown tiling mode.
   void denoiser.denoise({ color: byteImage }, { tiling: 'whole' });
+  await denoiser.denoise({ color: byteImage }, { tiling: { tileSize: 384 } });
+  void denoiser.prepareForImage(64, 64, { tiling: { tileSize: 384 } });
+  // @ts-expect-error tileSize is required in the object form.
+  void denoiser.denoise({ color: byteImage }, { tiling: {} });
+  // @ts-expect-error tileSize is a number of pixels.
+  void denoiser.denoise({ color: byteImage }, { tiling: { tileSize: 'x' } });
+  const fixedDefault: Tiling = { tileSize: 512 };
+  void fixedDefault;
   // @ts-expect-error denoise takes an AbortSignal, not a callback.
   void denoiser.denoise({ color: byteImage }, { signal: () => {} });
   // @ts-expect-error wholeImage is only accepted by the deprecated tileExecute.

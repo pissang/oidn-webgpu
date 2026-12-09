@@ -317,3 +317,39 @@ test('denoise rejects validation, execution and progress failures', async () => 
     progressFailure
   );
 });
+
+test('tiling options resolve against the deprecated maxTileSize and dynamicTile', async () => {
+  const device = fakeDevice();
+  const load = (options) => loadDenoiser(weights('rt_hdr_alb_nrm_small.tza'), { device, hdr: true, ...options });
+  const plain = await load({});
+  assert.equal(plain._resolveTiling(1280, 720).preferLarger, true);
+  assert.equal(plain._resolveTiling(1280, 720, 'tiles').controller.maxTileSize, 512);
+
+  for (const legacy of [{ maxTileSize: 256 }, { dynamicTile: false }, { maxTileSize: 256, dynamicTile: false }]) {
+    const denoiser = await load(legacy);
+    const implicit = denoiser._resolveTiling(1280, 720);
+    assert.equal(implicit.preferLarger, false);
+    assert.equal(implicit.controller, denoiser._dynamicTileController);
+    for (const tiling of ['auto', 'tiles']) {
+      const explicit = denoiser._resolveTiling(1280, 720, tiling);
+      assert.equal(explicit.preferLarger, true);
+      assert.equal(explicit.controller.maxTileSize, 512);
+      assert.equal(explicit.controller.enabled, true);
+    }
+    const byDefault = await load({ ...legacy, tiling: 'auto' });
+    assert.equal(byDefault._resolveTiling(1280, 720).preferLarger, true);
+    // getRuntimeInfo keeps reporting the deprecated controller.
+    assert.equal(denoiser.getRuntimeInfo().dynamicTile.maxTileSize, legacy.maxTileSize ?? 512);
+  }
+
+  const fixed = await load({ tiling: { tileSize: 300 }, targetSubmitMs: 10, maxTileSize: 128 });
+  assert.deepEqual(fixed.getRuntimeInfo().tiling, { tileSize: 300 });
+  assert.equal(fixed.getRuntimeInfo().targetSubmitMs, 10);
+  const resolved = fixed._resolveTiling(1280, 720);
+  assert.equal(resolved.fixedTileSize, 288);
+  assert.equal(resolved.preferLarger, false);
+  assert.equal(fixed._resolveTiling(1280, 720, 'auto').fixedTileSize, undefined);
+  for (const tileSize of [0, 2.5, '64']) {
+    await assert.rejects(load({ tiling: { tileSize } }), /Unsupported tiling/);
+  }
+});

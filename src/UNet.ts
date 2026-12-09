@@ -83,7 +83,11 @@ export interface DenoiserOptions {
   precision?: NativeUNetPrecisionSetting;
   /** Denoising quality. Defaults to 'high'; 'balanced' currently aliases 'high'. The 'fast' tier is experimental. */
   quality?: Quality;
-  /** Default spatial partitioning of each `denoise` call. Defaults to `'auto'`. */
+  /**
+   * Default spatial partitioning of each `denoise` call. Defaults to `'auto'`.
+   * An explicit value takes precedence over the deprecated `maxTileSize` and
+   * `dynamicTile: false`.
+   */
   tiling?: Tiling;
   /**
    * GPU time to aim for per submission, in milliseconds, for rectangular
@@ -92,15 +96,18 @@ export interface DenoiserOptions {
   targetSubmitMs?: number;
   /**
    * Hard upper bound for an output tile edge in pixels. Defaults to 512.
-   * Setting it disables row strips and automatic larger tiles.
+   * Setting it disables row strips and automatic larger tiles unless
+   * `tiling` is given explicitly.
+   * @deprecated Use `tiling: { tileSize }` for fixed tiles or
+   * `tiling: 'tiles'` to opt out of row strips.
    */
   maxTileSize?: number;
   /**
    * Adaptive tile size. Enabled by default. `false` always uses
-   * `maxTileSize` for deterministic rectangular tiling.
-   *
-   * The object form is deprecated: use `targetSubmitMs` instead of
-   * `targetTileTimeMs`. Its fields keep working.
+   * `maxTileSize` for deterministic rectangular tiling unless `tiling` is
+   * given explicitly. The object fields keep tuning adaptive tiles.
+   * @deprecated Use `tiling: { tileSize }` for fixed tiles and
+   * `targetSubmitMs` for the time target; `dynamicTile: true` can be removed.
    */
   dynamicTile?: DynamicTileSetting;
   /** Versioned topology descriptor for future/custom OIDN TZA models. */
@@ -212,11 +219,33 @@ function abortError() {
 }
 
 /**
- * Spatial partitioning of an image. `'auto'` lets the library choose,
- * `'none'` processes the whole image at once when it fits the device limits,
- * and `'tiles'` uses rectangular tiles of at most `maxTileSize`.
+ * Spatial partitioning of an image.
+ * - `'auto'` lets the library choose one tile, row strips or rectangular tiles.
+ * - `'none'` processes the whole image at once when it fits the device limits
+ *   and otherwise falls back to `'auto'`.
+ * - `'tiles'` uses rectangular tiles whose edge adapts between 256 and 512
+ *   pixels toward `targetSubmitMs`.
+ * - `{ tileSize }` uses fixed rectangular tiles with this output edge in
+ *   pixels, aligned down to a multiple of 16 (at least 16).
  */
-export type Tiling = 'auto' | 'none' | 'tiles';
+export type Tiling = 'auto' | 'none' | 'tiles' | { tileSize: number };
+
+interface ResolvedTiling {
+  mode: 'auto' | 'none' | 'tiles';
+  /** Set for `{ tileSize }`: aligned fixed output tile edge. */
+  fixedTileSize?: number;
+  controller: DynamicTileController;
+  preferLarger: boolean;
+}
+
+function validateTiling(tiling: unknown): asserts tiling is Tiling {
+  if (tiling === 'auto' || tiling === 'none' || tiling === 'tiles') return;
+  if (typeof tiling === 'object' && tiling !== null) {
+    const { tileSize } = tiling as { tileSize?: unknown };
+    if (typeof tileSize === 'number' && Number.isInteger(tileSize) && tileSize > 0) return;
+  }
+  throw new Error(`Unsupported tiling: ${JSON.stringify(tiling)}`);
+}
 
 /** @deprecated Use `DenoiseStats`. */
 export type UNetExecutionStats = DenoiseStats;
@@ -267,8 +296,14 @@ class Denoiser {
   private _quality: Quality;
   private _defaultTiling: Tiling = 'auto';
 
+  /** Tile sizing for runs without an explicit `tiling`; honors the deprecated options. */
   private _dynamicTileController: DynamicTileController;
+  /** Adaptive 512 px tiling for explicit `tiling` when deprecated options changed the default. */
+  private _tilingTileController?: DynamicTileController;
+  private _defaultTilingExplicit = false;
   private _preferLargerGPUTiles = false;
+  /** Automatic routing eligibility ignoring `maxTileSize` and `dynamicTile: false`. */
+  private _autoRoutingKernels?: boolean;
   private _defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   private _defaultGPUWorkspace?: { size: string; version: number; conversion?: GPUDataProcess };
   private _layeredRoutes = new Map<string, 'tiles' | 'strips'>();
@@ -297,12 +332,11 @@ class Denoiser {
     this._engine = engine ?? 'auto';
     this._quality = opts.quality ?? 'high';
     this._defaultTiling = opts.tiling ?? 'auto';
+    this._defaultTilingExplicit = opts.tiling !== undefined;
     if (this._quality !== 'high' && this._quality !== 'balanced' && this._quality !== 'fast') {
       throw new Error(`Unsupported quality: ${this._quality}`);
     }
-    if (this._defaultTiling !== 'auto' && this._defaultTiling !== 'none' && this._defaultTiling !== 'tiles') {
-      throw new Error(`Unsupported tiling: ${this._defaultTiling}`);
-    }
+    validateTiling(this._defaultTiling);
     const modelSpec = opts.modelSpec ?? detectUNetModelSpec(hostTensors);
     const validatedModel = validateUNetModel(hostTensors, modelSpec);
     this._modelSpec = validatedModel.spec;
@@ -319,14 +353,16 @@ class Denoiser {
     }
 
     // targetSubmitMs replaces the deprecated dynamicTile.targetTileTimeMs.
-    const dynamicTile = opts.dynamicTile === false ? false : {
+    const adaptiveTile = {
       ...(typeof opts.dynamicTile === 'object' ? opts.dynamicTile : {}),
       ...(opts.targetSubmitMs !== undefined ? { targetTileTimeMs: opts.targetSubmitMs } : {})
     };
+    const legacyFixedTiling = opts.maxTileSize !== undefined || opts.dynamicTile === false;
     this._dynamicTileController = new DynamicTileController(
       opts.maxTileSize ?? 512,
-      dynamicTile
+      opts.dynamicTile === false ? false : adaptiveTile
     );
+    if (legacyFixedTiling) this._tilingTileController = new DynamicTileController(512, adaptiveTile);
 
     this._device = device;
     this._observeDeviceLoss();
@@ -348,10 +384,10 @@ class Denoiser {
           subgroupMatrix
         }
       );
-      this._preferLargerGPUTiles = (modelSpec === OIDN_UNET_SMALL_SPEC || modelSpec === OIDN_UNET_LARGE_SPEC) &&
+      this._autoRoutingKernels = (modelSpec === OIDN_UNET_SMALL_SPEC || modelSpec === OIDN_UNET_LARGE_SPEC) &&
         this._nativeExecutor.precision === 'fp16' && this._nativeExecutor.kernelSetting === 'auto' &&
-        gemm === undefined && subgroupMatrix === undefined && opts.maxTileSize === undefined &&
-        opts.dynamicTile !== false;
+        gemm === undefined && subgroupMatrix === undefined;
+      this._preferLargerGPUTiles = this._autoRoutingKernels && !legacyFixedTiling;
     }
   }
 
@@ -360,11 +396,27 @@ class Denoiser {
     return workspace?.size === size && workspace.version === version && workspace.conversion === this._dataProcessGPU;
   }
 
-  private _resolveTiling(width: number, height: number, tiling?: Tiling, wholeImage?: boolean): Tiling {
+  /**
+   * Resolves the partitioning of one run. An explicit `tiling` (per call or
+   * as the default) ignores the deprecated `maxTileSize` and
+   * `dynamicTile: false`; the deprecated `wholeImage` alias does not.
+   */
+  private _resolveTiling(width: number, height: number, tiling?: Tiling, wholeImage?: boolean): ResolvedTiling {
+    if (tiling !== undefined) validateTiling(tiling);
+    const explicit = tiling !== undefined || (wholeImage === undefined && this._defaultTilingExplicit === true);
     const requested = tiling ??
       (wholeImage === undefined ? this._defaultTiling ?? 'auto' : wholeImage ? 'none' : 'tiles');
-    if (requested !== 'none' || this._wholeImageFits(width, height)) return requested;
-    return 'auto';
+    const controller = explicit
+      ? this._tilingTileController ?? this._dynamicTileController
+      : this._dynamicTileController;
+    if (typeof requested === 'object') {
+      const fixedTileSize = Math.max(OIDN_TILE_ALIGNMENT,
+        Math.floor(requested.tileSize / OIDN_TILE_ALIGNMENT) * OIDN_TILE_ALIGNMENT);
+      return { mode: 'tiles', fixedTileSize, controller, preferLarger: false };
+    }
+    const preferLarger = explicit ? this._autoRoutingKernels ?? this._preferLargerGPUTiles : this._preferLargerGPUTiles;
+    const mode = requested !== 'none' || this._wholeImageFits(width, height) ? requested : 'auto';
+    return { mode, controller, preferLarger };
   }
 
   /** Checks one whole-image tile against the device's buffer and dispatch limits. */
@@ -421,10 +473,10 @@ class Denoiser {
         this._modelSpec.receptiveField / 2,
         OIDN_TILE_ALIGNMENT
       );
-      const outputTileEdges = [
-        this._dynamicTileController.tileSize,
-        this._dynamicTileController.minTileSize
-      ];
+      const { controller, fixedTileSize } = this._resolveTiling(1, 1);
+      const outputTileEdges = fixedTileSize === undefined
+        ? [controller.tileSize, controller.minTileSize]
+        : [fixedTileSize];
       await this._webNNExecutor.prewarm(
         [...new Set(outputTileEdges)].map((edge) => ({
           width: edge + 2 * overlap,
@@ -450,7 +502,8 @@ class Denoiser {
       wholeImage?: boolean;
     } = {}
   ) {
-    const tiling = this._resolveTiling(width, height, options.tiling, options.wholeImage);
+    const resolved = this._resolveTiling(width, height, options.tiling, options.wholeImage);
+    const tiling = resolved.mode;
     const defaultTileOverlap = roundUp(
       this._modelSpec.receptiveField / 2,
       OIDN_TILE_ALIGNMENT
@@ -463,7 +516,7 @@ class Denoiser {
       height,
       tiling === 'none'
         ? roundUp(Math.max(width, height), OIDN_TILE_ALIGNMENT)
-        : this._dynamicTileController.tileSize,
+        : resolved.fixedTileSize ?? resolved.controller.tileSize,
       resolvedTileOverlap
     );
     const shapes = tileInputShapes(plan);
@@ -473,7 +526,7 @@ class Denoiser {
     const executor = this._nativeExecutor;
     const route = this._layeredRoutes.get(size);
     if (tiling === 'auto' && options.tileOverlap === undefined && executor &&
-        this._preferLargerGPUTiles && route !== 'tiles' && !this._layeredInUse &&
+        resolved.preferLarger && route !== 'tiles' && !this._layeredInUse &&
         (executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC) && plan.tiles.length > 1) {
       // Matches the automatic route that GPUBuffer inputs take on their first frame.
       if (executor.currentLayered(width, height)) return;
@@ -498,7 +551,7 @@ class Denoiser {
       /** Default spatial partitioning of `denoise` calls. */
       tiling: this._defaultTiling ?? 'auto',
       /** GPU time to aim for per submission, in milliseconds. */
-      targetSubmitMs: this._dynamicTileController.targetTileTimeMs,
+      targetSubmitMs: (this._tilingTileController ?? this._dynamicTileController).targetTileTimeMs,
       kernel: this._nativeExecutor
         ? {
             configured: this._nativeExecutor.kernelSetting,
@@ -925,9 +978,12 @@ class Denoiser {
     const width = color.width;
     const height = color.height;
     const imageSize = `${width}x${height}`;
-    const adaptiveTileSize = this._dynamicTileController.tileSize;
+    const resolvedTiling = this._resolveTiling(width, height, requestedTiling, wholeImage);
+    const tileController = resolvedTiling.controller;
+    const fixedTileSize = resolvedTiling.fixedTileSize;
+    const adaptiveTileSize = fixedTileSize ?? tileController.tileSize;
     // The planner aligns the maximum down, so round up to keep one tile.
-    const tiling = this._resolveTiling(width, height, requestedTiling, wholeImage);
+    const tiling = resolvedTiling.mode;
     const requestedTileSize = tiling === 'none'
       ? roundUp(Math.max(width, height), OIDN_TILE_ALIGNMENT)
       : adaptiveTileSize;
@@ -946,7 +1002,7 @@ class Denoiser {
     );
     let plan = fallbackPlan;
     let defaultPlanner: DefaultGPUTilePlanner | undefined;
-    if (this._preferLargerGPUTiles && tiling === 'auto' && tileOverlap === undefined && !denoiseAlpha) {
+    if (resolvedTiling.preferLarger && tiling === 'auto' && tileOverlap === undefined && !denoiseAlpha) {
       const limits = this._device.limits;
       const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
       if ([color, albedo, normal].every((image) =>
@@ -1173,8 +1229,9 @@ class Denoiser {
         } else {
           this._defaultGPUWorkspace = undefined;
         }
-        if (!coldWorkspace && !profileImage && plan === fallbackPlan && plan.tiles.length > 1 && this._dynamicTileController.enabled) {
-          this._dynamicTileController.observe(tileTimesMs);
+        if (!coldWorkspace && !profileImage && plan === fallbackPlan && plan.tiles.length > 1 &&
+            fixedTileSize === undefined && tileController.enabled) {
+          tileController.observe(tileTimesMs);
         }
         // GPU inference is complete; device loss can no longer affect this
         // execution. Deregister before the user callback resolves so a
@@ -1208,7 +1265,7 @@ class Denoiser {
         let stripe = 0;
         for (let first = 0; first < jobs.length;) {
           if (state !== 'active') return;
-          const batch = layered.nextBatch(first, this._dynamicTileController.targetTileTimeMs);
+          const batch = layered.nextBatch(first, tileController.targetTileTimeMs);
           const start = now();
           layered.submit(inputBuffers, first, batch.end, first === 0 && !!progress, profile);
           const gpuDone = this._device.queue.onSubmittedWorkDone().then(now);
@@ -1272,7 +1329,7 @@ class Denoiser {
       if (state !== 'active') return;
       const executor = this._nativeExecutor;
       if (defaultPlanner && executor) {
-        const { minTileSize, targetTileTimeMs } = this._dynamicTileController;
+        const { minTileSize, targetTileTimeMs } = tileController;
         const limits = this._device.limits;
         const route = this._layeredRoutes.get(imageSize);
         const layeredKernels = executor.subgroupsAvailable || this._modelSpec === OIDN_UNET_LARGE_SPEC;

@@ -27,7 +27,6 @@ export type {
 export type { Tile } from './process';
 export type { Quality } from './quality.js';
 export type { HDRTransfer } from './process';
-export type { DynamicTileSetting } from './tileScheduler';
 export type { UNetModelSpec } from './modelSpec';
 export type {
   NativeSubgroupMatrixOptions,
@@ -158,8 +157,10 @@ export const WebNNUNetExecutor = advanced.WebNNUNetExecutor;
 /** @deprecated Import from `oidn-webgpu/advanced`. */
 export type WebNNUNetExecutor = advanced.WebNNUNetExecutor;
 
-/** @deprecated Use `targetSubmitMs`, `maxTileSize` or `dynamicTile: false`. */
+/** @deprecated Use `tiling: { tileSize }` for fixed tiles and `targetSubmitMs` for the time target. */
 export type DynamicTileOptions = advanced.DynamicTileOptions;
+/** @deprecated Type of the deprecated `dynamicTile` option; use `tiling`. */
+export type DynamicTileSetting = advanced.DynamicTileSetting;
 /** @deprecated Import from `oidn-webgpu/advanced`. */
 export type PlannedTile = advanced.PlannedTile;
 /** @deprecated Import from `oidn-webgpu/advanced`. */
