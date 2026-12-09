@@ -170,16 +170,23 @@ export class DenoiseRun<T extends DenoiseImage> {
   }
 
   /** Starts the run; returns its abort function. */
+  /** Starts the run and returns `abort`. */
   start(): () => void {
     this._unregisterDeviceLoss = this._session.deviceLoss.register(this._settleError);
     void this._startExecution().catch(this._settleError);
-    return () => {
-      if (this._state !== 'active') return;
-      this._state = 'aborted';
-      this._cancelScheduledTile();
-      this._unregisterDeviceLoss();
-    };
+    return this.abort;
   }
+
+  /**
+   * Stops the run without calling any further callback. Callable before
+   * `start`, so a listener can be attached before user callbacks run.
+   */
+  readonly abort = () => {
+    if (this._state !== 'active') return;
+    this._state = 'aborted';
+    this._cancelScheduledTile();
+    this._unregisterDeviceLoss();
+  };
 
   private get _active() {
     return this._state === 'active';

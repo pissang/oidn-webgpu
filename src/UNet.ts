@@ -436,17 +436,18 @@ class Denoiser {
         return;
       }
       let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        abort();
-        reject(abortError());
-      };
       const settle = () => {
         settled = true;
         signal?.removeEventListener('abort', onAbort);
       };
-      const abort = this._execute<T>(
+      // Attached only after `run` is assigned.
+      const onAbort = () => {
+        if (settled) return;
+        settle();
+        run.abort();
+        reject(abortError());
+      };
+      const run = this._createRun<T>(
         {
           color: inputs.color, albedo: inputs.albedo, normal: inputs.normal,
           progress, tiling, tileOverlap, scheduling, denoiseAlpha,
@@ -463,7 +464,9 @@ class Denoiser {
           resolve(profile === true && imageProfile ? { output, stats, profile: imageProfile } : { output, stats });
         }
       );
+      // Listen before starting: a resident strip workspace calls progress synchronously.
       signal?.addEventListener('abort', onAbort, { once: true });
+      run.start();
     });
   }
 
@@ -480,15 +483,15 @@ class Denoiser {
     done: (outputData: DenoiseOutput<T>) => void | Promise<void>;
   }): () => void {
     const { done } = params;
-    return this._execute(params, false, (output) => done(output));
+    return this._createRun(params, false, (output) => done(output)).start();
   }
 
-  private _execute<T extends DenoiseImage>(
+  private _createRun<T extends DenoiseImage>(
     params: RunParams<T>,
     profileRequested: boolean,
     done: RunComplete<T>
-  ): () => void {
-    return new DenoiseRun(this._session, params, profileRequested, done).start();
+  ) {
+    return new DenoiseRun(this._session, params, profileRequested, done);
   }
 
   dispose() {

@@ -276,6 +276,7 @@ function createWarmedGPUTileExecution(executeTile, native, { warm = true, device
 }
 
 function createLayeredCandidate(settings = {}) {
+  const { jobs = [{ kind: 'output' }] } = settings;
   const layeredOutput = new GPUBuffer();
   const attempts = [];
   const executor = fakeNativeExecutor({
@@ -306,8 +307,8 @@ function createLayeredCandidate(settings = {}) {
       const workspace = {
         width, height,
         output: layeredOutput,
-        plan: { jobs: [{ kind: 'output' }], inputPixelCount: width * height },
-        nextBatch: () => ({ end: 1 }),
+        plan: { jobs, inputPixelCount: width * height },
+        nextBatch: () => ({ end: jobs.length }),
         submit() {},
         observeBatch() {},
         dispose: () => this.disposed++
@@ -668,4 +669,20 @@ test('explicit tiling overrides the deprecated maxTileSize and dynamicTile false
   // An explicit default counts as explicit too.
   const byDefault = createLayeredCandidate({ options: { ...legacy, tiling: 'auto' } });
   assert.equal(await byDefault.frame(), true);
+});
+
+test('an abort from the first strip progress callback stops the run', async () => {
+  const jobs = [{ kind: 'output', rows: { start: 0, end: 360 } }, { kind: 'output', rows: { start: 360, end: 720 } }];
+  const { unet, color, frame } = createLayeredCandidate({ jobs });
+  assert.equal(await frame(), true);
+  // With the strip workspace resident, the first progress call runs inside denoise().
+  const controller = new AbortController();
+  let calls = 0;
+  await assert.rejects(unet.denoise({ color }, {
+    signal: controller.signal,
+    progress: () => { calls++; controller.abort(); }
+  }), { name: 'AbortError' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(calls, 1);
+  assert.equal(unet.getRuntimeInfo().activeExecutionCount, 0);
 });
