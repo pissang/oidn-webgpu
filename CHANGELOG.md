@@ -6,18 +6,35 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [0.7.0] - 2026-12-09
 
+0.7.0 redesigns the browser API around a promise-based `denoise` call and simpler options. Every earlier form keeps working and is deprecated; see [Deprecated](#deprecated) for the migration.
+
 ### Added
 
-- `tileExecute` and `prepareForImage` accept `tiling: 'auto' | 'none' | 'tiles'`. `'none'` processes the whole image as one tile when it fits the device's buffer and dispatch limits and otherwise falls back to `'auto'` instead of failing. `getRuntimeInfo().lastExecution.tiling` reports `'none'`, `'tiles'` or `'strips'`.
+- `unet.denoise({ color, albedo, normal }, options)` returns a promise of `{ output, stats, profile }`. It takes an `AbortSignal` (`signal`); aborting rejects with a `DOMException` named `AbortError`, and input validation errors reject instead of throwing. `stats` holds the statistics of that run and `profile: true` returns per-layer GPU timings. See [Run: `denoise`](docs/web.md#run-denoise).
+- Spatial partitioning with `tiling: 'auto' | 'none' | 'tiles'` as a `UNetOptions` default and per `denoise` and `prepareForImage` call. `'none'` processes the whole image as one tile when it fits the device's buffer and dispatch limits and otherwise falls back to `'auto'` instead of failing. `stats.tiling` and `getRuntimeInfo().lastExecution.tiling` report `'none'`, `'tiles'` or `'strips'`.
+- `UNetOptions.targetSubmitMs` (default 16) sets the GPU time per submission for rectangular tiles and row strips.
+- `initUNetFromURL(url, options)` and `initUNetFromBuffer(buffer, options)` take `device` together with the other options. `aux` defaults to what the weights expect; an explicit mismatch still throws.
+- `UNetOptions.experimental` groups `engine`, `kernel`, `gemm` and `subgroupMatrix`, which are not covered by semver.
+- The `oidn-webgpu/advanced` entry point exports the low-level APIs: `parseTZA`, model descriptors and validation, graph and tile planning, `NativeUNetExecutor` and `WebNNUNetExecutor`. The package now has an `exports` map; existing `lib/*`, `dist/*` and `src/*` deep imports keep resolving, and `require('oidn-webgpu')` loads the UMD bundle.
+- `getRuntimeInfo()` reports `aux`, `hdr`, the default `tiling` and `targetSubmitMs`.
 - Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` currently uses the `'high'` policy. `'fast'` is experimental and outside semver guarantees.
 
 ### Changed
 
 - Default FP16 browser tiling runs an image that needs more than one tile as full-width row strips from its first frame. Strips process the downsampled layers over the whole image and recompute almost no tile overlap. They use a fixed 448 MiB library buffer budget and are subject to device limits; other images use rectangular tiles that grow from warmed GPU timings. `DynamicTileOptions` keep this automatic routing, and `prepareForImage` prepares the strips. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling) and [Default tiling performance](#default-tiling-performance).
+- GPU buffer inputs are documented to need `STORAGE | COPY_SRC` usage in every case, because the library picks single-tile, row-strip or tiled execution at run time.
 
 ### Deprecated
 
-- `wholeImage` is an alias of `tiling`: `true` is `'none'` and `false` is `'tiles'`. `wholeImage: true` now falls back to automatic tiling when the image exceeds the device limits instead of failing.
+These forms keep working without warnings. Replacements:
+
+- `tileExecute({ ..., done, error })` and its returned abort function: use `await denoise(inputs, { signal, ... })`. `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`.
+- `wholeImage`: use `tiling`. `true` is `'none'` and `false` is `'tiles'`; `tiling` takes precedence. `wholeImage: true` now falls back to automatic tiling when the image exceeds the device limits instead of failing.
+- `initUNetFromURL(url, { device }, options)` and the same `initUNetFromBuffer` form: use `initUNetFromURL(url, { device, ...options })`. A third argument selects the old form.
+- Top-level `engine`, `kernel`, `gemm` and `subgroupMatrix`: use `experimental: { ... }`, which wins when both are given.
+- The object form of `dynamicTile` (`initialTileSize`, `minTileSize`, `adjustmentStep`, `targetTileTimeMs`): use `targetSubmitMs` for the time target and `maxTileSize` or `dynamicTile: false` for fixed tile sizes. The fields keep their effect; `targetTileTimeMs` applies when `targetSubmitMs` is not set.
+- `profileNextExecution()` and `getLastExecutionProfile()`: use `denoise(inputs, { profile: true })` and read `profile` from the result.
+- Low-level exports from `oidn-webgpu` (`parseTZA`, `planTileGrid`, `detectUNetModelSpec`, `validateUNetModel`, `OIDN_UNET_*_SPEC`, `optimizeModelGraph`, `planModelExecution`, `NativeUNetExecutor`, `resolveNativeUNetPrecision`, `selectSubgroupMatrixConfig`, `WebNNUNetExecutor` and their types): import them from `oidn-webgpu/advanced`.
 
 ### Fixed
 
