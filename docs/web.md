@@ -105,7 +105,7 @@ The promise resolves to:
 Contract:
 
 - `denoise` never throws synchronously. Input validation errors (missing or unexpected `albedo`/`normal`, mismatched sizes of CPU images) reject the promise before any GPU work.
-- GPU errors, device loss and exceptions thrown by `progress` reject the promise.
+- GPU errors, device loss and exceptions thrown by `progress` reject the promise. WebGPU validation and out-of-memory errors raised while the run encodes and submits its work (for example, an input buffer without `STORAGE` usage) reject it with the `GPUError` when the run completes; `tileExecute` passes it to `error`.
 - Aborting `signal` rejects with a `DOMException` named `AbortError`, whatever reason was passed to `abort()`. An already-aborted signal rejects without submitting work. After an abort, `progress` is not called again. A submitted tile may finish after the abort.
 - At most one denoising tile is in flight on the GPU.
 - For a display or upscaling pass on the same GPU queue, submit the pass from `progress`. The final tile is submitted when `index === count - 1`.

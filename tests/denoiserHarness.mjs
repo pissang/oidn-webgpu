@@ -48,6 +48,8 @@ export function fakeDevice({ queueDone = async () => {}, lost, features, limits 
   return {
     queue: { onSubmittedWorkDone: queueDone },
     limits: { ...limits },
+    pushErrorScope() {},
+    popErrorScope: async () => null,
     ...(features ? { features: new Set(features) } : {}),
     ...(lost ? { lost } : {})
   };

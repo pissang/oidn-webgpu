@@ -41,6 +41,7 @@ These forms keep working without warnings. Replacements:
 ### Fixed
 
 - Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles in 0.6.2 and earlier releases that used this tiler. CPU HDR input now uses one exposure scale per image so changing the tile grid does not change exposure.
+- WebGPU validation and out-of-memory errors raised while a run submits its work now reject `denoise` and call the `tileExecute` `error` callback instead of reporting success.
 - Rerunning a CPU image right after aborting a CPU run no longer fails with `OperationError`: a run waits for the previous run's pending readback before it reuses the readback buffer.
 - Node's native ESM loader can import `oidn-webgpu` and `oidn-webgpu/advanced`: relative imports in `lib/` now end in `.js`.
 

@@ -355,3 +355,37 @@ test("tiling 'none' falls back when the whole-image footprint is unknown", async
   const fits = mockUNet(async () => {}, { options: { tiling: 'none' } });
   assert.equal((await fits.denoise({ color: new ImageData(32, 16) })).stats.tiling, 'none');
 });
+
+test('GPU validation errors raised while a run submits reject it', async () => {
+  const validation = { message: 'Buffer usage lacks STORAGE' };
+  for (const errorScope of ['validation', 'out-of-memory']) {
+    const device = harnessDevice();
+    const scopes = [];
+    let failed = false;
+    device.pushErrorScope = (filter) => scopes.push(filter);
+    device.popErrorScope = async () => {
+      const filter = scopes.pop();
+      if (filter === errorScope && !failed) {
+        failed = true;
+        return validation;
+      }
+      return null;
+    };
+    let submitted = 0;
+    const unet = createDenoiser({
+      device,
+      executeTile: async () => { submitted++; assert.ok(scopes.includes(errorScope)); },
+      options: smallTileOptions()
+    });
+    await assert.rejects(unet.denoise({ color: new ImageData(32, 16) }), (reason) => reason === validation);
+    assert.equal(submitted, 2);
+    assert.deepEqual(scopes, []);
+    const legacy = await new Promise((resolve) => {
+      failed = false;
+      unet.tileExecute({ color: new ImageData(32, 16), done: () => resolve('done'), error: resolve });
+    });
+    assert.equal(legacy, validation);
+    // Later runs without GPU errors resolve.
+    assert.equal((await unet.denoise({ color: new ImageData(32, 16) })).stats.tileCount, 2);
+  }
+});

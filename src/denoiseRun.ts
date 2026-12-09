@@ -76,6 +76,8 @@ export class DenoiseRun<T extends DenoiseImage> {
   private _scheduledAnimationFrame?: number;
   private _resumeLayered?: () => void;
   private _unregisterDeviceLoss: () => boolean = () => false;
+  /** Pending error scopes of this run's submissions. */
+  private readonly _gpuErrors: Promise<GPUError | null>[] = [];
 
   private readonly _width: number;
   private readonly _height: number;
@@ -261,7 +263,32 @@ export class DenoiseRun<T extends DenoiseImage> {
     }
   };
 
+  /**
+   * Runs one synchronous submission inside validation and out-of-memory
+   * error scopes. Scopes open and close without an intervening await, so
+   * concurrent work on the device cannot pop them.
+   */
+  private _scoped<R>(submit: () => R): R {
+    const device = this._session.device;
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation');
+    try {
+      return submit();
+    } finally {
+      const validation = device.popErrorScope();
+      const memory = device.popErrorScope();
+      this._gpuErrors.push(validation.catch(() => null), memory.catch(() => null));
+    }
+  }
+
   private async _complete(output: DenoiseOutput<T>, stats: DenoiseStats) {
+    const errors = await Promise.all(this._gpuErrors.splice(0));
+    if (!this._active) return;
+    const gpuError = errors.find((error) => error !== null);
+    if (gpuError) {
+      this._settleError(gpuError);
+      return;
+    }
     await this._done(output, stats, this._imageProfile);
     if (this._state === 'active') this._state = 'settled';
   }
@@ -362,7 +389,7 @@ export class DenoiseRun<T extends DenoiseImage> {
           normal: (normal as GPUImageData | undefined)?.data
         }
       : this._rawData!;
-    const resGPUBuffer = await session.executeTile(
+    const resGPUBuffer = await this._scoped(() => session.executeTile(
       inputs,
       outputTileData,
       this._outputImageData,
@@ -373,7 +400,7 @@ export class DenoiseRun<T extends DenoiseImage> {
       this._hdr,
       this._params.denoiseAlpha,
       this._inputScale
-    );
+    ));
     if (!this._active) return;
     // Fence this tile before progress can submit work that consumes its
     // output. That work can stay queued while denoising completes.
@@ -494,7 +521,7 @@ export class DenoiseRun<T extends DenoiseImage> {
         if (!this._active) return;
         const batch = layered.nextBatch(first, this._resolvedTiling.controller.targetTileTimeMs);
         const start = now();
-        layered.submit(inputBuffers, first, batch.end, first === 0 && !!progress, profile);
+        this._scoped(() => layered.submit(inputBuffers, first, batch.end, first === 0 && !!progress, profile));
         const gpuDone = session.device.queue.onSubmittedWorkDone().then(now);
         void gpuDone.catch(() => undefined);
         if (progress) for (const job of jobs.slice(first, batch.end)) {

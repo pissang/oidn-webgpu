@@ -465,7 +465,8 @@ test('falls back before the first GPU tile is emitted when the larger workspace 
   });
   const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
     assert.ok(allocationFailed);
-    assert.deepEqual(scopes, []);
+    // Only the run's own submission scopes are open; preparation closed its scope.
+    assert.deepEqual(scopes, ['out-of-memory', 'validation']);
     emitted.push(tile);
     return new GPUBuffer();
   }, executor, { device });
