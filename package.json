@@ -4,6 +4,28 @@
   "description": "Open Image Denoise on WebGPU, in browsers and natively",
   "main": "lib/main.js",
   "types": "lib/main.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/main.d.ts",
+      "import": "./lib/main.js",
+      "require": "./dist/oidn.umd.cjs",
+      "default": "./lib/main.js"
+    },
+    "./advanced": {
+      "types": "./lib/advanced.d.ts",
+      "default": "./lib/advanced.js"
+    },
+    "./package.json": "./package.json",
+    "./lib/*.d.ts": "./lib/*.d.ts",
+    "./lib/*.map": "./lib/*.map",
+    "./lib/*.js": "./lib/*.js",
+    "./lib/*": {
+      "types": "./lib/*.d.ts",
+      "default": "./lib/*.js"
+    },
+    "./dist/*": "./dist/*",
+    "./src/*": "./src/*"
+  },
   "files": [
     "lib",
     "dist",

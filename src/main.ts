@@ -1,130 +1,173 @@
-import { parseTZA } from './tza';
 import UNet from './UNet';
-import type { UNetEngineSetting, UNetExecutionStats, UNetTiling } from './UNet';
-import type { Quality } from './quality.js';
+import type { UNetOptions } from './UNet';
 import { initWebGPUBackend } from './backend';
-import type { DynamicTileSetting } from './tileScheduler';
-import type { UNetModelSpec } from './modelSpec';
-import type {
-  NativeSubgroupMatrixOptions,
-  NativeUNetGemmOptions,
-  NativeUNetKernelSetting,
-  NativeUNetPrecisionSetting
-} from './nativeUNet';
-import type { HDRTransfer } from './process';
+import * as advanced from './advanced';
 
-export { parseTZA, UNet };
-export { planTileGrid } from './tileScheduler';
+export { UNet };
 export type {
-  DynamicTileOptions,
-  DynamicTileSetting,
-  PlannedTile,
-  TilePlan,
-  TileRect
-} from './tileScheduler';
-export {
-  detectUNetModelSpec,
-  OIDN_UNET_LARGE_SPEC,
-  OIDN_UNET_SMALL_SPEC,
-  validateUNetModel
-} from './modelSpec';
-export type {
-  ModelNodeSpec,
-  UNetModelGraph,
-  UNetModelSpec,
-  ValidatedUNetModel
-} from './modelSpec';
-export { optimizeModelGraph, planModelExecution } from './graphOptimizer';
-export type {
-  ExecutableModelNode,
-  GraphOptimizationOptions,
-  ModelExecutionPlan,
-  ModelValueShape,
-  OptimizedModelGraph
-} from './graphOptimizer';
-export {
-  NativeUNetExecutor,
-  resolveNativeUNetPrecision,
-  selectSubgroupMatrixConfig
-} from './nativeUNet';
-export type {
-  NativeSubgroupMatrixConfig,
-  NativeSubgroupMatrixOptions,
-  NativeUNetGemmWorkgroup,
-  NativeUNetGemmOptions,
-  NativeUNetExecutionProfile,
-  NativeUNetKernel,
-  NativeUNetKernelSetting,
-  NativeUNetLayerTiming,
-  NativeUNetOptions,
-  NativeUNetPrecision,
-  NativeUNetPrecisionSetting
-} from './nativeUNet';
-
-export interface UNetOptions {
-  aux?: boolean;
-  hdr?: boolean;
-  /** HDR transfer function expected by the trained model. Defaults to PU. */
-  hdrTransfer?: HDRTransfer;
-  /** Hard upper bound for an output tile edge when specified. Other defaults are described in the browser guide. */
-  maxTileSize?: number;
-  /** Adaptive GPU-time-based tile sizing. Enabled by default. */
-  dynamicTile?: DynamicTileSetting;
-  /** `auto` uses native WGSL; `webnn` opts into the WebNN backend. */
-  engine?: UNetEngineSetting;
-  /** `auto` selects FP16 when shader-f16 was enabled on the GPUDevice. */
-  precision?: NativeUNetPrecisionSetting;
-  /** Denoising quality. Defaults to 'high'; 'balanced' currently aliases 'high'. The 'fast' tier is experimental. */
-  quality?: Quality;
-  /** `auto` selects convolution kernels per layer. */
-  kernel?: NativeUNetKernelSetting;
-  /**
-   * Experimental implicit-GEMM tuning for native WGSL execution. These knobs
-   * exist for benchmarking and may change or be removed in any release.
-   * @experimental
-   */
-  gemm?: NativeUNetGemmOptions;
-  /**
-   * Experimental `kernel: 'subgroup-matrix'` tuning. The kernel needs a
-   * GPUDevice created with `subgroups` and `chromium-experimental-subgroup-matrix`.
-   * @experimental
-   */
-  subgroupMatrix?: NativeSubgroupMatrixOptions;
-  /** Versioned topology descriptor for future/custom OIDN TZA models. */
-  modelSpec?: UNetModelSpec;
-}
-
-export type { UNetEngineSetting, UNetExecutionStats, UNetTiling } from './UNet';
+  GPUImageData,
+  GPUImageDataOutput,
+  HDRImageData,
+  UNetDenoiseOptions,
+  UNetDenoiseResult,
+  UNetEngineSetting,
+  UNetExecutionStats,
+  UNetExperimentalOptions,
+  UNetImage,
+  UNetInputs,
+  UNetOptions,
+  UNetOutput,
+  UNetProgressCallback,
+  UNetScheduling,
+  UNetTiling
+} from './UNet';
+export type { Tile } from './process';
 export type { Quality } from './quality.js';
 export type { HDRTransfer } from './process';
-export { WebNNUNetExecutor } from './webnnUNet';
-export type { WebNNRuntimeSupport, WebNNUNetOptions } from './webnnUNet';
+export type { DynamicTileSetting } from './tileScheduler';
+export type { UNetModelSpec } from './modelSpec';
+export type {
+  NativeSubgroupMatrixOptions,
+  NativeUNetExecutionProfile,
+  NativeUNetGemmOptions,
+  NativeUNetKernelSetting,
+  NativeUNetLayerTiming,
+  NativeUNetPrecisionSetting
+} from './nativeUNet';
 export type {
   OIDNResourceKind,
   OIDNResourceSnapshot,
   OIDNResourceStats
 } from './resourceTracker';
 
-export async function initUNetFromBuffer(
-  tzaBuffer: ArrayBuffer,
-  backendParams?: { device: GPUDevice },
-  opts?: UNetOptions
-) {
-  const device = backendParams?.device ?? await initWebGPUBackend();
-  const tensors = parseTZA(tzaBuffer);
-  const unet = new UNet(tensors, device, opts);
+/** Options for `initUNetFromURL` and `initUNetFromBuffer`. */
+export interface UNetInitOptions extends UNetOptions {
+  /**
+   * Device to run on. Without one, the library requests a high-performance
+   * adapter with every optional feature it can use.
+   */
+  device?: GPUDevice;
+}
+
+/** @deprecated Pass `device` in the init options instead. */
+export interface UNetBackendParams {
+  device: GPUDevice;
+}
+
+type InitArgs =
+  | [options?: UNetInitOptions]
+  | [backend: UNetBackendParams | undefined, options: UNetOptions | undefined];
+
+/** A third argument selects the deprecated `(source, backend, options)` form. */
+function resolveInitArgs(args: InitArgs): { device?: GPUDevice; options: UNetOptions } {
+  if (args.length >= 2) {
+    return { device: args[0]?.device, options: args[1] ?? {} };
+  }
+  const { device, ...options } = args[0] ?? {};
+  return { device, options };
+}
+
+async function createUNet(tzaBuffer: ArrayBuffer, args: InitArgs) {
+  const { device: sharedDevice, options } = resolveInitArgs(args);
+  const device = sharedDevice ?? await initWebGPUBackend();
+  const tensors = advanced.parseTZA(tzaBuffer);
+  const unet = new UNet(tensors, device, options);
   await unet.prepare();
   return unet;
 }
 
-export async function initUNetFromURL(
-  modelPath: string,
-  backendParams?: { device: GPUDevice },
-  opts?: UNetOptions
-) {
-  return fetch(modelPath)
-    .then((res) => res.arrayBuffer())
-    .then((ab) => {
-      return initUNetFromBuffer(ab, backendParams, opts);
-    });
+/** Loads TZA weights from memory, validates them and compiles the shaders. */
+export function initUNetFromBuffer(tzaBuffer: ArrayBuffer, options?: UNetInitOptions): Promise<UNet>;
+/** @deprecated Use `initUNetFromBuffer(buffer, { device, ...options })`. */
+export function initUNetFromBuffer(
+  tzaBuffer: ArrayBuffer,
+  backendParams: UNetBackendParams | undefined,
+  opts: UNetOptions | undefined
+): Promise<UNet>;
+export async function initUNetFromBuffer(tzaBuffer: ArrayBuffer, ...args: InitArgs) {
+  return createUNet(tzaBuffer, args);
 }
+
+/** Fetches TZA weights, validates them and compiles the shaders. */
+export function initUNetFromURL(modelPath: string, options?: UNetInitOptions): Promise<UNet>;
+/** @deprecated Use `initUNetFromURL(url, { device, ...options })`. */
+export function initUNetFromURL(
+  modelPath: string,
+  backendParams: UNetBackendParams | undefined,
+  opts: UNetOptions | undefined
+): Promise<UNet>;
+export async function initUNetFromURL(modelPath: string, ...args: InitArgs) {
+  const res = await fetch(modelPath);
+  return createUNet(await res.arrayBuffer(), args);
+}
+
+// Low-level APIs moved to `oidn-webgpu/advanced`. These re-exports keep
+// existing imports working.
+
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const parseTZA = advanced.parseTZA;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const planTileGrid = advanced.planTileGrid;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const detectUNetModelSpec = advanced.detectUNetModelSpec;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const validateUNetModel = advanced.validateUNetModel;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const OIDN_UNET_SMALL_SPEC = advanced.OIDN_UNET_SMALL_SPEC;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const OIDN_UNET_LARGE_SPEC = advanced.OIDN_UNET_LARGE_SPEC;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const optimizeModelGraph = advanced.optimizeModelGraph;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const planModelExecution = advanced.planModelExecution;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const NativeUNetExecutor = advanced.NativeUNetExecutor;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type NativeUNetExecutor = advanced.NativeUNetExecutor;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const resolveNativeUNetPrecision = advanced.resolveNativeUNetPrecision;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const selectSubgroupMatrixConfig = advanced.selectSubgroupMatrixConfig;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export const WebNNUNetExecutor = advanced.WebNNUNetExecutor;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type WebNNUNetExecutor = advanced.WebNNUNetExecutor;
+
+/** @deprecated Use `targetSubmitMs`, `maxTileSize` or `dynamicTile: false`. */
+export type DynamicTileOptions = advanced.DynamicTileOptions;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type PlannedTile = advanced.PlannedTile;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type TilePlan = advanced.TilePlan;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type TileRect = advanced.TileRect;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type ModelNodeSpec = advanced.ModelNodeSpec;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type UNetModelGraph = advanced.UNetModelGraph;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type ValidatedUNetModel = advanced.ValidatedUNetModel;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type ExecutableModelNode = advanced.ExecutableModelNode;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type GraphOptimizationOptions = advanced.GraphOptimizationOptions;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type ModelExecutionPlan = advanced.ModelExecutionPlan;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type ModelValueShape = advanced.ModelValueShape;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type OptimizedModelGraph = advanced.OptimizedModelGraph;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type NativeSubgroupMatrixConfig = advanced.NativeSubgroupMatrixConfig;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type NativeUNetGemmWorkgroup = advanced.NativeUNetGemmWorkgroup;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type NativeUNetKernel = advanced.NativeUNetKernel;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type NativeUNetOptions = advanced.NativeUNetOptions;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type NativeUNetPrecision = advanced.NativeUNetPrecision;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type WebNNRuntimeSupport = advanced.WebNNRuntimeSupport;
+/** @deprecated Import from `oidn-webgpu/advanced`. */
+export type WebNNUNetOptions = advanced.WebNNUNetOptions;

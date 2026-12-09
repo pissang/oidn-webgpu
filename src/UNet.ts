@@ -39,25 +39,166 @@ import type { Quality } from './quality.js';
 
 export type UNetEngineSetting = 'auto' | 'wgsl' | 'webnn';
 
+/**
+ * Settings for benchmarking and hardware experiments. They may change or be
+ * removed in any release and are not covered by semver.
+ * @experimental
+ */
+export interface UNetExperimentalOptions {
+  /** `auto` and `wgsl` use the WGSL runtime; `webnn` uses WebNN. Defaults to `auto`. */
+  engine?: UNetEngineSetting;
+  /** Convolution kernel. `auto` (default) selects per layer. */
+  kernel?: NativeUNetKernelSetting;
+  /** Implicit-GEMM tuning for the WGSL runtime. */
+  gemm?: NativeUNetGemmOptions;
+  /**
+   * `kernel: 'subgroup-matrix'` tuning. The kernel needs a GPUDevice created
+   * with `subgroups` and `chromium-experimental-subgroup-matrix`.
+   */
+  subgroupMatrix?: NativeSubgroupMatrixOptions;
+}
+
+export interface UNetOptions {
+  /**
+   * The model reads albedo and normal images. Defaults to what the weights
+   * expect: `true` for 9 input channels, `false` for 3. A value that does not
+   * match the weights throws.
+   */
+  aux?: boolean;
+  /** Color is linear HDR. Must match the weights. Defaults to `false`. */
+  hdr?: boolean;
+  /** HDR transfer function expected by the trained model. Defaults to PU. */
+  hdrTransfer?: HDRTransfer;
+  /** `auto` selects FP16 when shader-f16 was enabled on the GPUDevice. */
+  precision?: NativeUNetPrecisionSetting;
+  /** Denoising quality. Defaults to 'high'; 'balanced' currently aliases 'high'. The 'fast' tier is experimental. */
+  quality?: Quality;
+  /** Default spatial partitioning of each `denoise` call. Defaults to `'auto'`. */
+  tiling?: UNetTiling;
+  /**
+   * GPU time to aim for per submission, in milliseconds, for rectangular
+   * tiles and row strips. Defaults to 16.
+   */
+  targetSubmitMs?: number;
+  /**
+   * Hard upper bound for an output tile edge in pixels. Defaults to 512.
+   * Setting it disables row strips and automatic larger tiles.
+   */
+  maxTileSize?: number;
+  /**
+   * Adaptive tile size. Enabled by default. `false` always uses
+   * `maxTileSize` for deterministic rectangular tiling.
+   *
+   * The object form is deprecated: use `targetSubmitMs` instead of
+   * `targetTileTimeMs`. Its fields keep working.
+   */
+  dynamicTile?: DynamicTileSetting;
+  /** Versioned topology descriptor for future/custom OIDN TZA models. */
+  modelSpec?: UNetModelSpec;
+  /** @experimental Not covered by semver. Takes precedence over the deprecated top-level fields. */
+  experimental?: UNetExperimentalOptions;
+  /** @deprecated Use `experimental.engine`. */
+  engine?: UNetEngineSetting;
+  /** @deprecated Use `experimental.kernel`. */
+  kernel?: NativeUNetKernelSetting;
+  /** @deprecated Use `experimental.gemm`. */
+  gemm?: NativeUNetGemmOptions;
+  /** @deprecated Use `experimental.subgroupMatrix`. */
+  subgroupMatrix?: NativeSubgroupMatrixOptions;
+}
+
 /** Upper bound on waiting for a display frame between tiles. */
 const ANIMATION_FRAME_FALLBACK_MS = 100;
 
-interface HDRImageData {
+/** Linear HDR color, or a floating-point albedo or normal image, as RGBA. */
+export interface HDRImageData {
   data: Float32Array;
   width: number;
   height: number;
 }
 
-interface GPUImageData {
+/** GPU input: tightly packed RGBA f32 buffer, or a float texture. */
+export interface GPUImageData {
   data: GPUBuffer | GPUTexture;
   width: number;
   height: number;
 }
 
-interface GPUImageDataOutput {
+/** GPU output: a library-owned RGBA f32 buffer, reused by the next run. */
+export interface GPUImageDataOutput {
   data: GPUBuffer;
   width: number;
   height: number;
+}
+
+export type UNetImage = ImageData | HDRImageData | GPUImageData;
+
+/** Output type for a color input of type `T`. */
+export type UNetOutput<T extends UNetImage> = T extends GPUImageData ? GPUImageDataOutput : T;
+
+export interface UNetInputs<T extends UNetImage = UNetImage> {
+  color: T;
+  /** Required exactly when the model reads auxiliary images. */
+  albedo?: UNetImage;
+  /** Required exactly when the model reads auxiliary images. */
+  normal?: UNetImage;
+}
+
+export type UNetProgressCallback<T extends UNetImage> = (
+  outputData: UNetOutput<T>,
+  tileData: UNetOutput<T> | undefined,
+  tile: Tile,
+  currentIdx: number,
+  totalIdx: number
+) => void | Promise<void>;
+
+export type UNetScheduling = 'animation-frame' | 'event-loop';
+
+export interface UNetDenoiseOptions<T extends UNetImage = UNetImage> {
+  /** Aborting rejects the promise with a DOMException named `AbortError`. */
+  signal?: AbortSignal;
+  /** Called after each tile or strip is submitted on the GPU or written on the CPU. */
+  progress?: UNetProgressCallback<T>;
+  /** Spatial partitioning. Defaults to `UNetOptions.tiling`. */
+  tiling?: UNetTiling;
+  /**
+   * Per-side context for boundaries shared with another tile. Defaults to
+   * half of the model receptive field rounded up to 16 pixels.
+   */
+  tileOverlap?: number;
+  /** How JavaScript yields between GPU submissions. Defaults to `'event-loop'`. */
+  scheduling?: UNetScheduling;
+  /** GPU input only: denoise the alpha channel and pass RGB through. */
+  denoiseAlpha?: boolean;
+  /** Return per-layer GPU timings. Needs `timestamp-query` and the WGSL engine. */
+  profile?: boolean;
+}
+
+export interface UNetDenoiseResult<T extends UNetImage = UNetImage> {
+  output: UNetOutput<T>;
+  stats: UNetExecutionStats;
+  /** Present when `profile: true` was passed and the device can profile. */
+  profile?: NativeUNetExecutionProfile;
+}
+
+interface ExecuteParams<T extends UNetImage> extends UNetInputs<T> {
+  denoiseAlpha?: boolean;
+  tiling?: UNetTiling;
+  wholeImage?: boolean;
+  tileOverlap?: number;
+  scheduling?: UNetScheduling;
+  progress?: UNetProgressCallback<T>;
+  error?: (reason: unknown) => void | Promise<void>;
+}
+
+type ExecutionComplete<T extends UNetImage> = (
+  output: UNetOutput<T>,
+  stats: UNetExecutionStats,
+  profile: NativeUNetExecutionProfile | undefined
+) => void | Promise<void>;
+
+function abortError() {
+  return new DOMException('The denoise operation was aborted.', 'AbortError');
 }
 
 /**
@@ -111,6 +252,7 @@ class UNet {
   private _inputChannels: number;
   private _engine: UNetEngineSetting;
   private _quality: Quality;
+  private _defaultTiling: UNetTiling = 'auto';
 
   private _dynamicTileController: DynamicTileController;
   private _preferLargerGPUTiles = false;
@@ -130,45 +272,31 @@ class UNet {
   constructor(
     hostTensors: Map<string, HostTensor>,
     device: GPUDevice,
-    opts: {
-      /**
-       * If use auxiliary data.
-       */
-      aux?: boolean;
-      /**
-       * If input is HDR image.
-       */
-      hdr?: boolean;
-      /** HDR transfer function expected by the trained model. */
-      hdrTransfer?: HDRTransfer;
-      maxTileSize?: number;
-      dynamicTile?: DynamicTileSetting;
-      /** Native WGSL or the experimental WebNN backend. */
-      engine?: UNetEngineSetting;
-      /** Arithmetic/storage precision used by the native WGSL executor. */
-      precision?: NativeUNetPrecisionSetting;
-      quality?: Quality;
-      /** Convolution kernel selection for the WGSL runtime. */
-      kernel?: NativeUNetKernelSetting;
-      gemm?: NativeUNetGemmOptions;
-      subgroupMatrix?: NativeSubgroupMatrixOptions;
-      /** Explicit descriptor for a new OIDN topology not in the built-in registry. */
-      modelSpec?: UNetModelSpec;
-    } = {}
+    opts: UNetOptions = {}
   ) {
-    this._aux = opts.aux || false;
+    const experimental = opts.experimental ?? {};
+    const engine = experimental.engine ?? opts.engine;
+    const kernel = experimental.kernel ?? opts.kernel;
+    const gemm = experimental.gemm ?? opts.gemm;
+    const subgroupMatrix = experimental.subgroupMatrix ?? opts.subgroupMatrix;
     this._hdr = opts.hdr || false;
     this._hdrTransfer = opts.hdrTransfer ?? 'pu';
-    this._engine = opts.engine ?? 'auto';
+    this._engine = engine ?? 'auto';
     this._quality = opts.quality ?? 'high';
+    this._defaultTiling = opts.tiling ?? 'auto';
     if (this._quality !== 'high' && this._quality !== 'balanced' && this._quality !== 'fast') {
       throw new Error(`Unsupported quality: ${this._quality}`);
+    }
+    if (this._defaultTiling !== 'auto' && this._defaultTiling !== 'none' && this._defaultTiling !== 'tiles') {
+      throw new Error(`Unsupported tiling: ${this._defaultTiling}`);
     }
     const modelSpec = opts.modelSpec ?? detectUNetModelSpec(hostTensors);
     const validatedModel = validateUNetModel(hostTensors, modelSpec);
     this._modelSpec = validatedModel.spec;
     this._inputChannels = validatedModel.inputChannels;
 
+    // Infer aux from the weights unless it was given explicitly.
+    this._aux = opts.aux ?? validatedModel.inputChannels === 9;
     const expectedInputChannels = this._aux ? 9 : 3;
     if (validatedModel.inputChannels !== expectedInputChannels) {
       throw new Error(
@@ -177,9 +305,14 @@ class UNet {
       );
     }
 
+    // targetSubmitMs replaces the deprecated dynamicTile.targetTileTimeMs.
+    const dynamicTile = opts.dynamicTile === false ? false : {
+      ...(typeof opts.dynamicTile === 'object' ? opts.dynamicTile : {}),
+      ...(opts.targetSubmitMs !== undefined ? { targetTileTimeMs: opts.targetSubmitMs } : {})
+    };
     this._dynamicTileController = new DynamicTileController(
       opts.maxTileSize ?? 512,
-      opts.dynamicTile
+      dynamicTile
     );
 
     this._device = device;
@@ -197,14 +330,14 @@ class UNet {
         {
           precision: opts.precision,
           quality: this._quality,
-          kernel: opts.kernel,
-          gemm: opts.gemm,
-          subgroupMatrix: opts.subgroupMatrix
+          kernel,
+          gemm,
+          subgroupMatrix
         }
       );
       this._preferLargerGPUTiles = (modelSpec === OIDN_UNET_SMALL_SPEC || modelSpec === OIDN_UNET_LARGE_SPEC) &&
         this._nativeExecutor.precision === 'fp16' && this._nativeExecutor.kernelSetting === 'auto' &&
-        opts.gemm === undefined && opts.subgroupMatrix === undefined && opts.maxTileSize === undefined &&
+        gemm === undefined && subgroupMatrix === undefined && opts.maxTileSize === undefined &&
         opts.dynamicTile !== false;
     }
   }
@@ -215,7 +348,8 @@ class UNet {
   }
 
   private _resolveTiling(width: number, height: number, tiling?: UNetTiling, wholeImage?: boolean): UNetTiling {
-    const requested = tiling ?? (wholeImage === undefined ? 'auto' : wholeImage ? 'none' : 'tiles');
+    const requested = tiling ??
+      (wholeImage === undefined ? this._defaultTiling ?? 'auto' : wholeImage ? 'none' : 'tiles');
     if (requested !== 'none' || this._wholeImageFits(width, height)) return requested;
     return 'auto';
   }
@@ -296,7 +430,12 @@ class UNet {
   async prepareForImage(
     width: number,
     height: number,
-    options: { tileOverlap?: number; tiling?: UNetTiling; wholeImage?: boolean } = {}
+    options: {
+      tileOverlap?: number;
+      tiling?: UNetTiling;
+      /** @deprecated Use `tiling`. */
+      wholeImage?: boolean;
+    } = {}
   ) {
     const tiling = this._resolveTiling(width, height, options.tiling, options.wholeImage);
     const defaultTileOverlap = roundUp(
@@ -341,6 +480,12 @@ class UNet {
       gpuEngine: this._webNNExecutor ? 'webnn' as const : 'wgsl' as const,
       precision: (this._webNNExecutor ?? this._nativeExecutor!).precision,
       quality: this._quality,
+      aux: this._aux,
+      hdr: this._hdr,
+      /** Default spatial partitioning of `denoise` calls. */
+      tiling: this._defaultTiling ?? 'auto',
+      /** GPU time to aim for per submission, in milliseconds. */
+      targetSubmitMs: this._dynamicTileController.targetTileTimeMs,
       kernel: this._nativeExecutor
         ? {
             configured: this._nativeExecutor.kernelSetting,
@@ -403,13 +548,21 @@ class UNet {
     return () => this._activeExecutionFailures.delete(fail);
   }
 
-  /** Captures network GPU timestamps across every tile of the next image. */
+  private _canProfile() {
+    return !!this._nativeExecutor && !!this._device.features?.has('timestamp-query');
+  }
+
+  /**
+   * Captures network GPU timestamps across every tile of the next image.
+   * @deprecated Pass `profile: true` to `denoise`; the profile is in its result.
+   */
   profileNextExecution() {
-    if (!this._nativeExecutor || !this._device.features.has('timestamp-query')) return false;
+    if (!this._canProfile()) return false;
     this._profileNextImage = true;
     return true;
   }
 
+  /** @deprecated Pass `profile: true` to `denoise`; the profile is in its result. */
   getLastExecutionProfile() {
     return this._lastImageProfile ? Promise.resolve(this._lastImageProfile) : undefined;
   }
@@ -665,62 +818,87 @@ class UNet {
     return undefined;
   }
 
-  tileExecute<T extends ImageData | HDRImageData | GPUImageData>({
-    color,
-    albedo,
-    normal,
-    done,
-    progress,
-    denoiseAlpha,
-    tileOverlap,
-    tiling: requestedTiling,
-    wholeImage,
-    scheduling = 'event-loop',
-    error
-  }: {
-    color: T;
-    albedo?: ImageData | HDRImageData | GPUImageData;
-    normal?: ImageData | HDRImageData | GPUImageData;
-    /**
-     * If denoise alpha channel. Otherwise denoise RGB channels.
-     */
-    denoiseAlpha?: boolean;
-    /**
-     * Spatial partitioning. Defaults to `'auto'`. `'none'` processes the
-     * image as one tile when it fits the device's buffer and dispatch limits
-     * and otherwise falls back to `'auto'`.
-     */
-    tiling?: UNetTiling;
+  /**
+   * Denoises one image. Resolves with the output, the execution statistics
+   * and, with `profile: true`, per-layer GPU timings. Input validation errors,
+   * GPU errors, device loss and exceptions thrown by `progress` reject the
+   * promise. Aborting `signal` rejects with a DOMException named `AbortError`;
+   * an already-aborted signal rejects without submitting work.
+   */
+  denoise<T extends UNetImage>(
+    inputs: UNetInputs<T>,
+    options: UNetDenoiseOptions<T> = {}
+  ): Promise<UNetDenoiseResult<T>> {
+    const { signal, profile, progress, tiling, tileOverlap, scheduling, denoiseAlpha } = options;
+    return new Promise<UNetDenoiseResult<T>>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        abort();
+        reject(abortError());
+      };
+      const settle = () => {
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const abort = this._execute<T>(
+        {
+          color: inputs.color, albedo: inputs.albedo, normal: inputs.normal,
+          progress, tiling, tileOverlap, scheduling, denoiseAlpha,
+          error: (reason) => {
+            if (settled) return;
+            settle();
+            reject(reason);
+          }
+        },
+        profile === true,
+        (output, stats, imageProfile) => {
+          if (settled) return;
+          settle();
+          resolve(profile === true && imageProfile ? { output, stats, profile: imageProfile } : { output, stats });
+        }
+      );
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /**
+   * @deprecated Use `denoise`, which returns a promise and takes an
+   * AbortSignal. `tileExecute` keeps its callback contract.
+   */
+  tileExecute<T extends UNetImage>(params: ExecuteParams<T> & {
     /**
      * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is
      * `tiling: 'tiles'`; `tiling` takes precedence.
      */
     wholeImage?: boolean;
-    /**
-     * Per-side context for boundaries shared with another tile. Defaults to
-     * half of the model receptive field rounded up to 16 pixels.
-     */
-    tileOverlap?: number;
-    /**
-     * How JavaScript yields between completed GPU tiles. `event-loop`
-     * (default) continues on the next macrotask. `animation-frame` waits for
-     * the next display frame, bounded by a short timer so hidden pages still
-     * complete.
-     */
-    scheduling?: 'animation-frame' | 'event-loop';
-    done: (
-      outputData: T extends GPUImageData ? GPUImageDataOutput : T
-    ) => void | Promise<void>;
-    /** Receives asynchronous execution, queue, and callback failures. */
-    error?: (reason: unknown) => void | Promise<void>;
-    progress?: (
-      outputData: T extends GPUImageData ? GPUImageDataOutput : T,
-      tileData: (T extends GPUImageData ? GPUImageDataOutput : T) | undefined,
-      tile: Tile,
-      currentIdx: number,
-      totalIdx: number
-    ) => void | Promise<void>;
+    done: (outputData: UNetOutput<T>) => void | Promise<void>;
   }): () => void {
+    const { done } = params;
+    return this._execute(params, false, (output) => done(output));
+  }
+
+  private _execute<T extends UNetImage>(
+    {
+      color,
+      albedo,
+      normal,
+      progress,
+      denoiseAlpha,
+      tileOverlap,
+      tiling: requestedTiling,
+      wholeImage,
+      scheduling = 'event-loop',
+      error
+    }: ExecuteParams<T>,
+    profileRequested: boolean,
+    done: ExecutionComplete<T>
+  ): () => void {
     if (this._aux && (!albedo || !normal)) {
       throw new Error('Normal map and albedo map are both required');
     }
@@ -811,8 +989,9 @@ class UNet {
       typeof performance === 'undefined' ? Date.now() : performance.now();
     const executionStartTime = now();
     const tileTimesMs: number[] = [];
-    const profileImage = this._profileNextImage === true;
+    const profileImage = this._profileNextImage === true || (profileRequested && this._canProfile());
     this._profileNextImage = false;
+    let imageProfile: NativeUNetExecutionProfile | undefined;
     const layerTimes = new Map<string, number>();
     const cancelScheduledTile = () => {
       if (scheduledTimer !== undefined) {
@@ -949,7 +1128,7 @@ class UNet {
         const medianTileTime = sortedTileTimes.length % 2
           ? sortedTileTimes[middle]
           : (sortedTileTimes[middle - 1] + sortedTileTimes[middle]) / 2;
-        this._lastExecution = {
+        const stats: UNetExecutionStats = this._lastExecution = {
           width,
           height,
           tiling: plan.tiles.length === 1 ? 'none' : 'tiles',
@@ -990,9 +1169,11 @@ class UNet {
         unregisterDeviceLoss();
         if (profileImage) {
           const layers = [...layerTimes].map(([id, durationMs]) => ({ id, durationMs }));
-          this._lastImageProfile = { totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers };
+          imageProfile = this._lastImageProfile = {
+            totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers
+          };
         }
-        await done(output as any);
+        await done(output as UNetOutput<T>, stats, imageProfile);
         if (state === 'active') {
           state = 'settled';
         }
@@ -1006,6 +1187,7 @@ class UNet {
       this._layeredInUse = true;
       const output = { data: layered.output, width, height };
       let profile: ReturnType<LayeredExecution['createProfile']> | undefined;
+      let stats: UNetExecutionStats;
       try {
         if (profileImage) profile = layered.createProfile();
         const jobs = layered.plan.jobs;
@@ -1039,11 +1221,11 @@ class UNet {
           }
         }
         if (state !== 'active') return;
-        if (profile) this._lastImageProfile = await profile.read();
+        if (profile) imageProfile = this._lastImageProfile = await profile.read();
         if (state !== 'active') return;
         const times = tileTimesMs.toSorted((a, b) => a - b);
         const middle = Math.floor(times.length / 2);
-        this._lastExecution = {
+        stats = this._lastExecution = {
           width, height, tiling: 'strips', tileCount: stripeCount, tileColumns: 1, tileRows: stripeCount, tileOverlap: 0,
           inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1,
           durationMs: now() - executionStartTime,
@@ -1057,7 +1239,7 @@ class UNet {
         profile?.dispose();
         this._layeredInUse = false;
       }
-      await done(output as any);
+      await done(output as UNetOutput<T>, stats!, imageProfile);
       if (state === 'active') state = 'settled';
     };
 

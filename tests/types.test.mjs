@@ -11,7 +11,7 @@ test('browser API declarations accept GPUDevice and GPUBuffer', () => {
     noEmit: true,
     target: ts.ScriptTarget.ESNext,
     module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Node10,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
     lib: ['lib.esnext.d.ts', 'lib.dom.d.ts'],
     types: [],
     skipLibCheck: true

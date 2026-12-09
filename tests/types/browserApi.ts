@@ -1,21 +1,37 @@
 /// <reference types="@webgpu/types" />
-// Compiled by types.test.mjs against the built declarations in lib/.
+// Compiled by types.test.mjs against the built declarations in lib/. The
+// package entry points resolve through the package's own exports map.
 import {
+  initUNetFromBuffer,
   initUNetFromURL,
+  NativeUNetExecutor as DeprecatedExecutor,
+  type NativeUNetExecutionProfile,
+  type Quality,
+  type UNetDenoiseResult,
+  type UNetExecutionStats,
+  type UNetInitOptions,
+  type UNetTiling,
+  type ValidatedUNetModel as DeprecatedModel
+} from 'oidn-webgpu';
+import {
   NativeUNetExecutor,
+  OIDN_UNET_SMALL_SPEC,
+  parseTZA,
+  planTileGrid,
   resolveNativeUNetPrecision,
   selectSubgroupMatrixConfig,
   type NativeSubgroupMatrixConfig,
   type NativeUNetKernel,
   type NativeUNetPrecision,
-  type Quality,
-  type UNetTiling,
+  type TilePlan,
   type ValidatedUNetModel
-} from '../../lib/main.js';
+} from 'oidn-webgpu/advanced';
+import { initUNetFromURL as initFromLib } from '../../lib/main.js';
 
 declare const device: GPUDevice;
 declare const model: ValidatedUNetModel;
 declare const color: GPUBuffer;
+declare const tza: ArrayBuffer;
 
 const executor = new NativeUNetExecutor(device, model, { kernel: 'auto' });
 const kernelLabels = {
@@ -29,26 +45,81 @@ executor.usedKernels.forEach((kernel) => kernelLabels[kernel]);
 const output: GPUBuffer = executor.execute([color], 64, 64);
 const precision: NativeUNetPrecision = resolveNativeUNetPrecision(device, 'auto');
 const matrix: NativeSubgroupMatrixConfig | undefined = selectSubgroupMatrixConfig(device);
-const unet = initUNetFromURL('weights.tza', { device }, { quality: 'fast' });
+const plan: TilePlan = planTileGrid(64, 64, 32, 16);
+void parseTZA;
+void OIDN_UNET_SMALL_SPEC;
+
+// Deprecated main-entry re-exports keep their value and type meanings.
+const deprecatedExecutor: DeprecatedExecutor = new DeprecatedExecutor(device, model as DeprecatedModel);
+
+// Init: new options form, deprecated three-argument form, and the lib path.
+const options: UNetInitOptions = {
+  device,
+  hdr: true,
+  tiling: 'auto',
+  targetSubmitMs: 16,
+  experimental: { engine: 'wgsl', kernel: 'auto' }
+};
+const unet = initUNetFromURL('weights.tza', options);
+const legacy = initUNetFromURL('weights.tza', { device }, { quality: 'fast' });
+const legacyUndefined = initUNetFromBuffer(tza, undefined, { hdr: true });
+const fromLib = initFromLib('weights.tza', { device });
+// @ts-expect-error Unknown tiling mode.
+initUNetFromBuffer(tza, { device, tiling: 'whole' });
+// @ts-expect-error Unknown experimental engine.
+initUNetFromBuffer(tza, { experimental: { engine: 'cpu' } });
+// @ts-expect-error The old form's backend argument needs a device.
+initUNetFromBuffer(tza, {}, {});
 
 async function denoiseWithFloatGuides() {
   const denoiser = await unet;
   const quality: Quality = denoiser.getRuntimeInfo().quality;
+  const defaultTiling: UNetTiling = denoiser.getRuntimeInfo().tiling;
+  const targetSubmitMs: number = denoiser.getRuntimeInfo().targetSubmitMs;
   const floatImage = { data: new Float32Array(64 * 64 * 4), width: 64, height: 64 };
   const byteImage = new ImageData(64, 64);
+
+  const cpu = await denoiser.denoise({ color: floatImage, albedo: floatImage, normal: byteImage });
+  const floatOutput: Float32Array = cpu.output.data;
+  const stats: UNetExecutionStats = cpu.stats;
+  const ldr = await denoiser.denoise({ color: byteImage }, {
+    signal: new AbortController().signal,
+    tiling: 'none',
+    scheduling: 'animation-frame',
+    progress(outputImage, tileData, tile, index, count) {
+      const image: ImageData = outputImage;
+      void [image, tileData, tile.x, index, count];
+    }
+  });
+  const imageOutput: ImageData = ldr.output;
+  const gpu: UNetDenoiseResult<{ data: GPUBuffer; width: number; height: number }> =
+    await denoiser.denoise({ color: { data: color, width: 64, height: 64 } }, { profile: true, denoiseAlpha: true });
+  const gpuOutput: GPUBuffer = gpu.output.data;
+  const profile: NativeUNetExecutionProfile | undefined = gpu.profile;
+  // @ts-expect-error GPU output is a buffer, not CPU pixels.
+  const notPixels: Float32Array = gpu.output.data;
+  // @ts-expect-error Unknown tiling mode.
+  void denoiser.denoise({ color: byteImage }, { tiling: 'whole' });
+  // @ts-expect-error denoise takes an AbortSignal, not a callback.
+  void denoiser.denoise({ color: byteImage }, { signal: () => {} });
+  // @ts-expect-error wholeImage is only accepted by the deprecated tileExecute.
+  void denoiser.denoise({ color: byteImage }, { wholeImage: true });
+
+  // Deprecated callback API.
   denoiser.tileExecute({ color: floatImage, albedo: floatImage, normal: byteImage, done() {} });
   denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: floatImage, done() {} });
   const tiling: UNetTiling = 'none';
   denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: byteImage, tiling, done() {} });
+  denoiser.tileExecute({ color: byteImage, wholeImage: true, done(image: ImageData) { void image; } });
   void denoiser.prepareForImage(64, 64, { tiling: 'tiles' });
   const ran: 'none' | 'tiles' | 'strips' | undefined = denoiser.getRuntimeInfo().lastExecution?.tiling;
   // @ts-expect-error Unknown tiling mode.
   denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: byteImage, tiling: 'whole', done() {} });
-  void ran;
+  void [ran, floatOutput, stats, imageOutput, gpuOutput, profile, notPixels, defaultTiling, targetSubmitMs];
   return quality;
 }
 
 // @ts-expect-error The executor needs a WebGPU device.
 new NativeUNetExecutor({}, model);
 
-export { executor, output, precision, matrix, unet };
+export { executor, output, precision, matrix, plan, unet, legacy, legacyUndefined, fromLib, deprecatedExecutor, denoiseWithFloatGuides };
