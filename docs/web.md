@@ -1,6 +1,6 @@
 # Browser guide
 
-API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](../src/main.ts) (exports, init functions), [`src/UNet.ts`](../src/UNet.ts) (`UNet`, `UNetOptions`, `denoise`) and [`src/advanced.ts`](../src/advanced.ts) (`oidn-webgpu/advanced`).
+API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](../src/main.ts) (exports, `loadDenoiser`), [`src/UNet.ts`](../src/UNet.ts) (`Denoiser`, `DenoiserOptions`, `denoise`) and [`src/advanced.ts`](../src/advanced.ts) (`oidn-webgpu/advanced`).
 
 - [Requirements](#requirements)
 - [Load a model](#load-a-model)
@@ -31,13 +31,12 @@ Without a `device`, the library requests a high-performance adapter, every featu
 ## Load a model
 
 ```ts
-initUNetFromURL(url: string, options?: UNetInitOptions): Promise<UNet>
-initUNetFromBuffer(tza: ArrayBuffer, options?: UNetInitOptions): Promise<UNet>
+loadDenoiser(source: string | URL | ArrayBuffer | Uint8Array, options?: DenoiserOptions): Promise<Denoiser>
 ```
 
-The promise resolves after the TZA file is validated and shape-independent shaders are compiled. Pick the weights file with the [table in the README](../README.md#choose-weights).
+A string or URL is fetched; a non-OK HTTP status rejects. The promise resolves after the TZA file is validated and shape-independent shaders are compiled. Pick the weights file with the [table in the README](../README.md#choose-weights).
 
-`UNetInitOptions` is `UNetOptions` plus `device`:
+`DenoiserOptions`:
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -52,11 +51,11 @@ The promise resolves after the TZA file is validated and shape-independent shade
 | `maxTileSize` | `number` | `512` | Hard upper bound for an output tile edge, in pixels. Setting it disables row strips and automatic larger tiles. |
 | `dynamicTile` | `boolean` | `true` | Adaptive tile size. `false` always uses `maxTileSize` for deterministic rectangular tiling. The object form is [deprecated](#deprecated-apis). |
 | `modelSpec` | `UNetModelSpec` | detected | Graph for weights that no built-in descriptor matches; see [New or custom OIDN models](#new-or-custom-oidn-models). |
-| `experimental` | `UNetExperimentalOptions` | `{}` | `engine`, `kernel`, `gemm`, `subgroupMatrix`; see [Experimental options](#experimental-options). |
+| `experimental` | `ExperimentalOptions` | `{}` | `engine`, `kernel`, `gemm`, `subgroupMatrix`; see [Experimental options](#experimental-options). |
 
 Loading throws for an unsupported `quality` or `tiling` value and for weights that fail validation.
 
-Call `unet.dispose()` to release GPU resources. The shared `GPUDevice` is not destroyed.
+Call `denoiser.dispose()` to release GPU resources. The shared `GPUDevice` is not destroyed.
 
 ## Input formats
 
@@ -80,7 +79,7 @@ All images are RGBA, row-major, top row first, with the same width and height.
 ## Run: `denoise`
 
 ```ts
-const { output, stats, profile } = await unet.denoise({ color, albedo, normal }, options);
+const { output, stats, profile } = await denoiser.denoise({ color, albedo, normal }, options);
 ```
 
 | Input | Type | Meaning |
@@ -91,7 +90,7 @@ const { output, stats, profile } = await unet.denoise({ color, albedo, normal },
 | --- | --- | --- | --- |
 | `signal` | `AbortSignal` | | Cancels the run; see the contract below. |
 | `progress(output, tileData, tile, index, count)` | callback, may return a promise | | Called after each tile or strip is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
-| `tiling` | `'auto' \| 'none' \| 'tiles'` | `UNetOptions.tiling` | Spatial partitioning. `'none'` processes the image as one tile, ignoring `maxTileSize`, when it fits the device's buffer and dispatch limits; otherwise it uses `'auto'`. `'tiles'` uses rectangular tiles of at most `maxTileSize`. See [Tiling](#tiling-and-scheduling). |
+| `tiling` | `'auto' \| 'none' \| 'tiles'` | `DenoiserOptions.tiling` | Spatial partitioning. `'none'` processes the image as one tile, ignoring `maxTileSize`, when it fits the device's buffer and dispatch limits; otherwise it uses `'auto'`. `'tiles'` uses rectangular tiles of at most `maxTileSize`. See [Tiling](#tiling-and-scheduling). |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between GPU submissions; see [Tiling](#tiling-and-scheduling). |
 | `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Advanced. Context added on each edge shared with another tile. Smaller is faster, with a risk of visible seams. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
@@ -102,7 +101,7 @@ The promise resolves to:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `output` | see [Input formats](#input-formats) | Full denoised image: same type as CPU `color`, or `{ data: GPUBuffer, width, height }` for GPU input. |
-| `stats` | `UNetExecutionStats` | Statistics of this run, the same object as `getRuntimeInfo().lastExecution` after it. |
+| `stats` | `DenoiseStats` | Statistics of this run, the same object as `getRuntimeInfo().lastExecution` after it. |
 | `profile` | `{ totalMs, layers: { id, durationMs }[] }` | Present only with `profile: true` on a device with `timestamp-query` and the WGSL engine. |
 
 Contract:
@@ -119,9 +118,9 @@ Contract:
 ### HDR color with auxiliary images
 
 ```ts
-const unet = await initUNetFromURL('/weights/rt_hdr_alb_nrm.tza', { hdr: true });
+const denoiser = await loadDenoiser('/weights/rt_hdr_alb_nrm.tza', { hdr: true });
 
-const { output } = await unet.denoise({
+const { output } = await denoiser.denoise({
   color: { data: colorF32, width, height }, // Float32Array RGBA, linear
   albedo: new ImageData(albedoU8, width, height), // 8-bit RGBA
   normal: new ImageData(normalU8, width, height) // 8-bit RGBA
@@ -140,11 +139,11 @@ const requiredFeatures = (['shader-f16', 'subgroups', 'timestamp-query'] as cons
 );
 const device = await adapter!.requestDevice({ requiredFeatures });
 
-const unet = await initUNetFromURL('/weights/rt_hdr_calb_cnrm.tza', { device, hdr: true });
+const denoiser = await loadDenoiser('/weights/rt_hdr_calb_cnrm.tza', { device, hdr: true });
 
 // Input buffers: RGBA f32 with GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC.
 const controller = new AbortController();
-const { output } = await unet.denoise(
+const { output } = await denoiser.denoise(
   {
     color: { data: colorBuffer, width, height },
     albedo: { data: albedoBuffer, width, height },
@@ -152,7 +151,7 @@ const { output } = await unet.denoise(
   },
   { signal: controller.signal, scheduling: 'animation-frame' }
 );
-// output.data: GPUBuffer, RGBA f32, owned by unet
+// output.data: GPUBuffer, RGBA f32, owned by the denoiser
 ```
 
 See [`examples/gpu.ts`](../examples/gpu.ts) for a complete page.
@@ -160,7 +159,7 @@ See [`examples/gpu.ts`](../examples/gpu.ts) for a complete page.
 ### RTLightmap weights
 
 ```ts
-const lightmap = await initUNetFromURL('/weights/rtlightmap_hdr.tza', {
+const lightmap = await loadDenoiser('/weights/rtlightmap_hdr.tza', {
   hdr: true,
   hdrTransfer: 'log' // y -> log(1 + y) / log(65505), inverted on output
 });
@@ -173,11 +172,11 @@ const lightmap = await initUNetFromURL('/weights/rtlightmap_hdr.tza', {
 Shape-specific GPU buffers and pipelines are created the first time a tile shape is seen. Prepare them while a loading state is visible:
 
 ```ts
-await unet.prepareForImage(width, height); // prepare the automatic layout
-await unet.prepareForImage(width, height, { tiling: 'none' }); // when you pass tiling
+await denoiser.prepareForImage(width, height); // prepare the automatic layout
+await denoiser.prepareForImage(width, height, { tiling: 'none' }); // when you pass tiling
 ```
 
-`prepareForImage` also accepts `tiling` and `tileOverlap`. Pass the same values you will pass to `denoise`; without `tiling` it uses `UNetOptions.tiling`. With default options it prepares the row strips that FP16 GPUBuffer inputs use, when the image takes several tiles. Automatic larger tiles may allocate GPU buffers later.
+`prepareForImage` also accepts `tiling` and `tileOverlap`. Pass the same values you will pass to `denoise`; without `tiling` it uses `DenoiserOptions.tiling`. With default options it prepares the row strips that FP16 GPUBuffer inputs use, when the image takes several tiles. Automatic larger tiles may allocate GPU buffers later.
 
 ### Tiling and scheduling
 
@@ -235,7 +234,7 @@ The 4K strip path uses the original kernels. On an M4 Max in Chrome 158, enablin
 
 ## Inspect and profile
 
-`unet.getRuntimeInfo()` returns the resolved configuration, requested quality and last execution statistics:
+`denoiser.getRuntimeInfo()` returns the resolved configuration, requested quality and last execution statistics:
 
 ```ts
 {
@@ -249,12 +248,12 @@ The 4K strip path uses the original kernels. On an M4 Max in Chrome 158, enablin
 }
 ```
 
-`tiling` is the default from `UNetOptions`. `lastExecution.tiling` reports the partitioning that ran: `'none'` (one tile), `'tiles'` (rectangular tiles) or `'strips'` (row strips; `tileRows` counts strips). `denoise` returns the same statistics as `stats`.
+`tiling` is the default from `DenoiserOptions`. `lastExecution.tiling` reports the partitioning that ran: `'none'` (one tile), `'tiles'` (rectangular tiles) or `'strips'` (row strips; `tileRows` counts strips). `denoise` returns the same statistics as `stats`.
 
 Per-layer GPU timings need `timestamp-query` on the device and the WGSL engine:
 
 ```ts
-const { profile } = await unet.denoise({ color }, { profile: true });
+const { profile } = await denoiser.denoise({ color }, { profile: true });
 console.table(profile?.layers); // { id, durationMs }[], summed over all tiles
 ```
 
@@ -262,10 +261,10 @@ Timings cover the network and exclude image preprocessing, output conversion and
 
 ## Experimental options
 
-These options exist for benchmarking and hardware experiments. They may change or disappear in any release and are not covered by semver. Pass them in `UNetOptions.experimental`:
+These options exist for benchmarking and hardware experiments. They may change or disappear in any release and are not covered by semver. Pass them in `DenoiserOptions.experimental`:
 
 ```ts
-const unet = await initUNetFromURL(url, { experimental: { kernel: 'implicit-gemm' } });
+const denoiser = await loadDenoiser(url, { experimental: { kernel: 'implicit-gemm' } });
 ```
 
 | `experimental` field | Values | Meaning |
@@ -285,7 +284,7 @@ TZA files store tensors but not the graph. The graph lives in a versioned `UNetM
 - Added or renamed nodes: pass `modelSpec`, or add a built-in descriptor (see [development guide](development.md#updating-to-a-new-oidn-model)).
 
 ```ts
-const unet = await initUNetFromURL(url, { hdr: true, modelSpec: myModelSpec });
+const denoiser = await loadDenoiser(url, { hdr: true, modelSpec: myModelSpec });
 ```
 
 ## Low-level exports
@@ -311,11 +310,13 @@ Every form below keeps working in 0.7.x without warnings.
 
 | Deprecated | Replacement |
 | --- | --- |
-| `unet.tileExecute({ color, albedo, normal, done, error, progress, ...options })`, which returns an abort function | `await unet.denoise({ color, albedo, normal }, { signal, progress, ...options })`. `done(output)` becomes the resolved `output`; `error(reason)` becomes a rejection; the abort function becomes an `AbortController`. `tileExecute` keeps its callback contract: input validation errors throw synchronously, every run ends with exactly one `done` or `error` call unless aborted, and nothing is called after the abort. |
+| `denoiser.tileExecute({ color, albedo, normal, done, error, progress, ...options })`, which returns an abort function | `await denoiser.denoise({ color, albedo, normal }, { signal, progress, ...options })`. `done(output)` becomes the resolved `output`; `error(reason)` becomes a rejection; the abort function becomes an `AbortController`. `tileExecute` keeps its callback contract: input validation errors throw synchronously, every run ends with exactly one `done` or `error` call unless aborted, and nothing is called after the abort. |
 | `wholeImage: true` / `false` (`tileExecute`, `prepareForImage`) | `tiling: 'none'` / `'tiles'`. `tiling` takes precedence. |
-| `initUNetFromURL(url, { device }, options)` and the same `initUNetFromBuffer` form | `initUNetFromURL(url, { device, ...options })`. A third argument selects the old form; a second argument with only `device` means the same in both. |
+| `initUNetFromURL(url, ...)` and `initUNetFromBuffer(buffer, ...)` | `loadDenoiser(source, { device, ...options })`. Both wrappers accept `(source, options)` and the older `(source, { device }, options)`; a third argument selects the older form. Unlike `loadDenoiser`, `initUNetFromURL` does not reject on a non-OK HTTP status. |
+| `UNet` class | `Denoiser`. Both names refer to the same class, so `instanceof` works with either. |
+| `UNetOptions`, `UNetExecutionStats`, `UNetEngineSetting` types | `DenoiserOptions`, `DenoiseStats`, `EngineSetting`. |
 | `aux` that only restates the weights | Omit it; it is inferred. |
 | Top-level `engine`, `kernel`, `gemm`, `subgroupMatrix` | `experimental: { engine, kernel, gemm, subgroupMatrix }`. A field in `experimental` wins over the top-level one. |
 | `dynamicTile: { initialTileSize, minTileSize, adjustmentStep, targetTileTimeMs }` | `targetSubmitMs` for the time target; `maxTileSize` or `dynamicTile: false` for fixed sizes. The fields keep their effect; `targetTileTimeMs` applies when `targetSubmitMs` is not set. |
-| `unet.profileNextExecution()` and `unet.getLastExecutionProfile()` | `denoise(..., { profile: true })` and the result's `profile`. `profileNextExecution()` also applies to the next `denoise` call, but only `profile: true` puts the profile in the result. |
+| `denoiser.profileNextExecution()` and `denoiser.getLastExecutionProfile()` | `denoise(..., { profile: true })` and the result's `profile`. `profileNextExecution()` also applies to the next `denoise` call, but only `profile: true` puts the profile in the result. |
 | Low-level names from `oidn-webgpu` | The same names from `oidn-webgpu/advanced`; see [Low-level exports](#low-level-exports). |

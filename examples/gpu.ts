@@ -1,4 +1,4 @@
-import { initUNetFromURL } from '../src/main';
+import { loadDenoiser } from '../src/main';
 import { readHDR } from '../src/hdr';
 import { WGPUFullQuadPass } from '../src/WGPUFullQuadPass';
 
@@ -84,9 +84,9 @@ output.color = vec4(
   return displayPass;
 }
 
-initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
+loadDenoiser('../weights/rt_hdr_calb_cnrm_large.tza', {
   hdr: true
-}).then((unet) => {
+}).then((denoiser) => {
   Promise.all([
     loadHDR('./test/noisy.hdr'),
     loadImage('./test/albedo.png'),
@@ -116,7 +116,7 @@ initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
       albedoF32Array[i] /= 255;
       normF32Array[i] = normF32Array[i] / 255;
     }
-    const device = unet.getDevice();
+    const device = denoiser.getDevice();
     const size = colorData.data.byteLength;
     const usage =
       GPUBufferUsage.COPY_DST |
@@ -142,7 +142,7 @@ initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
       albedo: { data: albedoBuffer, width: w, height: h },
       normal: { data: normalBuffer, width: w, height: h }
     };
-    unet.denoise(inputs, {
+    denoiser.denoise(inputs, {
       progress(finalBuffer) {
         const texture = device!.createTexture({
           size: { width: w, height: h, depthOrArrayLayers: 1 },

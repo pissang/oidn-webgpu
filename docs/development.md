@@ -20,7 +20,7 @@ TZA file
  └─ NativeUNetCore               src/nativeUNetCore.ts  WGSL generation, buffers, dispatches
       │                                                 (against OIDNGPUDevice, src/gpuTypes.ts)
       ├─ Browser ─ NativeUNetExecutor  src/nativeUNet.ts   async pipelines on a GPUDevice
-      │            UNet                src/UNet.ts         tiling, scheduling, callbacks
+      │            Denoiser            src/UNet.ts         tiling, scheduling, callbacks
       │            GPUDataProcess      src/process.ts      input/output conversion passes
       │
       └─ Native ── program.ts          src/native/         records a run on RecordingDevice
@@ -54,9 +54,9 @@ Consequences:
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.ts` | Main npm entry (`oidn-webgpu`), `initUNetFromURL` / `initUNetFromBuffer`, deprecated re-exports |
+| `src/main.ts` | Main npm entry (`oidn-webgpu`), `loadDenoiser`, deprecated wrappers and re-exports |
 | `src/advanced.ts` | `oidn-webgpu/advanced` low-level exports |
-| `src/UNet.ts` | `UNetOptions`, `denoise`, deprecated `tileExecute`, `prepareForImage`, runtime info, profiling, device-loss handling |
+| `src/UNet.ts` | `Denoiser` (deprecated alias `UNet`), `DenoiserOptions`, `denoise`, deprecated `tileExecute`, `prepareForImage`, runtime info, profiling, device-loss handling |
 | `src/tileScheduler.ts` | Tile planning (`planTileGrid`) and adaptive tile size |
 | `src/nativeUNetCore.ts` | Kernel selection, WGSL generation, precision; experimental `gemm` / `subgroupMatrix` options |
 | `src/modelSpec.ts` | `OIDN_UNET_SMALL_SPEC`, `OIDN_UNET_LARGE_SPEC`, detection and validation |

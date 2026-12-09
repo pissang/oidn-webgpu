@@ -1,4 +1,4 @@
-import { initUNetFromURL } from '../src/main';
+import { loadDenoiser } from '../src/main';
 import { readHDR } from '../src/hdr';
 
 const rawCtx = (document.getElementById('raw') as HTMLCanvasElement).getContext(
@@ -66,9 +66,9 @@ function convertHDRDataToImageData(hdrData: {
   return new ImageData(newData, width, height);
 }
 
-initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
+loadDenoiser('../weights/rt_hdr_calb_cnrm_large.tza', {
   hdr: true
-}).then((unet) => {
+}).then((denoiser) => {
   Promise.all([
     loadHDR('./test/noisy.hdr'),
     loadImage('./test/albedo.png'),
@@ -91,7 +91,7 @@ initUNetFromURL('../weights/rt_hdr_calb_cnrm_large.tza', {
     rawCtx.putImageData(convertHDRDataToImageData(colorData), 0, 0);
 
     console.time('denoising');
-    unet
+    denoiser
       .denoise(
         { color: colorData, albedo: albedoData, normal: normData },
         {

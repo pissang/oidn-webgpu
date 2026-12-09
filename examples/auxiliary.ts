@@ -1,4 +1,4 @@
-import { initUNetFromURL } from '../src/main';
+import { loadDenoiser } from '../src/main';
 
 const rawCtx = (document.getElementById('raw') as HTMLCanvasElement).getContext(
   '2d'
@@ -17,7 +17,7 @@ function loadImage(url: string) {
   });
 }
 
-initUNetFromURL('../weights/rt_ldr_alb_nrm.tza').then((unet) => {
+loadDenoiser('../weights/rt_ldr_alb_nrm.tza').then((denoiser) => {
   Promise.all([
     loadImage('./test/noisy.png'),
     loadImage('./test/albedo.png'),
@@ -42,7 +42,7 @@ initUNetFromURL('../weights/rt_ldr_alb_nrm.tza').then((unet) => {
     const colorData = rawCtx.getImageData(0, 0, w, h);
     console.time('denoising');
 
-    unet
+    denoiser
       .denoise(
         { color: colorData, albedo: albedoData, normal: normData },
         {

@@ -28,13 +28,13 @@ npm i oidn-webgpu
 Weights are not in the package. Copy a `.tza` file from [`weights/`](weights/) or [oidn-weights](https://github.com/RenderKit/oidn-weights) and serve it with your app.
 
 ```ts
-import { initUNetFromURL } from 'oidn-webgpu';
+import { loadDenoiser } from 'oidn-webgpu';
 
-const unet = await initUNetFromURL('/weights/rt_ldr.tza');
+const denoiser = await loadDenoiser('/weights/rt_ldr.tza');
 const noisy = ctx.getImageData(0, 0, width, height);
 
 const controller = new AbortController(); // controller.abort() cancels the run
-const { output } = await unet.denoise(
+const { output } = await denoiser.denoise(
   { color: noisy },
   {
     signal: controller.signal,

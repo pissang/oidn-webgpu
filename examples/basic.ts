@@ -1,4 +1,4 @@
-import { UNet, initUNetFromURL } from '../src/main';
+import { Denoiser, loadDenoiser } from '../src/main';
 
 const rawCtx = (document.getElementById('raw') as HTMLCanvasElement).getContext(
   '2d'
@@ -9,7 +9,7 @@ const denoisedCtx = (
 
 let denoising: AbortController | undefined;
 
-function denoise(rawImage: HTMLImageElement, unet: UNet) {
+function denoise(rawImage: HTMLImageElement, denoiser: Denoiser) {
   denoising?.abort();
   denoising = new AbortController();
 
@@ -28,7 +28,7 @@ function denoise(rawImage: HTMLImageElement, unet: UNet) {
   const rawData = rawCtx.getImageData(0, 0, width, height);
   console.time('denoising');
 
-  unet
+  denoiser
     .denoise(
       { color: rawData },
       {
@@ -44,14 +44,14 @@ function denoise(rawImage: HTMLImageElement, unet: UNet) {
     });
 }
 
-initUNetFromURL('../weights/rt_ldr.tza').then((unet) => {
+loadDenoiser('../weights/rt_ldr.tza').then((denoiser) => {
   const rawImage = new Image();
   rawImage.src = './test/noisy.png';
   rawImage.onload = () => {
-    denoise(rawImage, unet);
+    denoise(rawImage, denoiser);
   };
 
   document.getElementById('resize')!.addEventListener('click', () => {
-    denoise(rawImage, unet);
+    denoise(rawImage, denoiser);
   });
 });

@@ -6,15 +6,15 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [0.7.0] - 2026-12-09
 
-0.7.0 redesigns the browser API around a promise-based `denoise` call and simpler options. Every earlier form keeps working and is deprecated; see [Deprecated](#deprecated) for the migration.
+0.7.0 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and simpler options. The names follow the native `Denoiser` and `DenoiserOptions`. Every earlier form keeps working and is deprecated; see [Deprecated](#deprecated) for the migration.
 
 ### Added
 
-- `unet.denoise({ color, albedo, normal }, options)` returns a promise of `{ output, stats, profile }`. It takes an `AbortSignal` (`signal`); aborting rejects with a `DOMException` named `AbortError`, and input validation errors reject instead of throwing. `stats` holds the statistics of that run and `profile: true` returns per-layer GPU timings. See [Run: `denoise`](docs/web.md#run-denoise).
-- Spatial partitioning with `tiling: 'auto' | 'none' | 'tiles'` as a `UNetOptions` default and per `denoise` and `prepareForImage` call. `'none'` processes the whole image as one tile when it fits the device's buffer and dispatch limits and otherwise falls back to `'auto'` instead of failing. `stats.tiling` and `getRuntimeInfo().lastExecution.tiling` report `'none'`, `'tiles'` or `'strips'`.
-- `UNetOptions.targetSubmitMs` (default 16) sets the GPU time per submission for rectangular tiles and row strips.
-- `initUNetFromURL(url, options)` and `initUNetFromBuffer(buffer, options)` take `device` together with the other options. `aux` defaults to what the weights expect; an explicit mismatch still throws.
-- `UNetOptions.experimental` groups `engine`, `kernel`, `gemm` and `subgroupMatrix`, which are not covered by semver.
+- `loadDenoiser(source, options)` loads weights from a URL string, a `URL`, an `ArrayBuffer` or a `Uint8Array` and resolves to a `Denoiser`. `options` is `DenoiserOptions`, which includes `device`; `aux` defaults to what the weights expect, and an explicit mismatch still throws. A non-OK HTTP status rejects.
+- `denoiser.denoise({ color, albedo, normal }, options)` returns a promise of `{ output, stats, profile }`. It takes an `AbortSignal` (`signal`); aborting rejects with a `DOMException` named `AbortError`, and input validation errors reject instead of throwing. `stats` holds the statistics of that run and `profile: true` returns per-layer GPU timings. See [Run: `denoise`](docs/web.md#run-denoise).
+- Spatial partitioning with `tiling: 'auto' | 'none' | 'tiles'` as a `DenoiserOptions` default and per `denoise` and `prepareForImage` call. `'none'` processes the whole image as one tile when it fits the device's buffer and dispatch limits and otherwise falls back to `'auto'` instead of failing. `stats.tiling` and `getRuntimeInfo().lastExecution.tiling` report `'none'`, `'tiles'` or `'strips'`.
+- `DenoiserOptions.targetSubmitMs` (default 16) sets the GPU time per submission for rectangular tiles and row strips.
+- `DenoiserOptions.experimental` groups `engine`, `kernel`, `gemm` and `subgroupMatrix`, which are not covered by semver.
 - The `oidn-webgpu/advanced` entry point exports the low-level APIs: `parseTZA`, model descriptors and validation, graph and tile planning, `NativeUNetExecutor` and `WebNNUNetExecutor`. The package now has an `exports` map; existing `lib/*`, `dist/*` and `src/*` deep imports keep resolving, and `require('oidn-webgpu')` loads the UMD bundle.
 - `getRuntimeInfo()` reports `aux`, `hdr`, the default `tiling` and `targetSubmitMs`.
 - Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` currently uses the `'high'` policy. `'fast'` is experimental and outside semver guarantees.
@@ -30,7 +30,9 @@ These forms keep working without warnings. Replacements:
 
 - `tileExecute({ ..., done, error })` and its returned abort function: use `await denoise(inputs, { signal, ... })`. `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`.
 - `wholeImage`: use `tiling`. `true` is `'none'` and `false` is `'tiles'`; `tiling` takes precedence. `wholeImage: true` now falls back to automatic tiling when the image exceeds the device limits instead of failing.
-- `initUNetFromURL(url, { device }, options)` and the same `initUNetFromBuffer` form: use `initUNetFromURL(url, { device, ...options })`. A third argument selects the old form.
+- `initUNetFromURL` and `initUNetFromBuffer`: use `loadDenoiser(source, { device, ...options })`. Both wrappers accept `(source, options)` and the 0.6 form `(source, { device }, options)`; a third argument selects the 0.6 form. `initUNetFromURL` keeps not checking the HTTP status.
+- The `UNet` class name: use `Denoiser`. `UNet` is the same class, so `instanceof` works with either name.
+- The `UNetOptions`, `UNetExecutionStats` and `UNetEngineSetting` types: use `DenoiserOptions`, `DenoiseStats` and `EngineSetting`.
 - Top-level `engine`, `kernel`, `gemm` and `subgroupMatrix`: use `experimental: { ... }`, which wins when both are given.
 - The object form of `dynamicTile` (`initialTileSize`, `minTileSize`, `adjustmentStep`, `targetTileTimeMs`): use `targetSubmitMs` for the time target and `maxTileSize` or `dynamicTile: false` for fixed tile sizes. The fields keep their effect; `targetTileTimeMs` applies when `targetSubmitMs` is not set.
 - `profileNextExecution()` and `getLastExecutionProfile()`: use `denoise(inputs, { profile: true })` and read `profile` from the result.
