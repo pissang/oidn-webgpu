@@ -493,3 +493,53 @@ test('tile footprints cover every kernel setting', async () => {
     executor.dispose();
   }
 });
+
+test('a CPU readback waits for the previous map of the same execution', async () => {
+  const bytes = readFileSync(new URL('../weights/rt_ldr.tza', import.meta.url));
+  const model = validateUNetModel(parseTZA(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
+  const device = fakeDevice();
+  device.limits.maxComputeWorkgroupsPerDimension = 65_535;
+  const maps = [];
+  const createBuffer = device.createBuffer;
+  device.createBuffer = function (descriptor) {
+    const buffer = createBuffer.call(this, descriptor);
+    // WebGPU rejects a second map while one is pending and copies into a buffer that is not unmapped.
+    buffer.mapAsync = () => {
+      if (buffer.mapState !== 'unmapped') return Promise.reject(new DOMException('map pending', 'OperationError'));
+      buffer.mapState = 'pending';
+      return new Promise((resolve) => maps.push(() => { buffer.mapState = 'mapped'; resolve(); }));
+    };
+    return buffer;
+  };
+  device.queue.writeBuffer = () => {};
+  device.queue.submit = (commands) => {
+    for (const { copies = [] } of commands) {
+      for (const target of copies) if (target.mapState !== 'unmapped') throw new Error('copy into a mapped buffer');
+    }
+  };
+  device.createCommandEncoder = () => {
+    const copies = [];
+    return {
+      beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+      copyBufferToBuffer: (_source, _sourceOffset, target) => copies.push(target),
+      finish: () => ({ copies })
+    };
+  };
+  const executor = new NativeUNetExecutor(device, model, { precision: 'fp16' });
+  await executor.prepare();
+  const input = new Float32Array(16 * 16 * 3);
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  // An aborted run keeps its readback in flight while the next run starts.
+  const first = executor.executeCPU(input, 16, 16);
+  await tick();
+  const second = executor.executeCPU(input, 16, 16);
+  await tick();
+  assert.equal(maps.length, 1);
+  maps.shift()();
+  assert.equal((await first).length, 16 * 16 * 3);
+  await tick();
+  assert.equal(maps.length, 1);
+  maps.shift()();
+  assert.equal((await second).length, 16 * 16 * 3);
+  executor.dispose();
+});

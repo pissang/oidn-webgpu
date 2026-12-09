@@ -85,6 +85,8 @@ export class NativeUNetExecutor extends NativeUNetCore {
   private _fastWinograd?: FastWinograd;
   private _fastExecutions = new WeakSet<CachedExecution>();
   private _tileWorkspaceVersion = 0;
+  /** The latest CPU run; an aborted run can leave its readback map in flight. */
+  private _cpuRun?: Promise<void>;
 
   constructor(
     device: GPUDevice,
@@ -555,7 +557,29 @@ export class NativeUNetExecutor extends NativeUNetCore {
   }
 
   /** Executes interleaved CPU image data through the native GPU runtime. */
+  /**
+   * Runs one CPU image. Runs are serialized: the shared readback buffer of
+   * a shape cannot be copied into or mapped while a previous map is pending.
+   */
   async executeCPU(
+    interleavedInput: Float32Array,
+    width: number,
+    height: number
+  ): Promise<Float32Array> {
+    const previous = this._cpuRun;
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    this._cpuRun = current;
+    try {
+      if (previous) await previous;
+      return await this._runCPU(interleavedInput, width, height);
+    } finally {
+      if (this._cpuRun === current) this._cpuRun = undefined;
+      release();
+    }
+  }
+
+  private async _runCPU(
     interleavedInput: Float32Array,
     width: number,
     height: number
