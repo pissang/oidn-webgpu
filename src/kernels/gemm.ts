@@ -286,7 +286,7 @@ export function createTiledConvShader(
   const inputStorageType = packedInput ? 'vec2<u32>' : inputType;
   const weightStorageType = packedWeights ? 'vec2<u32>' : inputType;
   const stored = storeExpression(
-    activationExpression('acc', activation),
+    activationExpression('acc[row]', activation),
     outputPrecision
   );
   const workgroupThreads =
@@ -427,7 +427,7 @@ fn main(
       let spatialIndex = spatialBase + row;
       if (spatialIndex < spatialCount) {
         let outputIndex = ${outputIndex} * ${outputBlocks}u + outputBlock;
-        outputData[outputIndex] = ${stored.replaceAll('acc', 'acc[row]')};
+        outputData[outputIndex] = ${stored};
       }
     }
   }

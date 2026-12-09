@@ -18,9 +18,7 @@ const sources = files('src', '.ts').map((file) => ({ file, text: readFileSync(pa
 
 // Existing violations, matched by line content so they survive file moves.
 // Remove an entry when its line is gone; never add one.
-const TEXT_REWRITE_EXCEPTIONS = new Set([
-  "outputData[outputIndex] = ${stored.replaceAll('acc', 'acc[row]')};"
-]);
+const TEXT_REWRITE_EXCEPTIONS = new Set([]);
 
 test('library code does not rewrite text with replace or regular expressions', () => {
   const pattern = /\.(replace|replaceAll|exec)\(|new RegExp\(/;
