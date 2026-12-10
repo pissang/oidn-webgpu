@@ -95,11 +95,11 @@ loadDenoiser('../weights/rt_hdr_calb_cnrm_large.tza', {
       .denoise(
         { color: colorData, albedo: albedoData, normal: normData },
         {
-          progress(_, tileData, tile) {
+          progress({ data, region }) {
             denoisedCtx.putImageData(
-              convertHDRDataToImageData(tileData!),
-              tile.x,
-              tile.y
+              convertHDRDataToImageData(data),
+              region.x,
+              region.y
             );
           }
         }

@@ -143,7 +143,7 @@ loadDenoiser('../weights/rt_hdr_calb_cnrm_large.tza', {
       normal: { data: normalBuffer, width: w, height: h }
     };
     denoiser.denoise(inputs, {
-      progress(finalBuffer) {
+      progress({ output: finalBuffer }) {
         const texture = device!.createTexture({
           size: { width: w, height: h, depthOrArrayLayers: 1 },
           format: 'rgba32float',

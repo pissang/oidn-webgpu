@@ -399,11 +399,17 @@ async function benchmarkVariant(browser, origin, options, variant) {
       }
       let unet;
       try {
-        unet = await oidn.initUNetFromURL(
-          config.modelUrl,
-          { device },
-          runtimeOptions
-        );
+        if (typeof oidn.loadDenoiser === 'function') {
+          // 0.7.1 removed the tile options; the internal fourth constructor
+          // argument fixes the tile edge, and aux comes from the weights.
+          const { aux, maxTileSize, dynamicTile, engine, kernel, gemm, subgroupMatrix, ...rest } = runtimeOptions;
+          const tensors = oidn.parseTZA(await fetch(config.modelUrl).then((response) => response.arrayBuffer()));
+          unet = new oidn.Denoiser(tensors, device, { ...rest, experimental: { engine, kernel, gemm, subgroupMatrix } },
+            { tileSize: config.tileSize });
+          await unet.prepare();
+        } else {
+          unet = await oidn.initUNetFromURL(config.modelUrl, { device }, runtimeOptions);
+        }
       } catch (error) {
         if (config.engine === 'webnn') {
           return { skipped: String(error) };

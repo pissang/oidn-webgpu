@@ -86,25 +86,21 @@ try {
         maxBufferSize: adapter.limits.maxBufferSize
       }
     });
-    const unet = await oidn.initUNetFromBuffer(
-      await (await fetch('/model.tza')).arrayBuffer(),
-      { device },
-      { aux: true, hdr: true, kernel, precision, dynamicTile: false, maxTileSize: maxTile || 4096 }
-    );
+    // The fourth constructor argument is the library's internal fixed tile edge seam.
+    const unet = new oidn.Denoiser(oidn.parseTZA(await (await fetch('/model.tza')).arrayBuffer()), device,
+      { hdr: true, precision, experimental: { kernel } }, maxTile ? { tileSize: maxTile } : {});
+    await unet.prepare();
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     const buffer = (data) => {
       const gpuBuffer = device.createBuffer({ size: data.byteLength, usage });
       device.queue.writeBuffer(gpuBuffer, 0, data);
       return gpuBuffer;
     };
-    const output = await new Promise((resolve, reject) => unet.tileExecute({
+    const { output } = await unet.denoise({
       color: { data: buffer(color), width, height },
       albedo: { data: buffer(albedo), width, height },
-      normal: { data: buffer(normal), width, height },
-      wholeImage: !maxTile,
-      done: resolve,
-      error: reject
-    }));
+      normal: { data: buffer(normal), width, height }
+    }, { priority: maxTile ? 'responsive' : 'throughput' });
     const readback = device.createBuffer({ size: color.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(output.data, 0, readback, 0, color.byteLength);

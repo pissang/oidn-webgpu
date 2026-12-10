@@ -68,8 +68,8 @@ try {
         const run = (net, wholeImage) => new Promise((done, error) => net.tileExecute({
           color: inputs[0], albedo: inputs[1], normal: inputs[2], wholeImage, done, error
         }));
-        const make = async (precision = 'fp16', setting = quality, warm = true) => {
-          const net = await initUNetFromBuffer(weights, {device}, {hdr, aux, precision, quality: setting});
+        const make = async (precision = 'fp16', warm = true) => {
+          const net = await initUNetFromBuffer(weights, {device}, {hdr, precision});
           if (warm) await net.prepareForImage(width, height);
           return net;
         };
@@ -105,7 +105,7 @@ try {
           const band = tileOverlap === 0 ? net._session.native._layered?.plan.band : undefined;
           return {output, record: {ms, grid: [tileColumns, tileRows], band, longestFenceMs: tileTimeMs.max}};
         };
-        const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', 'high', false);
+        const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', false);
         const aligned = (value) => Math.ceil(value / 16) * 16;
         const footprint = reference._session.native.tileFootprint(aligned(width), aligned(height));
         const bindingLimit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
@@ -121,7 +121,7 @@ try {
           fallback.dispose();
         }
         // No prepareForImage: the trace includes the first frame's own preparation.
-        const automatic = await make('fp16', quality, false);
+        const automatic = await make('fp16', false);
         const prepare = automatic._session.native.prepareLayered.bind(automatic._session.native);
         let preparationMs;
         let activationMs;
@@ -217,7 +217,7 @@ try {
         }
         const longestGpuMs = {tiles: [], strips: []};
         for (const net of Object.values(nets)) {
-          net._session.tiling.defaultController.observe = () => false;
+          net._session.tiling.controller.observe = () => false;
           net._session.defaultGPUTilePlanner.observe = () => {};
         }
         for (const order of orders) for (const name of order) {
