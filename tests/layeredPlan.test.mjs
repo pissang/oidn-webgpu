@@ -274,6 +274,33 @@ test('allocation failure of the long bands falls back to short bands', async () 
   executor.dispose();
 });
 
+test('short bands keep the column count of the long bands that failed to allocate', async () => {
+  // Standard 3280x1845 picks two columns for long bands, all above 188 MiB;
+  // two columns of 32 rows fit, one column does not at any band.
+  const device = budgetDevice();
+  const createBuffer = device.createBuffer;
+  let outOfMemory = false;
+  device.createBuffer = (descriptor) => {
+    if (descriptor.size > 188 * mib) outOfMemory = true;
+    return createBuffer(descriptor);
+  };
+  device.popErrorScope = async () => {
+    const error = outOfMemory ? { message: 'out of memory' } : null;
+    outOfMemory = false;
+    return error;
+  };
+  const executor = new NativeUNetExecutor(device, model(false, 'rt_hdr_alb_nrm'), { precision: 'fp16' });
+  await executor.prepare();
+  const prepared = await executor.prepareLayered(3280, 1845, true, 'pu', () => true, [], () => 0);
+  assert.ok(prepared && !prepared.workspace);
+  assert.deepEqual([...new Set(prepared.bands.map(({ plan }) => plan.columns.length))], [2]);
+  const workspace = await executor.activateLayered(prepared, () => true, () => {});
+  assert.ok(workspace);
+  assert.equal(workspace.plan.columns.length, 2);
+  assert.ok(workspace.plan.band < 64, `activated band ${workspace.plan.band}`);
+  executor.dispose();
+});
+
 test('a strip profile that fails during setup releases what it created', async () => {
   const device = budgetDevice();
   device.createQuerySet = ({ count }) => ({ count, destroy() {} });
