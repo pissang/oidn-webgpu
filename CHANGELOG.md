@@ -6,6 +6,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ### Changed
 
+- `denoiseAlpha: true` runs on GPU buffers use row strips like RGB runs, instead of rectangular tiles. RGB and alpha runs of one image size share the strip workspace, which compiles both conversions, so switching between them compiles nothing.
 - The deprecated `maxTileSize`, `dynamicTile: false` and `wholeImage: false`, and the `tileOverlap` option, no longer disable row strips, so code written for 0.6 gets the default row-strip speed-up. `maxTileSize` and `dynamicTile: false` still size rectangular tiles when strips do not apply, and `tileOverlap` applies to rectangular tiles only. `wholeImage: false` now means `tiling: 'auto'`, as in 0.6, instead of `tiling: 'tiles'`. Row strips can use up to the 448 MiB library buffer budget; use `tiling: 'tiles'` or `tiling: { tileSize }` to opt out. See [Migrate from 0.6 to 0.7](docs/migration-0.7.md#deprecated-forms).
 
 ## [0.7.0] - 2026-12-10

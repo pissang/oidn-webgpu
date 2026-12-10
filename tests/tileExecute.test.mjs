@@ -299,12 +299,16 @@ function createLayeredCandidate(settings = {}) {
         output: layeredOutput,
         plan: { jobs, inputPixelCount: width * height },
         nextBatch: () => ({ end: jobs.length }),
-        submit: () => this.onSubmit?.(),
+        submit: (_inputs, _first, _end, _copyInput, alpha) => {
+          this.alphaRuns.push(alpha);
+          this.onSubmit?.();
+        },
         observeBatch: () => this.observedBatches++,
         dispose: () => this.disposed++
       };
     },
     observedBatches: 0,
+    alphaRuns: [],
     async activateLayered({ workspace, bands }) {
       if (!this.admits) {
         workspace?.dispose();
@@ -364,6 +368,15 @@ test('tiling none runs one tile when it fits and falls back to strips otherwise'
   footprint.largestStorageBuffer = 1;
   footprint.maxWorkgroups = DEVICE_LIMITS.maxComputeWorkgroupsPerDimension + 1;
   assert.equal(await frame({ tiling: 'none', color: { ...color, width: 640 } }), true);
+});
+
+test('alpha runs use row strips with the alpha conversion', async () => {
+  const { executor, attempts, frame } = createLayeredCandidate();
+  assert.equal(await frame({ denoiseAlpha: true }), true);
+  assert.equal(await frame(), true);
+  // RGB and alpha runs of one size share the strip workspace.
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(executor.alphaRuns, [true, false]);
 });
 
 test('wholeImage false takes the automatic route', async () => {

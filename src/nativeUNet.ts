@@ -320,7 +320,8 @@ export class NativeUNetExecutor extends NativeUNetCore {
         };
       }, (node, layout) => this._nodePipelineSpec(node, node.id === image.spec.output, undefined, layout));
       if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
-      const specs = new Map(jobs.map(({ pipeline }) => [pipeline.key, pipeline]));
+      const specs = new Map(jobs.flatMap(({ pipeline, alpha }) => alpha ? [pipeline, alpha] : [pipeline])
+        .map((pipeline) => [pipeline.key, pipeline]));
       const pipelines = new Map(await Promise.all([...specs.values()].map(async ({ key, code }) =>
         [key, await this._pipelineAsync(key, code) as GPUComputePipeline] as const
       )));

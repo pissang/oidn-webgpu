@@ -110,7 +110,7 @@ export class DenoiseRun<T extends DenoiseImage> {
     private readonly _done: RunComplete<T>
   ) {
     const session = _session;
-    const { color, albedo, normal, denoiseAlpha, tileOverlap, tiling: requestedTiling, wholeImage } = _params;
+    const { color, albedo, normal, tileOverlap, tiling: requestedTiling, wholeImage } = _params;
     this._scheduling = _params.scheduling ?? 'event-loop';
     if (session.aux && (!albedo || !normal)) {
       throw new Error('Normal map and albedo map are both required');
@@ -140,7 +140,7 @@ export class DenoiseRun<T extends DenoiseImage> {
     );
     this._plan = this._fallbackPlan;
     let defaultPlanner: DefaultGPUTilePlanner | undefined;
-    if (resolvedTiling.strips && resolvedTiling.mode === 'auto' && !denoiseAlpha) {
+    if (resolvedTiling.strips && resolvedTiling.mode === 'auto') {
       const limits = session.device.limits;
       const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
       if ([color, albedo, normal].every((image) =>
@@ -355,8 +355,8 @@ export class DenoiseRun<T extends DenoiseImage> {
       const retired = session.layeredInUse ? undefined : executor.retireLayered?.();
       if (retired) await this._prepare(retired);
       if (!this._active) return;
-      // A custom overlap or a deprecated tile size keeps the fallback tiles.
-      if (!this._resolvedTiling.largerTiles || this._params.tileOverlap !== undefined) {
+      // A custom overlap, a deprecated tile size or an alpha run keeps the fallback tiles.
+      if (!this._resolvedTiling.largerTiles || this._params.tileOverlap !== undefined || this._params.denoiseAlpha) {
         this._defaultPlanner = session.defaultGPUTilePlanner = undefined;
         await this._executeTile(0);
         return;
@@ -546,7 +546,8 @@ export class DenoiseRun<T extends DenoiseImage> {
         if (!this._active) return;
         const batch = layered.nextBatch(first, this._resolvedTiling.controller.targetTileTimeMs);
         const start = now();
-        this._scoped(() => layered.submit(inputBuffers, first, batch.end, first === 0 && !!progress, profile));
+        this._scoped(() => layered.submit(
+          inputBuffers, first, batch.end, first === 0 && !!progress, !!this._params.denoiseAlpha, profile));
         const gpuDone = session.device.queue.onSubmittedWorkDone().then(now);
         void gpuDone.catch(() => undefined);
         if (progress) for (const job of jobs.slice(first, batch.end)) {

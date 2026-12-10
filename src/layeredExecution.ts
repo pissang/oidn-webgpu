@@ -19,6 +19,8 @@ interface NodePipeline {
 interface JobSpec {
   job: LayeredJob;
   pipeline: NativePipelineSpec;
+  /** Conversion jobs: the variant that denoises the alpha channel. */
+  alpha?: NativePipelineSpec;
   groups: Dispatch;
   params: number[];
   node?: NodePipeline;
@@ -82,12 +84,19 @@ class LayeredProfile {
 }
 
 export class LayeredExecution {
-  private readonly _jobs: { spec: JobSpec; pipeline: GPUComputePipeline; inputs: GPUBindGroupEntry[]; group?: GPUBindGroup }[];
+  private readonly _jobs: {
+    spec: JobSpec;
+    pipeline: GPUComputePipeline;
+    alphaPipeline?: GPUComputePipeline;
+    inputs: GPUBindGroupEntry[];
+    group?: GPUBindGroup;
+  }[];
   private readonly _arena: GPUBuffer;
   private readonly _params: GPUBuffer;
   private readonly _pacing = new LayeredPacing();
   private readonly _work: { stage: number; work: number }[];
   private _lastBindings?: readonly GPUBuffer[];
+  private _lastAlpha = false;
   private _disposed = false;
 
   static describe(
@@ -100,8 +109,12 @@ export class LayeredExecution {
     layoutKernel: (node: ExecutableModelNode, layout: KernelLayout) => NativePipelineSpec
   ) {
     const sourceCount = plan.image.inputShape.channels / 3;
+    // Both conversion variants compile with the workspace, so RGB and alpha
+    // runs of one size share it without compiling on the first alpha frame.
     const pack = { key: `rows/pack/${sourceCount}/${hdr}/${transfer}`, code: createPackedInputShader('fp16', sourceCount, hdr, transfer) };
+    const packAlpha = { key: `${pack.key}/alpha`, code: createPackedInputShader('fp16', sourceCount, hdr, transfer, true) };
     const output = { key: `rows/output/${hdr}/${transfer}`, code: createLayeredOutputShader(hdr, transfer) };
+    const outputAlpha = { key: `${output.key}/alpha`, code: createLayeredOutputShader(hdr, transfer, true) };
     const nodeCache = new Map<string, NodePipeline>();
     const layoutCache = new Map<string, NativePipelineSpec>();
     const layoutSpec = (node: ExecutableModelNode, base: NodePipeline, layout: KernelLayout) => {
@@ -118,12 +131,12 @@ export class LayeredExecution {
       const { rows: { start, end } } = job;
       const networkWidth = plan.image.inputShape.width;
       if (job.kind === 'pack') {
-        specs.push({ job, pipeline: pack, groups: groups2D(networkWidth, end - start),
+        specs.push({ job, pipeline: pack, alpha: packAlpha, groups: groups2D(networkWidth, end - start),
           params: [width, height, networkWidth, end - start, 0, start] });
         continue;
       }
       if (job.kind === 'output') {
-        specs.push({ job, pipeline: output, groups: groups2D(width, end - start),
+        specs.push({ job, pipeline: output, alpha: outputAlpha, groups: groups2D(width, end - start),
           params: [width, networkWidth, start, end - start, job.inputs[0].origin] });
         continue;
       }
@@ -192,9 +205,10 @@ export class LayeredExecution {
         buffers.push({ buffer: this._params, offset: index * stride,
           size: Math.ceil(spec.params.length / 4) * 16 });
         const pipeline = pipelines.get(spec.pipeline.key)!;
+        const alphaPipeline = spec.alpha && pipelines.get(spec.alpha.key);
         const inputs = buffers.map((resource, binding) => ({ resource, binding }));
         const group = job.kind === 'network' ? this._bindings(pipeline, inputs) : undefined;
-        return { spec, pipeline, inputs, group };
+        return { spec, pipeline, alphaPipeline, inputs, group };
       });
     } catch (error) {
       _resources.release('gpu-buffer', params, () => params!.destroy());
@@ -223,23 +237,39 @@ export class LayeredExecution {
     this._pacing.observe(batch, durationMs);
   }
 
-  submit(inputs: readonly GPUBuffer[], first: number, end: number, copyInput: boolean, profile?: LayeredProfile) {
+  /** Pipeline of a job; conversion jobs pick the alpha variant for alpha runs. */
+  private _pipeline(job: LayeredExecution['_jobs'][number], alpha: boolean) {
+    return alpha ? job.alphaPipeline ?? job.pipeline : job.pipeline;
+  }
+
+  submit(
+    inputs: readonly GPUBuffer[],
+    first: number,
+    end: number,
+    copyInput: boolean,
+    alpha: boolean,
+    profile?: LayeredProfile
+  ) {
     if (this._disposed) throw new Error('Layered OIDN workspace is disposed');
-    if (!this._lastBindings || inputs.some((buffer, index) => this._lastBindings![index] !== buffer)) {
+    if (!this._lastBindings || alpha !== this._lastAlpha ||
+        inputs.some((buffer, index) => this._lastBindings![index] !== buffer)) {
       for (const job of this._jobs) {
         if (job.spec.job.kind === 'network') continue;
         const resources = job.spec.job.kind === 'pack'
           ? [...inputs.map((buffer) => ({ buffer })), ...job.inputs.map(({ resource }) => resource)]
           : [job.inputs[0].resource, { buffer: inputs[0] }, { buffer: this.output }, job.inputs[1].resource];
-        job.group = this._bindings(job.pipeline, resources.map((resource, binding) => ({ resource, binding })));
+        job.group = this._bindings(this._pipeline(job, alpha), resources.map((resource, binding) => ({ resource, binding })));
       }
       this._lastBindings = [...inputs];
+      this._lastAlpha = alpha;
     }
 
     const encoder = this._device.createCommandEncoder({ label: 'oidn/rows' });
     if (copyInput) encoder.copyBufferToBuffer(inputs[0], 0, this.output, 0, this.width * this.height * 16);
     for (let index = first; index < end; index++) {
-      const { spec, pipeline, group } = this._jobs[index];
+      const job = this._jobs[index];
+      const { spec, group } = job;
+      const pipeline = this._pipeline(job, alpha);
       const label = spec.job.node?.node.id ?? spec.job.kind;
       const pass = encoder.beginComputePass({ label: `oidn/rows/${label}`, timestampWrites: profile?.writes(index) });
       pass.setPipeline(pipeline);

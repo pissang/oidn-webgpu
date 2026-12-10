@@ -53,7 +53,7 @@ else {
 `;
 }
 
-export function createLayeredOutputShader(isHDR: boolean, transfer: HDRTransfer) {
+export function createLayeredOutputShader(isHDR: boolean, transfer: HDRTransfer, denoiseAlpha = false) {
   return /* wgsl */ `
 ${hdrInverseWGSL(transfer)}
 ${sanitizeWGSL}
@@ -74,7 +74,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let col = in_color[inIdx];
   let raw = in_raw[outIdx];
   let inputScale = 1.0;
-  ${colorOutputCode(isHDR, false)}
+  ${colorOutputCode(isHDR, denoiseAlpha)}
 }
 `;
 }

@@ -237,7 +237,7 @@ An unsupported value makes `loadDenoiser` and `denoise` reject.
 What `'auto'` runs:
 
 - **One tile** when the image fits one initial tile.
-- **Row strips** for a multi-tile image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), no `denoiseAlpha`, `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. Budget separately for your own input buffers.
+- **Row strips** for a multi-tile image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. Budget separately for your own input buffers.
 - **Rectangular tiles** otherwise, including for `GPUTexture` and CPU input and for profiled runs. They aim for `targetSubmitMs` per tile and, after the first frames, may grow to larger tiles of up to 256 MiB of library buffers. A `tileOverlap` or the deprecated `maxTileSize` and `dynamicTile: false` keep them at the adaptive or fixed size instead.
 
 Approximate largest 16:9 sizes that still run as strips:
