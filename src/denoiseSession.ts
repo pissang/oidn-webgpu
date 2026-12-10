@@ -87,6 +87,7 @@ export class DenoiseSession {
    * counts the resident and staged workspaces, not other allocations in flight.
    */
   private _layeredQueue: Promise<unknown> = Promise.resolve();
+  private _layeredPending = 0;
   defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   defaultGPUWorkspace?: { size: string; version: number; conversion?: GPUDataProcess };
   /** Workspace preparation that later runs wait for. */
@@ -193,7 +194,8 @@ export class DenoiseSession {
   }
 
   private _serializeLayered<R>(work: () => Promise<R>): Promise<R> {
-    const result = this._layeredQueue.then(work, work);
+    this._layeredPending++;
+    const result = this._layeredQueue.then(work, work).finally(() => { this._layeredPending--; });
     this._layeredQueue = result.catch(() => undefined);
     return result;
   }
@@ -259,13 +261,18 @@ export class DenoiseSession {
   /**
    * Releases the buffers of staged strips when a run takes rectangular
    * tiles, which allocate their own workspace. The compiled bands stay
-   * staged and allocate when a run of their size activates them.
+   * staged and allocate when a run of their size activates them. Queued
+   * behind any strip preparation in flight, so a workspace that is still
+   * being staged is released before the tiles allocate.
    */
-  releaseStagedBuffers() {
-    const staged = this._staged;
-    if (!staged?.prepared.workspace) return;
-    staged.prepared.workspace.dispose();
-    this._staged = { size: staged.size, prepared: { bands: staged.prepared.bands } };
+  releaseStagedBuffers(): Promise<void> | undefined {
+    if (!this._layeredPending && !this._staged?.prepared.workspace) return undefined;
+    return this._serializeLayered(async () => {
+      const staged = this._staged;
+      if (!staged?.prepared.workspace) return;
+      staged.prepared.workspace.dispose();
+      this._staged = { size: staged.size, prepared: { bands: staged.prepared.bands } };
+    });
   }
 
   canProfile() {

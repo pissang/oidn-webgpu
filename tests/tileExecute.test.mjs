@@ -815,3 +815,18 @@ test('a failed strip batch rejects the run without training strip pacing', async
   assert.equal(executor.observedBatches, observed);
   assert.equal(lastExecution(unet), stats);
 });
+
+test('a rectangular run releases strip buffers that are still being staged before it allocates', async () => {
+  const { unet, color, executor, frame } = createLayeredCandidate();
+  executor.compilation = deferred();
+  const preparing = unet.prepareForImage(color.width, color.height);
+  // A texture frame of the prepared size starts while its strips are still staging.
+  const texture = { data: new GPUTexture(), width: color.width, height: color.height };
+  const textureFrame = frame({ color: texture });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  executor.compilation.resolve();
+  assert.equal(await textureFrame, false);
+  await preparing;
+  assert.equal(executor.allocations, 1);
+  assert.equal(executor.disposed, 1, 'the staged workspace is released, not kept beside the tiles');
+});

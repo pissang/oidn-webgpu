@@ -349,7 +349,9 @@ export class DenoiseRun<T extends DenoiseImage> {
         await this._runLayered(layered);
         return;
       }
-      session.releaseStagedBuffers();
+      const releasing = session.releaseStagedBuffers();
+      if (releasing) await this._prepare(releasing);
+      if (!this._active) return;
       const retired = session.layeredInUse ? undefined : executor.retireLayered?.();
       if (retired) await this._prepare(retired);
       if (!this._active) return;
@@ -371,7 +373,9 @@ export class DenoiseRun<T extends DenoiseImage> {
         candidate = selectCandidate();
       }
     } else {
-      session.releaseStagedBuffers();
+      const releasing = session.releaseStagedBuffers();
+      if (releasing) await this._prepare(releasing);
+      if (!this._active) return;
       const retired = session.layeredInUse ? undefined : executor?.retireLayered?.();
       if (retired) await this._prepare(retired);
     }
