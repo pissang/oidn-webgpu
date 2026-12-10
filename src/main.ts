@@ -6,10 +6,6 @@ import { warnDeprecated } from './deprecation.js';
 
 export { Denoiser };
 export type {
-  DeprecatedDenoiseStats,
-  PositionalDenoiseOptions,
-  Quality,
-  Tiling,
   DenoiseExecutionInfo,
   DenoiseImage,
   DenoiseInputs,

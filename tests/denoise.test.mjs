@@ -291,38 +291,6 @@ test('denoise resolves with the output and execution statistics', async () => {
   ]);
 });
 
-test('0.7.0 positional progress callbacks and stats fields keep working with a warning', async () => {
-  const { warnings, restore } = captureDeprecations();
-  try {
-    const unet = mockUNet();
-    const calls = [];
-    const result = await unet.denoise({ color: new ImageData(32, 16) }, {
-      tiling: 'auto', tileOverlap: 32,
-      progress: (output, tileData, tile, currentIdx, totalIdx) => {
-        assert.ok(output instanceof ImageData);
-        assert.equal(output.width, 32);
-        assert.equal(tileData.width, tile.width);
-        calls.push([tile.x, tile.y, tile.width, tile.height, currentIdx, totalIdx]);
-      }
-    });
-    assert.deepEqual(calls, [[0, 0, 16, 16, 0, 2], [16, 0, 16, 16, 1, 2]]);
-    // The 0.7.0 fields read through but do not enumerate.
-    assert.deepEqual(Object.keys(result.stats).sort(), ['durationMs', 'parts', 'route', 'submitMs']);
-    assert.equal(result.stats.tiling, 'tiles');
-    assert.equal(result.stats.tileCount, 2);
-    assert.equal(result.stats.tileTimeMs, result.stats.submitMs);
-    assert.deepEqual([result.stats.width, result.stats.height, result.stats.tileColumns, result.stats.tileRows],
-      [32, 16, 2, 1]);
-    assert.deepEqual(warnings, ['positionalProgress', 'tiling', 'tileOverlap', 'legacyStats'].map(deprecationMessage));
-    // One declared parameter selects the progress event.
-    const events = [];
-    await unet.denoise({ color: new ImageData(32, 16) }, { progress: (event) => events.push(event.index) });
-    assert.deepEqual(events, [0, 1]);
-  } finally {
-    restore();
-  }
-});
-
 test('priority selects the whole image or the responsive route; deprecated aliases map to it', async () => {
   const unet = mockUNet();
   const color = new ImageData(32, 16);

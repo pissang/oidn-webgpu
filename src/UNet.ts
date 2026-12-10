@@ -86,10 +86,6 @@ export interface DenoiserOptions {
   aux?: boolean;
   /** @deprecated No effect. Remove it. */
   maxTileSize?: number;
-  /** @deprecated No effect, except that `'none'` makes `'throughput'` the default priority. Remove it. */
-  tiling?: Tiling;
-  /** @deprecated No effect. Remove it. */
-  quality?: Quality;
   /** @deprecated No effect. Remove it; `targetSubmitMs` sets the GPU time per submission. */
   dynamicTile?: DynamicTileSetting;
   /** @deprecated Use `experimental.engine`. */
@@ -175,20 +171,10 @@ export type Scheduling = 'animation-frame' | 'event-loop';
  */
 export type Priority = 'responsive' | 'throughput';
 
-/** @deprecated 0.7.0 partitioning option; `'none'` maps to `priority: 'throughput'`, other values have no effect. */
-export type Tiling = 'auto' | 'none' | 'tiles' | { tileSize: number };
-
-/** @deprecated 0.7.0 option with no effect. */
-export type Quality = 'high' | 'balanced' | 'fast';
-
 export interface DenoiseOptions<T extends DenoiseImage = DenoiseImage> {
   /** Aborting rejects the promise with a DOMException named `AbortError`. */
   signal?: AbortSignal;
-  /**
-   * Called after each part is submitted on the GPU or written on the CPU. A
-   * callback that declares two or more parameters receives the deprecated
-   * 0.7.0 positional arguments instead (`TileProgressCallback`).
-   */
+  /** Called after each part is submitted on the GPU or written on the CPU. */
   progress?: DenoiseProgressCallback<T>;
   /** Defaults to `'responsive'`. */
   priority?: Priority;
@@ -204,21 +190,11 @@ export interface DenoiseOptions<T extends DenoiseImage = DenoiseImage> {
   denoiseAlpha?: boolean;
   /** Return per-layer GPU timings. Needs `timestamp-query` and the WGSL engine. */
   profile?: boolean;
-  /** @deprecated Use `priority`: `'none'` is `'throughput'`; other values have no effect. */
-  tiling?: Tiling;
-  /** @deprecated No effect. */
-  tileOverlap?: number;
-}
-
-/** @deprecated `DenoiseOptions` with a 0.7.0 positional `progress` callback. */
-export interface PositionalDenoiseOptions<T extends DenoiseImage = DenoiseImage>
-  extends Omit<DenoiseOptions<T>, 'progress'> {
-  progress?: TileProgressCallback<T>;
 }
 
 export interface DenoiseResult<T extends DenoiseImage = DenoiseImage> {
   output: DenoiseOutput<T>;
-  stats: DenoiseStats & DeprecatedDenoiseStats;
+  stats: DenoiseStats;
   /** Present when `profile: true` was passed and the device can profile. */
   profile?: NativeUNetExecutionProfile;
 }
@@ -249,30 +225,6 @@ export interface DenoiseStats {
   /** Wall time from the call to completion, in milliseconds. */
   durationMs: number;
   submitMs: SubmitTimes;
-}
-
-/** 0.7.0 fields of `DenoiseResult.stats`; readable, but not enumerable. */
-export interface DeprecatedDenoiseStats {
-  /** @deprecated Use `route`; `'none'` is `'whole'`. */
-  tiling: 'none' | 'tiles' | 'strips';
-  /** @deprecated Use `parts`. */
-  tileCount: number;
-  /** @deprecated Use `submitMs`. */
-  tileTimeMs: SubmitTimes;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  width: number;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  height: number;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  tileColumns: number;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  tileRows: number;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  tileOverlap: number;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  inputPixelCount: number;
-  /** @deprecated Read `getRuntimeInfo().lastExecution`. */
-  inputShapeCount: number;
 }
 
 /** `DenoiseStats` of the latest completed call with its grid, from `getRuntimeInfo()`. */
@@ -352,7 +304,7 @@ export interface DenoiserRuntimeInfo {
   dynamicTile: TileControllerInfo;
 }
 
-/** Positional progress callback of the deprecated `tileExecute` and of 0.7.0 `denoise`. */
+/** Positional progress callback of the deprecated `tileExecute`. */
 export type TileProgressCallback<T extends DenoiseImage> = (
   outputData: DenoiseOutput<T>,
   tileData: DenoiseOutput<T> | undefined,
@@ -420,24 +372,6 @@ function kernelInfo(native: NativeUNetExecutor): KernelInfo {
     subgroupsAvailable: native.subgroupsAvailable,
     subgroupMatrix: native.subgroupMatrix
   };
-}
-
-/** Adapts a positional callback to the progress event. */
-function positionalProgress<T extends DenoiseImage>(progress: TileProgressCallback<T>): DenoiseProgressCallback<T> {
-  return ({ output, data, region, index, count }) =>
-    progress(output, data as DenoiseOutput<T> | undefined, new Tile(region.x, region.y, region.width, region.height), index, count);
-}
-
-/**
- * A callback that declares two or more parameters follows the 0.7.0
- * positional contract; one with fewer receives the progress event.
- */
-function normalizeProgress<T extends DenoiseImage>(
-  progress: DenoiseProgressCallback<T> | TileProgressCallback<T> | undefined
-): DenoiseProgressCallback<T> | undefined {
-  if (!progress || progress.length < 2) return progress as DenoiseProgressCallback<T> | undefined;
-  warnDeprecated('positionalProgress');
-  return positionalProgress(progress as TileProgressCallback<T>);
 }
 
 class Denoiser {
@@ -523,8 +457,6 @@ class Denoiser {
       wholeImage?: boolean;
       /** @deprecated No effect. */
       tileOverlap?: number;
-      /** @deprecated Use `priority`: `'none'` is `'throughput'`; other values have no effect. */
-      tiling?: Tiling;
     } = {}
   ) {
     const session = this._session;
@@ -619,15 +551,11 @@ class Denoiser {
    * promise. Aborting `signal` rejects with a DOMException named `AbortError`;
    * an already-aborted signal rejects without submitting work.
    */
-  denoise<T extends DenoiseImage>(inputs: DenoiseInputs<T>, options?: DenoiseOptions<T>): Promise<DenoiseResult<T>>;
-  /** @deprecated Declare one `progress` parameter to receive the progress event. */
-  denoise<T extends DenoiseImage>(inputs: DenoiseInputs<T>, options: PositionalDenoiseOptions<T>): Promise<DenoiseResult<T>>;
   denoise<T extends DenoiseImage>(
     inputs: DenoiseInputs<T>,
-    options: DenoiseOptions<T> | PositionalDenoiseOptions<T> = {}
+    options: DenoiseOptions<T> = {}
   ): Promise<DenoiseResult<T>> {
-    const { signal, profile, scheduling, denoiseAlpha } = options;
-    const progress = normalizeProgress(options.progress);
+    const { signal, profile, progress, scheduling, denoiseAlpha } = options;
     return new Promise<DenoiseResult<T>>((resolve, reject) => {
       if (signal?.aborted) {
         reject(abortError());
@@ -679,7 +607,8 @@ class Denoiser {
     return this._createRun<T>({
       color, albedo, normal, denoiseAlpha, scheduling, error,
       ...normalizeRunOptions(params as PriorityOptions, this._session.defaultPriority),
-      progress: progress && positionalProgress(progress)
+      progress: progress && (({ output, data, region, index, count }) =>
+        progress(output, data as DenoiseOutput<T> | undefined, new Tile(region.x, region.y, region.width, region.height), index, count))
     }, false, (output) => done(output)).start();
   }
 

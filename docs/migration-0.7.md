@@ -92,16 +92,16 @@ Forms marked **no effect** are accepted, log a warning and change nothing; remov
 
 ## Options from 0.7.0
 
-0.7.0 was published briefly and withdrawn. 0.7.1 replaces its new forms; code written for 0.7.0 still type-checks, runs and produces the same output, and each replaced form logs one warning.
+0.7.0 was published briefly and withdrawn. Its new options were replaced in 0.7.1; passing them at run time never throws.
 
 | 0.7.0 form | 0.7.1 |
 | --- | --- |
 | `tiling: 'none'` (load time or per call) | Maps to `priority: 'throughput'` with a warning. Pass `priority: 'throughput'` to `denoise` instead. |
 | `tiling: 'auto'`, `'tiles'` or `{ tileSize }` | **No effect**, with a warning. Remove it. |
 | `quality` | **No effect**, with a warning. Its three values produced the same output in the browser. |
-| `DenoiseOptions.tileOverlap` | **No effect**, with a warning. |
-| `progress(output, tileData, tile, index, count)` on `denoise` | `progress({ output, data, region, index, count })`. A callback that declares two or more parameters still receives the positional arguments, with a warning. A 0.7.0 callback that declares only `output` receives the event object instead: read `event.output`. |
-| `stats.tiling`, `stats.tileCount`, `stats.tileTimeMs` and the grid in `stats` | `stats.route` (`'whole' \| 'strips' \| 'tiles'`), `stats.parts`, `stats.submitMs`; the grid is in `getRuntimeInfo().lastExecution`. The 0.7.0 fields stay readable, with a warning, but are not enumerated. `tiling: 'none'` corresponds to `route: 'whole'`. |
+| `DenoiseOptions.tileOverlap` | Removed from the type; **no effect**, with a warning. |
+| `progress(output, tileData, tile, index, count)` on `denoise` | `progress({ output, data, region, index, count })` |
+| `stats.tiling`, `stats.tileCount`, `stats.tileTimeMs` and the grid in `stats` | `stats.route` (`'whole' \| 'strips' \| 'tiles'`), `stats.parts`, `stats.submitMs`; the grid is in `getRuntimeInfo().lastExecution` |
 | `getRuntimeInfo().quality`, `.tiling` | Removed |
 
 ## Behavior changes to check
