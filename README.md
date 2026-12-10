@@ -31,22 +31,11 @@ Weights are not in the package. Copy a `.tza` file from [`weights/`](weights/) o
 import { loadDenoiser } from 'oidn-webgpu';
 
 const denoiser = await loadDenoiser('/weights/rt_ldr.tza');
-const noisy = ctx.getImageData(0, 0, width, height);
-
-const controller = new AbortController(); // controller.abort() cancels the run
-const { output } = await denoiser.denoise(
-  { color: noisy },
-  {
-    signal: controller.signal,
-    progress(_image, tileData, tile) {
-      ctx.putImageData(tileData!, tile.x, tile.y);
-    }
-  }
-);
+const { output } = await denoiser.denoise({ color: ctx.getImageData(0, 0, width, height) });
 ctx.putImageData(output, 0, 0);
 ```
 
-HDR input, auxiliary images, GPU buffers, tiling and performance options are in the [browser guide](docs/web.md).
+The [browser guide](docs/web.md) covers HDR input, auxiliary images, GPU buffers, cancellation, warm-up and tiling. Upgrading from 0.6: [Migrate from 0.6 to 0.7](docs/migration-0.7.md).
 
 ## Choose weights
 
@@ -63,13 +52,14 @@ Pick the weights from what your renderer produces. The same files work in every 
 | `rt_hdr_calb_cnrm_large.tza`                                                     | HDR          | noise-free albedo + normal; slower, higher quality | `{ hdr: true }`                     |
 | `rtlightmap_hdr.tza` ([oidn-weights](https://github.com/RenderKit/oidn-weights)) | HDR lightmap | none                                               | `{ hdr: true, hdrTransfer: 'log' }` |
 
-The model size (small, default, large) and the auxiliary inputs (`aux`) follow from the file alone. An HDR/LDR mismatch cannot be detected from the file, so set `hdr` to match the weights.
+The model size and auxiliary inputs are read from the file. HDR vs. LDR is not, so set `hdr` to match the weights.
 
 ## Documentation
 
 | Document                                                                 | Covers                                                                                   |
 | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
 | [docs/web.md](docs/web.md)                                               | Browser API: loading, inputs, `denoise`, GPU pipelines, tiling, precision, profiling     |
+| [docs/migration-0.7.md](docs/migration-0.7.md)                           | Browser upgrade from 0.6: before/after code, deprecated forms, behavior changes          |
 | [native/README.md](native/README.md)                                     | GPU C/C++, CUDA, Rust and CPU C APIs, image contract, builds and precompiled packages    |
 | [native/examples/gpu-integration.md](native/examples/gpu-integration.md) | GPU C API step by step in plain C, C++17 wrapper details, Windows CUDA adapter           |
 | [docs/development.md](docs/development.md)                               | Architecture, build/test/benchmark commands, updating OIDN models, CI                    |
@@ -81,8 +71,8 @@ The model size (small, default, large) and the auxiliary inputs (`aux`) follow f
 
 ## Examples and users
 
-- [Basic example](https://oidn-web-example.vercel.app/) ([code](https://github.com/pissang/oidn-web-example/blob/main/src/main.js)), built on the earlier `oidn-web` 0.3 package
-- Local examples in [`examples/`](examples/): run `npm run dev` and open `/examples/basic.html`, `hdr.html`, `auxiliary.html` or `gpu.html`.
+- Local examples in [`examples/`](examples/), on the current API: run `npm run dev` and open `/examples/basic.html`, `hdr.html`, `auxiliary.html` or `gpu.html`.
+- [Basic example](https://oidn-web-example.vercel.app/) ([code](https://github.com/pissang/oidn-web-example/blob/main/src/main.js)), built on the earlier `oidn-web` 0.3 API
 - [three-gpu-pathtracer `OIDNDenoiser`](https://github.com/gkjohnson/three-gpu-pathtracer/blob/main/src/webgpu/API.md#oidndenoiser)
 - [Vector to 3D](https://www.figma.com/community/plugin/1264600219316901594/) Figma plugin
 
