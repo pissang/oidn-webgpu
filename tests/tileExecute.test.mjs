@@ -712,3 +712,25 @@ test('preparing another size keeps the resident strip workspace until a run of t
   assert.notEqual(executor.active, resident);
   assert.equal(executor.disposed, 1);
 });
+
+test('concurrent preparation of two sizes allocates their strips one at a time', async () => {
+  const { unet, color, executor, frame } = createLayeredCandidate();
+  assert.equal(await frame(), true);
+  const prepare = executor.prepareLayered;
+  let inFlight = 0;
+  let peak = 0;
+  executor.compilation = deferred();
+  executor.prepareLayered = function (...args) {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    return Promise.resolve(prepare.apply(this, args)).finally(() => inFlight--);
+  };
+  const first = unet.prepareForImage(color.width + 16, color.height);
+  const second = unet.prepareForImage(color.width + 32, color.height);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  executor.compilation.resolve();
+  await Promise.all([first, second]);
+  assert.equal(peak, 1);
+  // Only the latest preparation stays staged; the first was released.
+  assert.equal(executor.disposed, 1);
+});

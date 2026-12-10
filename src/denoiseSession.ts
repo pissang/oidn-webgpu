@@ -82,6 +82,11 @@ export class DenoiseSession {
   readonly layeredRoutes = new Map<string, 'tiles' | 'strips'>();
   /** Strips prepared by prepareForImage, activated by the next run of that size. */
   private _staged?: { size: string; prepared: PreparedLayered };
+  /**
+   * Strip preparations run one at a time: each allocation's budget check
+   * counts the resident and staged workspaces, not other allocations in flight.
+   */
+  private _layeredQueue: Promise<unknown> = Promise.resolve();
   defaultGPUTilePlanner?: DefaultGPUTilePlanner;
   defaultGPUWorkspace?: { size: string; version: number; conversion?: GPUDataProcess };
   /** Workspace preparation that later runs wait for. */
@@ -160,7 +165,11 @@ export class DenoiseSession {
    * whose output a running or returned execution may still use. The next
    * run of that size activates the staged preparation.
    */
-  async stageLayered(executor: NativeUNetExecutor, width: number, height: number, hdr: boolean) {
+  stageLayered(executor: NativeUNetExecutor, width: number, height: number, hdr: boolean) {
+    return this._serializeLayered(() => this._stageLayered(executor, width, height, hdr));
+  }
+
+  private async _stageLayered(executor: NativeUNetExecutor, width: number, height: number, hdr: boolean) {
     const size = `${width}x${height}`;
     if (this._staged?.size === size) return true;
     this._discardStaged();
@@ -173,7 +182,23 @@ export class DenoiseSession {
   }
 
   /** Activates strips for a run, which takes ownership of the strip and tile outputs. */
-  async activateLayeredNow(
+  activateLayeredNow(
+    executor: NativeUNetExecutor,
+    width: number,
+    height: number,
+    hdr: boolean,
+    isActive: () => boolean
+  ): Promise<LayeredExecution | undefined> {
+    return this._serializeLayered(() => this._activateLayered(executor, width, height, hdr, isActive));
+  }
+
+  private _serializeLayered<R>(work: () => Promise<R>): Promise<R> {
+    const result = this._layeredQueue.then(work, work);
+    this._layeredQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async _activateLayered(
     executor: NativeUNetExecutor,
     width: number,
     height: number,
