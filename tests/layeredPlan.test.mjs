@@ -247,6 +247,51 @@ function budgetDevice() {
   return device;
 }
 
+test('allocation failure of the long bands falls back to short bands', async () => {
+  // One allocation may hold at most 122 MiB: every long-band arena of Standard
+  // 1920x1080 exceeds it, and the 32-row arena fits.
+  const device = budgetDevice();
+  const createBuffer = device.createBuffer;
+  let outOfMemory = false;
+  device.createBuffer = (descriptor) => {
+    if (descriptor.size > 122 * mib) outOfMemory = true;
+    return createBuffer(descriptor);
+  };
+  device.popErrorScope = async () => {
+    const error = outOfMemory ? { message: 'out of memory' } : null;
+    outOfMemory = false;
+    return error;
+  };
+  const executor = new NativeUNetExecutor(device, model(false, 'rt_hdr_alb_nrm'), { precision: 'fp16' });
+  await executor.prepare();
+  const prepared = await executor.prepareLayered(1920, 1080, true, 'pu', () => true, [], () => 0);
+  assert.ok(prepared && !prepared.workspace);
+  const bands = prepared.bands.map(({ plan }) => plan.band);
+  assert.ok(bands.includes(32), `compiled bands ${bands}`);
+  const workspace = await executor.activateLayered(prepared, () => true, () => {});
+  assert.ok(workspace);
+  assert.ok(workspace.plan.band < 64, `activated band ${workspace.plan.band}`);
+  executor.dispose();
+});
+
+test('a strip profile that fails during setup releases what it created', async () => {
+  const device = budgetDevice();
+  device.createQuerySet = ({ count }) => ({ count, destroy() {} });
+  const executor = new NativeUNetExecutor(device, model(true), { precision: 'fp16' });
+  await executor.prepare();
+  const workspace = await executor.activateLayered(
+    await executor.prepareLayered(1920, 1080, true, 'pu', () => true, [], () => 0), () => true, () => {});
+  const before = executor.getResourceInfo().byKind;
+  const createBuffer = device.createBuffer;
+  device.createBuffer = () => { throw new Error('resolve buffer failed'); };
+  assert.throws(() => workspace.createProfile(), /resolve buffer failed/);
+  device.createBuffer = createBuffer;
+  const after = executor.getResourceInfo().byKind;
+  assert.equal(after['gpu-query-set']?.live ?? 0, before['gpu-query-set']?.live ?? 0);
+  assert.ok((after['gpu-query-set']?.created ?? 0) > 0, 'a query set was created before the failure');
+  executor.dispose();
+});
+
 test('a strip workspace allocated ahead counts the resident workspace toward the budget', async () => {
   const device = budgetDevice();
   const executor = new NativeUNetExecutor(device, model(true), { precision: 'fp16' });

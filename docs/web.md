@@ -104,7 +104,7 @@ const { output, stats, profile } = await denoiser.denoise({ color, albedo, norma
 | `priority` | `'responsive' \| 'throughput'` | `'responsive'` | Whether the call yields the GPU between parts; see [Sharing the GPU](#sharing-the-gpu). |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between GPU submissions; see [Sharing the GPU](#sharing-the-gpu). |
 | `progress({ output, region, data, index, count })` | callback, may return a promise | none | Called after each part is submitted on the GPU or written on the CPU. See [Progress](#progress). |
-| `inputScale` | `number` | CPU: average log luminance scale; GPU: `1` | HDR only: multiplies color before the HDR transfer and divides the output by it. Must be positive and finite. Ignored for LDR weights. |
+| `inputScale` | `number` | CPU: average log luminance scale; GPU: `1` | HDR only: multiplies color before the HDR transfer and divides the output by it. Must lie in [2⁻¹²⁶, 2¹²⁶], the f32 range in which WGSL guarantees division accuracy. Ignored for LDR weights. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
 | `profile` | `boolean` | `false` | Return per-layer GPU timings; see [Inspect and profile](#inspect-and-profile). |
 
@@ -142,7 +142,7 @@ The grid of the last run is in [`getRuntimeInfo().lastExecution`](#inspect-and-p
 Contract:
 
 - Errors: `denoise` never throws synchronously; every failure rejects the promise.
-  - Input validation errors (missing or unexpected `albedo`/`normal`, CPU color and guides of different sizes, an unsupported `priority`, an `inputScale` that is not positive and finite) reject before any GPU work.
+  - Input validation errors (missing or unexpected `albedo`/`normal`, CPU color and guides of different sizes, an unsupported `priority`, an `inputScale` outside [2⁻¹²⁶, 2¹²⁶]) reject before any GPU work.
   - GPU errors, device loss and exceptions thrown by `progress` reject.
   - WebGPU validation and out-of-memory errors raised while the run encodes and submits its work (for example, an input buffer without `STORAGE` usage) reject with the `GPUError` when the run completes.
 - Abort:
@@ -308,7 +308,7 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 }
 ```
 
-- `lastExecution` extends the `stats` of the last completed run with its grid. For strips, `tileColumns` counts columns (usually 1), `tileRows` counts strips per column and `tileOverlap` is the seam context, 0 for one column.
+- `lastExecution` extends the `stats` of the last completed run with its grid. For strips, `tileColumns` counts columns (usually 1), `tileRows` counts strips per column and `tileOverlap` is the column seam context, 0 for one column. For `'whole'` and `'tiles'`, `tileOverlap` is the model's tile overlap, even with one tile.
 - `debug` holds diagnostics that may change in any release: the kernel configuration, the WebNN support report (`debug.webnn`) and the rectangular tile controller.
 - Fields that 0.6 exposed stay readable and are deprecated: `kernel`, `webnn` and `dynamicTile` mirror `debug.kernel`, `debug.webnn` and `debug.tileController`, and `lastExecution.tileCount` and `lastExecution.tileTimeMs` mirror `parts` and `submitMs`.
 

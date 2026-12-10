@@ -110,14 +110,18 @@ export function normalizeRunOptions(
 }
 
 /**
- * The GPU applies the scale and its reciprocal as f32, so both must stay
- * positive and finite after rounding; every route reads this rounded value.
+ * Explicit input scales: the range of f32 denominators for which WGSL
+ * guarantees division accuracy. The GPU applies the scale and divides by it.
  */
+const INPUT_SCALE_MIN = 2 ** -126;
+const INPUT_SCALE_MAX = 2 ** 126;
+
+/** Every route reads the f32-rounded scale. */
 function normalizeInputScale(inputScale: number | undefined) {
   if (inputScale === undefined) return undefined;
   const scale = Math.fround(inputScale);
-  if (!(scale > 0 && Number.isFinite(scale) && Number.isFinite(Math.fround(1 / scale)))) {
-    throw new Error(`inputScale must be a positive number whose f32 value and reciprocal are finite, got ${inputScale}`);
+  if (!(scale >= INPUT_SCALE_MIN && scale <= INPUT_SCALE_MAX)) {
+    throw new Error(`inputScale must be between 2^-126 and 2^126, got ${inputScale}`);
   }
   return scale;
 }

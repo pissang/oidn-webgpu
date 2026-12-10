@@ -13,7 +13,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
   - `priority: 'responsive' | 'throughput'` (default `'responsive'`), also on `prepareForImage`. `'responsive'` splits the image into the whole image, row strips or rectangular tiles so each submission takes about `targetSubmitMs`. `'throughput'` submits the whole image at once when it fits the device's buffer and dispatch limits and otherwise falls back to `'responsive'`. See [Sharing the GPU](docs/web.md#sharing-the-gpu).
   - `inputScale` multiplies HDR color before the transfer function and divides the output by it, as in OIDN. It defaults to the average log luminance scale for CPU input and 1 for GPU input, and applies on every route.
   - `progress({ output, region, data, index, count })` reports each part; `data` holds the pixels of `region` for CPU input.
-  - `stats` is `{ route, parts, durationMs, submitMs }`: the route that ran (`'whole'`, `'strips'` or `'tiles'`), the number of parts, the wall time and the GPU time per submission.
+  - `stats` is `{ route, parts, durationMs, submitMs }`: the route that ran (`'whole'`, `'strips'` or `'tiles'`), the number of parts, the wall time and the time per submission from encoding to queue completion, which includes CPU encoding and queue waits.
 - `DenoiserOptions.targetSubmitMs` (default 16) sets the GPU time per submission of `'responsive'` calls.
 - `DenoiserOptions.experimental` groups `engine`, `kernel`, `gemm` and `subgroupMatrix`, which are not covered by semver.
 - `getRuntimeInfo()` reports `aux`, `hdr` and `targetSubmitMs`, and `debug` groups the kernel configuration, the WebNN support report and the tile controller. `lastExecution` adds `route`, `parts` and `submitMs` to the 0.6 grid fields.

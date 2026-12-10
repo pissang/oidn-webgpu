@@ -325,11 +325,14 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const availableBands = large && width === 1920 && height === 1080 ? LAYERED_BANDS.slice(1) : LAYERED_BANDS;
     // Columns are tried fewest first with long bands, then with short bands; a
     // count whose layouts all exceed a limit falls through to more columns.
+    // Each pass contributes the bands of its first fitting count, so a failed
+    // allocation can still fall back to short bands, as without columns.
     const passes = bandOverride === undefined
       ? [availableBands.filter((band) => band >= LAYERED_MIN_PREFERRED_BAND),
           availableBands.filter((band) => band < LAYERED_MIN_PREFERRED_BAND)]
       : [[bandOverride]];
     for (const passBands of passes) for (const { image, windows, overlap } of candidates) {
+      const passStart = bands.length;
       for (const band of passBands) {
         if (!isCurrent() || this._disposed) return undefined;
         const layout = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment, windows, overlap);
@@ -375,8 +378,9 @@ export class NativeUNetExecutor extends NativeUNetCore {
         // bands now as well so activation never has to compile a shader.
         bands.push(compiled);
       }
-      if (bands.length) return { bands };
+      if (bands.length > passStart) break;
     }
+    if (bands.length) return { bands };
     this._layeredMiss = { width, height, band: bandOverride };
     return undefined;
   }

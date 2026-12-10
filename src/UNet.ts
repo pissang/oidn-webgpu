@@ -182,7 +182,7 @@ export interface DenoiseOptions<T extends DenoiseImage = DenoiseImage> {
   scheduling?: Scheduling;
   /**
    * HDR only: multiplies color before the transfer function and divides the
-   * output by it. Must be positive and finite. Defaults to the average
+   * output by it. Must lie in [2^-126, 2^126]. Defaults to the average
    * log luminance scale for CPU input and 1 for GPU input. Ignored for LDR.
    */
   inputScale?: number;
@@ -235,7 +235,10 @@ export interface DenoiseExecutionInfo extends DenoiseStats {
   tileColumns: number;
   /** Rows of the grid; for strips, the strips per column. */
   tileRows: number;
-  /** Per-side context at a seam in pixels; 0 for one tile and single-column strips. */
+  /**
+   * Per-side seam context in pixels: the model's tile overlap for `'whole'` and
+   * `'tiles'`, even with one tile; for strips, the column seam context, 0 for one column.
+   */
   tileOverlap: number;
   /** Network input pixels of all parts, including overlap and padding. */
   inputPixelCount: number;

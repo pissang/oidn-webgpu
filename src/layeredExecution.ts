@@ -37,8 +37,8 @@ const MAX_QUERY_SET_COUNT = 4096;
 
 class LayeredProfile {
   private readonly _queries: GPUQuerySet[] = [];
-  private readonly _resolve: GPUBuffer;
-  private readonly _readback: GPUBuffer;
+  private readonly _resolve!: GPUBuffer;
+  private readonly _readback!: GPUBuffer;
   private readonly _indices = new Map<number, { index: number; id: string }>();
 
   constructor(device: GPUDevice, private readonly _resources: OIDNResourceTracker, jobs: readonly LayeredJob[]) {
@@ -49,17 +49,22 @@ class LayeredProfile {
       this._indices.set(jobIndex, { index: this._indices.size * 2, id });
     }
     const count = this._indices.size * 2;
-    for (let first = 0; first < count; first += MAX_QUERY_SET_COUNT) {
-      this._queries.push(_resources.track('gpu-query-set', device.createQuerySet({
-        type: 'timestamp', count: Math.min(MAX_QUERY_SET_COUNT, count - first)
-      })));
+    try {
+      for (let first = 0; first < count; first += MAX_QUERY_SET_COUNT) {
+        this._queries.push(_resources.track('gpu-query-set', device.createQuerySet({
+          type: 'timestamp', count: Math.min(MAX_QUERY_SET_COUNT, count - first)
+        })));
+      }
+      this._resolve = _resources.track('gpu-buffer', device.createBuffer({
+        size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
+      }));
+      this._readback = _resources.track('gpu-buffer', device.createBuffer({
+        size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      }));
+    } catch (error) {
+      this.dispose();
+      throw error;
     }
-    this._resolve = _resources.track('gpu-buffer', device.createBuffer({
-      size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
-    }));
-    this._readback = _resources.track('gpu-buffer', device.createBuffer({
-      size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-    }));
   }
 
   writes(jobIndex: number): GPUComputePassTimestampWrites | undefined {
@@ -92,11 +97,13 @@ class LayeredProfile {
     return { totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers };
   }
 
+  /** Also releases what a constructor that threw had created. */
   dispose() {
-    if (this._readback.mapState === 'mapped') this._readback.unmap();
+    const { _resolve: resolve, _readback: readback } = this;
+    if (readback?.mapState === 'mapped') readback.unmap();
     for (const queries of this._queries) this._resources.release('gpu-query-set', queries, () => queries.destroy());
-    this._resources.release('gpu-buffer', this._resolve, () => this._resolve.destroy());
-    this._resources.release('gpu-buffer', this._readback, () => this._readback.destroy());
+    if (resolve) this._resources.release('gpu-buffer', resolve, () => resolve.destroy());
+    if (readback) this._resources.release('gpu-buffer', readback, () => readback.destroy());
   }
 }
 

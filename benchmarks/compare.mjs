@@ -530,7 +530,9 @@ async function benchmarkVariant(browser, origin, options, variant) {
       outputReadback.destroy();
       const runtimeInfo = unet.getRuntimeInfo?.();
       const grid = runtimeInfo?.lastExecution;
-      const needsTiles = config.engine !== 'webnn' && config.tileSize < Math.max(config.width, config.height);
+      // Tile edges are aligned up to 16 pixels, so a smaller image is one tile.
+      const tileEdge = Math.ceil(config.tileSize / 16) * 16;
+      const needsTiles = config.engine !== 'webnn' && tileEdge < Math.max(config.width, config.height);
       if (needsTiles && grid && grid.tileColumns * grid.tileRows <= 1) {
         throw new Error(`fixed ${config.tileSize} px tiles ran as one tile; the build ignored the tile size`);
       }

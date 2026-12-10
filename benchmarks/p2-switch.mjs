@@ -188,13 +188,18 @@ try {
             const begin = encoder.beginComputePass.bind(encoder);
             const command = {};
             commands.push(command);
+            // Two queries per command: the first pass writes its start, and every
+            // pass overwrites the end, so long strip layouts fit the query set.
             encoder.beginComputePass = (descriptor) => {
-              const first = used++, last = used++;
-              if (used > count) throw new Error('Timestamp capacity exceeded');
-              command.first ??= first;
-              command.last = last;
+              const firstPass = command.first === undefined;
+              if (firstPass) {
+                command.first = used++;
+                command.last = used++;
+                if (used > count) throw new Error('Timestamp capacity exceeded');
+              }
               return begin({...descriptor, timestampWrites: {
-                querySet: queries, beginningOfPassWriteIndex: first, endOfPassWriteIndex: last
+                querySet: queries, endOfPassWriteIndex: command.last,
+                ...(firstPass ? {beginningOfPassWriteIndex: command.first} : {})
               }});
             };
             return encoder;
