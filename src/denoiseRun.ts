@@ -79,7 +79,10 @@ export class DenoiseRun<T extends DenoiseImage> {
   /** Pending error scopes of this run's submissions. */
   private readonly _gpuErrors: Promise<GPUError | null>[] = [];
   /** Lets a queued CPU execution scope its deferred submission to this run. */
-  private readonly _cpuControl = { scoped: <R>(submit: () => R) => this._scoped(submit) };
+  private readonly _cpuControl = {
+    isActive: () => this._active,
+    scoped: <R>(submit: () => R) => this._scoped(submit)
+  };
 
   private readonly _width: number;
   private readonly _height: number;

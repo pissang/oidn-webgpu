@@ -581,3 +581,28 @@ test('a queued CPU run submits inside the error scopes of its own control', asyn
   assert.deepEqual([...new Set(submissions)], ['first', 'second']);
   executor.dispose();
 });
+
+test('a cancelled queued CPU run submits no GPU work', async () => {
+  const { device, executor, maps } = await cpuReadbackExecutor();
+  const submit = device.queue.submit;
+  let submissions = 0;
+  device.queue.submit = (commands) => {
+    submissions++;
+    submit(commands);
+  };
+  const first = executor.executeCPU(cpuInput, 16, 16);
+  await tick();
+  const perRun = submissions;
+  let active = true;
+  const cancelled = executor.executeCPU(cpuInput, 16, 16, { isActive: () => active, scoped: (run) => run() });
+  active = false;
+  const next = executor.executeCPU(cpuInput, 16, 16);
+  maps.shift()();
+  await first;
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  await tick();
+  maps.shift()();
+  await next;
+  assert.equal(submissions, 2 * perRun);
+  executor.dispose();
+});

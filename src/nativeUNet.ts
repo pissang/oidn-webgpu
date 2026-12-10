@@ -74,6 +74,8 @@ export type PreparedLayered = { workspace: LayeredExecution } | { bands: Compile
 
 /** Hooks of the denoise run that owns a CPU execution. */
 export interface CPURunControl {
+  /** False once the run is cancelled; a queued run then submits nothing. */
+  isActive(): boolean;
   /** Runs the synchronous submission inside the run's error scopes. */
   scoped<R>(submit: () => R): R;
 }
@@ -542,6 +544,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
     this._cpuRun = current;
     try {
       if (previous) await previous;
+      if (control && !control.isActive()) throw new DOMException('The CPU run was cancelled', 'AbortError');
       const scoped = control?.scoped ?? ((submit: () => OIDNGPUMappableBuffer) => submit());
       const readback = scoped(() => this._submitCPU(interleavedInput, width, height));
       return await this._readCPU(readback, width * height);
