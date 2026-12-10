@@ -101,8 +101,8 @@ try {
           const start = performance.now();
           const output = await run(net);
           const ms = performance.now() - start;
-          const {tileColumns, tileRows, tileOverlap, tileTimeMs} = net.getRuntimeInfo().lastExecution;
-          const band = tileOverlap === 0 ? net._session.native._layered?.plan.band : undefined;
+          const {route, tileColumns, tileRows, tileTimeMs} = net.getRuntimeInfo().lastExecution;
+          const band = route === 'strips' ? net._session.native._layered?.plan.band : undefined;
           return {output, record: {ms, grid: [tileColumns, tileRows], band, longestFenceMs: tileTimeMs.max}};
         };
         const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', false);

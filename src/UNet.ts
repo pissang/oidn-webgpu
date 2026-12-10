@@ -206,7 +206,11 @@ function abortError() {
 /** The route a call ran: one tile, row strips, or rectangular tiles. */
 export type DenoiseRoute = 'whole' | 'strips' | 'tiles';
 
-/** GPU time per submission, in milliseconds. */
+/**
+ * Time per submission in milliseconds, from encoding to queue completion. It
+ * includes CPU encoding and waits behind earlier queued work, so it can exceed
+ * GPU execution time; `profile: true` reports GPU time.
+ */
 export interface SubmitTimes {
   min: number;
   median: number;
@@ -227,11 +231,11 @@ export interface DenoiseStats {
 export interface DenoiseExecutionInfo extends DenoiseStats {
   width: number;
   height: number;
-  /** Columns of the grid; 1 for strips. */
+  /** Columns of the grid; for strips, the column windows, usually 1. */
   tileColumns: number;
-  /** Rows of the grid; the strip count for strips. */
+  /** Rows of the grid; for strips, the strips per column. */
   tileRows: number;
-  /** Per-side context of rectangular tiles in pixels; 0 for strips and one tile. */
+  /** Per-side context at a seam in pixels; 0 for one tile and single-column strips. */
   tileOverlap: number;
   /** Network input pixels of all parts, including overlap and padding. */
   inputPixelCount: number;

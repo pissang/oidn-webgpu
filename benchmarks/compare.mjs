@@ -400,12 +400,14 @@ async function benchmarkVariant(browser, origin, options, variant) {
       let unet;
       try {
         if (typeof oidn.loadDenoiser === 'function') {
-          // 0.7.1 removed the tile options; the internal fourth constructor
-          // argument fixes the tile edge, and aux comes from the weights.
+          // 0.7.0 fixes the tile edge with `tiling: { tileSize }`; 0.7.1 ignores
+          // that option and reads the internal fourth constructor argument.
+          // Both builds export the same names, so pass both forms.
           const { aux, maxTileSize, dynamicTile, engine, kernel, gemm, subgroupMatrix, ...rest } = runtimeOptions;
           const tensors = oidn.parseTZA(await fetch(config.modelUrl).then((response) => response.arrayBuffer()));
-          unet = new oidn.Denoiser(tensors, device, { ...rest, experimental: { engine, kernel, gemm, subgroupMatrix } },
-            { tileSize: config.tileSize });
+          unet = new oidn.Denoiser(tensors, device, {
+            ...rest, tiling: { tileSize: config.tileSize }, experimental: { engine, kernel, gemm, subgroupMatrix }
+          }, { tileSize: config.tileSize });
           await unet.prepare();
         } else {
           unet = await oidn.initUNetFromURL(config.modelUrl, { device }, runtimeOptions);
@@ -527,6 +529,11 @@ async function benchmarkVariant(browser, origin, options, variant) {
       outputReadback.unmap();
       outputReadback.destroy();
       const runtimeInfo = unet.getRuntimeInfo?.();
+      const grid = runtimeInfo?.lastExecution;
+      const needsTiles = config.engine !== 'webnn' && config.tileSize < Math.max(config.width, config.height);
+      if (needsTiles && grid && grid.tileColumns * grid.tileRows <= 1) {
+        throw new Error(`fixed ${config.tileSize} px tiles ran as one tile; the build ignored the tile size`);
+      }
       unet.dispose?.();
       Object.values(buffers).forEach((buffer) => buffer.destroy());
       device.destroy();

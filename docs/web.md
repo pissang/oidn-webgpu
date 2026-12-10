@@ -123,7 +123,7 @@ The promise resolves to:
 | `route` | `'whole' \| 'strips' \| 'tiles'` | The route that ran: the whole image as one tile, row strips, or rectangular tiles. |
 | `parts` | `number` | Number of tiles or strips; 1 for `'whole'`. |
 | `durationMs` | `number` | Wall time from the call to completion, in milliseconds. |
-| `submitMs` | `{ min, median, mean, max }` | GPU time per submission, in milliseconds, measured from submission to queue completion. |
+| `submitMs` | `{ min, median, mean, max }` | Time per submission in milliseconds, from encoding to queue completion. It includes CPU encoding and waits behind earlier queued work, so it can exceed GPU execution time; use `profile: true` for GPU time. |
 
 The grid of the last run is in [`getRuntimeInfo().lastExecution`](#inspect-and-profile).
 

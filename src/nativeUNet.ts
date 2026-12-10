@@ -286,11 +286,12 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const { limits } = this._device as unknown as GPUDevice;
     const overlap = tileOverlap(this._model.spec.receptiveField);
     const candidates: LayeredWindows[] = [];
-    let previousWidth = Infinity;
+    let narrowest = Infinity;
     for (let count = 1; count <= LAYERED_MAX_COLUMNS; count++) {
       const columns = planColumnWindows(width, count, overlap);
-      if (columns.inputWidth >= previousWidth) break;
-      previousWidth = columns.inputWidth;
+      // Alignment can widen a window over fewer columns; a later count may still be narrower.
+      if (columns.inputWidth >= narrowest) continue;
+      narrowest = columns.inputWidth;
       const image = planModelExecution(
         this._model, columns.inputWidth, Math.ceil(height / 16) * 16, this._convPoolOptions()
       );

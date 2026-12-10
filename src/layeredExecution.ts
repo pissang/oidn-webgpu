@@ -32,8 +32,11 @@ interface JobSpec {
 const blocks = (shape: ModelValueShape) => Math.ceil(shape.channels / 4);
 const groups2D = (width: number, height: number): Dispatch => [Math.ceil(width / 8), Math.ceil(height / 8), 1];
 
+/** WebGPU's largest query set; a long strip layout spreads its passes over several. */
+const MAX_QUERY_SET_COUNT = 4096;
+
 class LayeredProfile {
-  private readonly _queries: GPUQuerySet;
+  private readonly _queries: GPUQuerySet[] = [];
   private readonly _resolve: GPUBuffer;
   private readonly _readback: GPUBuffer;
   private readonly _indices = new Map<number, { index: number; id: string }>();
@@ -46,7 +49,11 @@ class LayeredProfile {
       this._indices.set(jobIndex, { index: this._indices.size * 2, id });
     }
     const count = this._indices.size * 2;
-    this._queries = _resources.track('gpu-query-set', device.createQuerySet({ type: 'timestamp', count }));
+    for (let first = 0; first < count; first += MAX_QUERY_SET_COUNT) {
+      this._queries.push(_resources.track('gpu-query-set', device.createQuerySet({
+        type: 'timestamp', count: Math.min(MAX_QUERY_SET_COUNT, count - first)
+      })));
+    }
     this._resolve = _resources.track('gpu-buffer', device.createBuffer({
       size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
     }));
@@ -57,12 +64,19 @@ class LayeredProfile {
 
   writes(jobIndex: number): GPUComputePassTimestampWrites | undefined {
     const mark = this._indices.get(jobIndex);
-    if (mark) return { querySet: this._queries, beginningOfPassWriteIndex: mark.index, endOfPassWriteIndex: mark.index + 1 };
-    return undefined;
+    if (!mark) return undefined;
+    const index = mark.index % MAX_QUERY_SET_COUNT;
+    return {
+      querySet: this._queries[Math.floor(mark.index / MAX_QUERY_SET_COUNT)],
+      beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1
+    };
   }
 
   resolve(encoder: GPUCommandEncoder) {
-    encoder.resolveQuerySet(this._queries, 0, this._indices.size * 2, this._resolve, 0);
+    // Each set's results start at a multiple of 4096 × 8 bytes, which meets the 256-byte offset alignment.
+    for (const [set, queries] of this._queries.entries()) {
+      encoder.resolveQuerySet(queries, 0, queries.count, this._resolve, set * MAX_QUERY_SET_COUNT * 8);
+    }
     encoder.copyBufferToBuffer(this._resolve, 0, this._readback, 0, this._readback.size);
   }
 
@@ -80,7 +94,7 @@ class LayeredProfile {
 
   dispose() {
     if (this._readback.mapState === 'mapped') this._readback.unmap();
-    this._resources.release('gpu-query-set', this._queries, () => this._queries.destroy());
+    for (const queries of this._queries) this._resources.release('gpu-query-set', queries, () => queries.destroy());
     this._resources.release('gpu-buffer', this._resolve, () => this._resolve.destroy());
     this._resources.release('gpu-buffer', this._readback, () => this._readback.destroy());
   }

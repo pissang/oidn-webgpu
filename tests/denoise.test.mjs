@@ -308,8 +308,9 @@ test('priority selects the whole image or the responsive route; deprecated alias
   assert.equal((await throughput.denoise({ color })).stats.route, 'whole');
   assert.equal((await throughput.denoise({ color }, { priority: 'responsive' })).stats.route, 'tiles');
   await assert.rejects(unet.denoise({ color }, { priority: 'fast' }), /Unsupported priority/);
-  for (const inputScale of [0, -1, NaN, Infinity]) {
-    await assert.rejects(unet.denoise({ color }, { inputScale }), /inputScale must be a positive finite number/);
+  // 1e-50 rounds to f32 zero, 1e50 to f32 infinity and 1e-39 has an infinite f32 reciprocal.
+  for (const inputScale of [0, -1, NaN, Infinity, 1e-50, 1e50, 1e-39]) {
+    await assert.rejects(unet.denoise({ color }, { inputScale }), /inputScale must be a positive number/);
   }
   // wholeImage on tileExecute maps to priority.
   for (const [wholeImage, route] of [[true, 'whole'], [false, 'tiles']]) {

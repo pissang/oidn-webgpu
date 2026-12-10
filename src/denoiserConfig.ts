@@ -106,11 +106,20 @@ export function normalizeRunOptions(
   options: PriorityOptions & { inputScale?: number },
   defaultPriority: Priority
 ): RunOptions {
-  const { inputScale } = options;
-  if (inputScale !== undefined && !(Number.isFinite(inputScale) && inputScale > 0)) {
-    throw new Error(`inputScale must be a positive finite number, got ${inputScale}`);
+  return { priority: normalizePriority(options, defaultPriority), inputScale: normalizeInputScale(options.inputScale) };
+}
+
+/**
+ * The GPU applies the scale and its reciprocal as f32, so both must stay
+ * positive and finite after rounding; every route reads this rounded value.
+ */
+function normalizeInputScale(inputScale: number | undefined) {
+  if (inputScale === undefined) return undefined;
+  const scale = Math.fround(inputScale);
+  if (!(scale > 0 && Number.isFinite(scale) && Number.isFinite(Math.fround(1 / scale)))) {
+    throw new Error(`inputScale must be a positive number whose f32 value and reciprocal are finite, got ${inputScale}`);
   }
-  return { priority: normalizePriority(options, defaultPriority), inputScale };
+  return scale;
 }
 
 export interface ResolvedRoute {

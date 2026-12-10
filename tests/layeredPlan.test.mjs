@@ -11,8 +11,8 @@ import { parseTZA } from '../lib/tza.js';
 
 const mib = 1024 ** 2;
 
-function model(large = false) {
-  const path = new URL(large ? '../weights/rt_hdr_calb_cnrm_large.tza' : '../weights/rt_hdr_alb_nrm_small.tza', import.meta.url);
+function model(large = false, weights = large ? 'rt_hdr_calb_cnrm_large' : 'rt_hdr_alb_nrm_small') {
+  const path = new URL(`../weights/${weights}.tza`, import.meta.url);
   return validateUNetModel(parseTZA(Uint8Array.from(readFileSync(path)).buffer));
 }
 
@@ -49,9 +49,10 @@ function imagePlan(width, height, large = false) {
     { fuseConvPool: !large });
 }
 
-function stripExecutor(bufferMiB, bindingMiB, nodePipelineSpec) {
+function stripExecutor(bufferMiB, bindingMiB, nodePipelineSpec, weights = 'rt_hdr_calb_cnrm_large') {
+  const large = weights.endsWith('_large');
   return Object.assign(Object.create(NativeUNetExecutor.prototype), {
-    _model: model(true),
+    _model: model(large, weights),
     _packedConvs: new Map([['test', { weights: { size: 8 * mib }, bias: { size: 16 } }]]),
     _device: { limits: {
       maxBufferSize: bufferMiB * mib,
@@ -59,7 +60,7 @@ function stripExecutor(bufferMiB, bindingMiB, nodePipelineSpec) {
       minStorageBufferOffsetAlignment: 256,
       minUniformBufferOffsetAlignment: 256
     } },
-    _convPoolOptions: () => ({ fuseConvPool: false }),
+    _convPoolOptions: () => ({ fuseConvPool: !large }),
     _nodePipelineSpec: nodePipelineSpec
   });
 }
@@ -84,6 +85,15 @@ test('splits strips into column windows when one window exceeds the device limit
   const reached = new Error('strip compilation reached');
   const executor = stripExecutor(256, 128, () => { throw reached; });
   await assert.rejects(executor.prepareLayered(2560, 1440, true, 'pu', () => true, [], () => 0), reached);
+});
+
+test('a wider window at one column count does not end the column search', async () => {
+  // Standard windows for 512 px are 512, 352, 384 and 320 px wide over 1–4 columns.
+  assert.deepEqual([1, 2, 3, 4].map((count) => planColumnWindows(512, count, tileOverlap(174)).inputWidth),
+    [512, 352, 384, 320]);
+  const reached = new Error('strip compilation reached');
+  const executor = stripExecutor(4096, 4096, () => { throw reached; }, 'rt_hdr_alb_nrm');
+  await assert.rejects(executor.prepareLayered(512, 16384, true, 'pu', () => true, [], () => 0), reached);
 });
 
 test('column windows share one aligned width and carry seam context', () => {
