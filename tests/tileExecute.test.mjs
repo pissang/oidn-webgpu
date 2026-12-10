@@ -755,3 +755,26 @@ test('a run that takes rectangular tiles releases staged strip buffers and keeps
   assert.equal(executor.allocations, 2);
   assert.deepEqual(attempts, [[color.width, color.height]]);
 });
+
+test('preparing the next size during a strip run stages its strips', async () => {
+  const { unet, color, executor, attempts, frame } = createLayeredCandidate({
+    jobs: [{ kind: 'output', rows: { start: 0, end: 16 } }]
+  });
+  let prewarms = 0;
+  executor.prewarm = () => prewarms++;
+  const width = color.width + 16;
+  let resident;
+  const progress = async () => {
+    resident = executor.active;
+    await unet.prepareForImage(width, color.height);
+  };
+  assert.equal(await frame({ progress }), true);
+  assert.equal(prewarms, 0);
+  assert.deepEqual(attempts, [[color.width, color.height], [width, color.height]]);
+  // The run in progress kept its workspace; the next size takes the staged one.
+  assert.equal(executor.active, resident);
+  const next = { data: Object.assign(new GPUBuffer(), { size: width * color.height * 16 }), width, height: color.height };
+  assert.equal(await frame({ color: next }), true);
+  assert.equal(executor.allocations, 2);
+  assert.deepEqual(attempts, [[color.width, color.height], [width, color.height]]);
+});

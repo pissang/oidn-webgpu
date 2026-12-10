@@ -345,11 +345,13 @@ class Denoiser {
     const executor = session.native;
     const route = session.layeredRoutes.get(size);
     if (tiling === 'auto' && options.tileOverlap === undefined && executor &&
-        resolved.preferLarger && route !== 'tiles' && !session.layeredInUse &&
+        resolved.preferLarger && route !== 'tiles' &&
         session.layeredKernels(executor) && plan.tiles.length > 1) {
       // Matches the automatic route that GPUBuffer inputs take on their first frame.
       if (executor.currentLayered(width, height)) return;
-      // Staging keeps the resident workspace and outputs; the next denoise of this size takes over.
+      // Staging keeps the resident workspace and outputs, including those of a
+      // strip run in progress; the next denoise of this size takes over. When
+      // both do not fit the budget, staging compiles now and allocates later.
       const staged = await session.stageLayered(executor, width, height, session.hdr);
       session.layeredRoutes.set(size, staged ? 'strips' : 'tiles');
       if (staged) return;
