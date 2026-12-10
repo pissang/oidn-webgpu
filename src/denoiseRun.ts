@@ -286,14 +286,20 @@ export class DenoiseRun<T extends DenoiseImage> {
     }
   }
 
-  private async _complete(output: DenoiseOutput<T>, stats: DenoiseStats) {
+  /**
+   * Reads the error scopes of the submissions so far and rejects the run
+   * on the first GPU error. Returns whether the run can go on. Stats,
+   * profiles and adaptive state change only after this succeeds.
+   */
+  private async _submissionsSucceeded() {
     const errors = await Promise.all(this._gpuErrors.splice(0));
-    if (!this._active) return;
+    if (!this._active) return false;
     const gpuError = errors.find((error) => error !== null);
-    if (gpuError) {
-      this._settleError(gpuError);
-      return;
-    }
+    if (gpuError) this._settleError(gpuError);
+    return !gpuError;
+  }
+
+  private async _complete(output: DenoiseOutput<T>, stats: DenoiseStats) {
     await this._done(output, stats, this._imageProfile);
     if (this._state === 'active') this._state = 'settled';
   }
@@ -459,6 +465,7 @@ export class DenoiseRun<T extends DenoiseImage> {
   }
 
   private async _finishTiles(output: DenoiseOutput<T>) {
+    if (!await this._submissionsSucceeded()) return;
     const session = this._session;
     const plan = this._plan;
     const tileTimesMs = this._tileTimesMs;
@@ -539,6 +546,7 @@ export class DenoiseRun<T extends DenoiseImage> {
           await progress(output, undefined, new Tile(0, start, width, end - start), stripe++, stripeCount);
         }
         const duration = await gpuDone - start;
+        if (!await this._submissionsSucceeded()) return;
         this._tileTimesMs.push(duration);
         if (!this._profileImage && this._active) layered.observeBatch(batch, duration);
         first = batch.end;

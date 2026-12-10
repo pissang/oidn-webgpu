@@ -8,6 +8,7 @@ import { planTileGrid } from '../lib/tileScheduler.js';
 import { DefaultGPUTilePlanner } from '../lib/defaultGPUTilePlanner.js';
 import {
   DEVICE_LIMITS,
+  scopedErrorDevice,
   OIDN_UNET_SMALL_SPEC,
   createDenoiser,
   deferred,
@@ -298,11 +299,12 @@ function createLayeredCandidate(settings = {}) {
         output: layeredOutput,
         plan: { jobs, inputPixelCount: width * height },
         nextBatch: () => ({ end: jobs.length }),
-        submit() {},
-        observeBatch() {},
+        submit: () => this.onSubmit?.(),
+        observeBatch: () => this.observedBatches++,
         dispose: () => this.disposed++
       };
     },
+    observedBatches: 0,
     async activateLayered({ workspace, bands }) {
       if (!this.admits) {
         workspace?.dispose();
@@ -777,4 +779,39 @@ test('preparing the next size during a strip run stages its strips', async () =>
   assert.equal(await frame({ color: next }), true);
   assert.equal(executor.allocations, 2);
   assert.deepEqual(attempts, [[color.width, color.height], [width, color.height]]);
+});
+
+test('failed runs leave the adaptive tile size and the last execution unchanged', async () => {
+  const device = scopedErrorDevice();
+  const validation = { message: 'Buffer usage lacks STORAGE' };
+  let fail = false;
+  const unet = createDenoiser({
+    device,
+    executeTile: async () => { if (fail) device.raise(validation); },
+    options: { targetSubmitMs: 1000 }
+  });
+  const tileSize = () => unet.getRuntimeInfo().dynamicTile.currentTileSize;
+  await unet.denoise({ color: new ImageData(1280, 720) }, { tiling: 'tiles' });
+  const stats = lastExecution(unet);
+  const size = tileSize();
+  fail = true;
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(unet.denoise({ color: new ImageData(640, 360) }, { tiling: 'tiles' }),
+      (reason) => reason === validation);
+  }
+  assert.equal(tileSize(), size);
+  assert.equal(lastExecution(unet), stats);
+});
+
+test('a failed strip batch rejects the run without training strip pacing', async () => {
+  const device = scopedErrorDevice();
+  const { unet, color, executor, frame } = createLayeredCandidate({ device });
+  assert.equal(await frame(), true);
+  const stats = lastExecution(unet);
+  const observed = executor.observedBatches;
+  executor.onSubmit = () => device.raise({ message: 'strip submission failed' });
+  const result = await run(unet, { color });
+  assert.equal(result.type, 'error');
+  assert.equal(executor.observedBatches, observed);
+  assert.equal(lastExecution(unet), stats);
 });
