@@ -14,7 +14,11 @@ const cases = [
   { model: 'rt_ldr_alb_nrm', width: 317, height: 283, edge: 128, kinds: ['buffer'] },
   { model: 'rt_hdr_alb_nrm', width: 1367, height: 769, kinds: ['buffer'] },
   { model: 'rt_hdr_calb_cnrm_large', width: 1281, height: 721, kinds: ['buffer'] },
-  { model: 'rt_hdr_alb_nrm_small', width: 1921, height: 1081, kinds: ['buffer'] }
+  { model: 'rt_hdr_alb_nrm_small', width: 1921, height: 1081, kinds: ['buffer'] },
+  // Wide enough that strips split into column windows. One tile does not fit,
+  // so 512 px rectangular tiles, which match one tile above, are the reference.
+  { model: 'rt_hdr_alb_nrm', width: 3840, height: 2160, kinds: ['buffer'], reference: 512 },
+  { model: 'rt_hdr_calb_cnrm_large', width: 3843, height: 2161, kinds: ['buffer'], reference: 512 }
 ];
 const models = new Set(cases.map(({ model }) => model));
 const server = await startServer(new Map([
@@ -27,7 +31,7 @@ try {
   const page = await browser.newPage();
   await page.goto(server.origin);
   for (const entry of cases) {
-    const result = await page.evaluate(async ({ model, width, height, edge, kinds }) => {
+    const result = await page.evaluate(async ({ model, width, height, edge, kinds, reference }) => {
       const { Denoiser, parseTZA } = await import('/oidn.js');
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       if (!adapter || adapter.info.isFallbackAdapter) throw new Error('Expected a hardware WebGPU adapter');
@@ -92,8 +96,17 @@ try {
           const unet = new Denoiser(parseTZA(tza), device, {precision, hdr},
             edge === undefined ? {} : {tileSize: edge});
           await unet.prepare();
-          const expected = await run(unet, inputs, 'throughput');
-          if (unet.getRuntimeInfo().lastExecution.route !== 'whole') throw new Error(`${model}: reference is not one tile`);
+          let expected;
+          if (reference) {
+            const tiled = new Denoiser(parseTZA(tza), device, {precision, hdr}, {tileSize: reference});
+            await tiled.prepare();
+            expected = await run(tiled, inputs, 'responsive');
+            if (tiled.getRuntimeInfo().lastExecution.route !== 'tiles') throw new Error(`${model}: reference is not tiled`);
+            tiled.dispose();
+          } else {
+            expected = await run(unet, inputs, 'throughput');
+            if (unet.getRuntimeInfo().lastExecution.route !== 'whole') throw new Error(`${model}: reference is not one tile`);
+          }
           let actual = await run(unet, inputs, 'responsive');
           if (edge === undefined) {
             // Give automatic routing time to switch to row strips.
@@ -104,7 +117,7 @@ try {
             }
           }
           const {route, parts, tileColumns, tileRows} = unet.getRuntimeInfo().lastExecution;
-          const layout = edge === undefined ? `${parts} row strips` : `${tileColumns}×${tileRows}`;
+          const layout = edge === undefined ? `${tileColumns}×${tileRows} row strips` : `${tileColumns}×${tileRows}`;
           const label = `${model} ${width}×${height} ${kind} ${precision} ${layout}`;
           if (parts <= 1 || route !== (edge === undefined ? 'strips' : 'tiles')) {
             throw new Error(`${label}: unexpected layout, route ${route}, ${parts} parts`);

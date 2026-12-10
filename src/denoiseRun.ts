@@ -557,8 +557,9 @@ export class DenoiseRun<T extends DenoiseImage> {
           if (!this._active) return;
           if (job.kind !== 'output') continue;
           const { start, end } = job.rows;
+          const { outputX, outputWidth } = layered.plan.columns[job.column];
           await progress({
-            output, region: { x: 0, y: start, width, height: end - start },
+            output, region: { x: outputX, y: start, width: outputWidth, height: end - start },
             data: undefined as DenoiseProgress<T>['data'],
             index: stripe++, count: stripeCount
           });
@@ -581,8 +582,10 @@ export class DenoiseRun<T extends DenoiseImage> {
       if (!this._active) return;
       if (profile) this._imageProfile = session.lastImageProfile = await profile.read();
       if (!this._active) return;
+      const columns = layered.plan.columns.length;
       info = this._executionInfo('strips', {
-        columns: 1, rows: stripeCount, overlap: 0, inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1
+        columns, rows: stripeCount / columns, overlap: layered.plan.overlap,
+        inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1
       });
       this._unregisterDeviceLoss();
     } finally {

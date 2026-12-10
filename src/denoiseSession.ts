@@ -4,7 +4,7 @@ import type { LayeredExecution } from './layeredExecution.js';
 import { OIDN_UNET_LARGE_SPEC, type UNetModelSpec } from './modelSpec.js';
 import type { NativeUNetExecutionProfile, NativeUNetExecutor, PreparedLayered } from './nativeUNet.js';
 import type { GPUDataProcess, HDRTransfer } from './process.js';
-import { OIDN_TILE_ALIGNMENT } from './tileScheduler.js';
+import { OIDN_TILE_ALIGNMENT, tileOverlap } from './tileScheduler.js';
 import { TileProcessor, type TileExecutor } from './tileProcessor.js';
 import type { DenoiseExecutionInfo, Priority } from './UNet.js';
 import type { WebNNUNetExecutor } from './webnnUNet.js';
@@ -124,7 +124,7 @@ export class DenoiseSession {
 
   /** Half of the receptive field, rounded up to the tile alignment. */
   get defaultTileOverlap() {
-    return roundUp(this.modelSpec.receptiveField / 2, OIDN_TILE_ALIGNMENT);
+    return tileOverlap(this.modelSpec.receptiveField);
   }
 
   resolveRoute(width: number, height: number, priority: Priority) {

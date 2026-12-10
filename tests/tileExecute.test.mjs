@@ -342,7 +342,12 @@ function createLayeredCandidate(settings = {}) {
       return {
         width, height,
         output: layeredOutput,
-        plan: { jobs, inputPixelCount: width * height },
+        plan: {
+          jobs: jobs.map((job) => ({ column: 0, ...job })),
+          columns: [{ inputX: 0, outputX: 0, outputWidth: width }],
+          overlap: 0,
+          inputPixelCount: width * height
+        },
         nextBatch: () => ({ end: jobs.length }),
         submit: (_inputs, _first, _end, _copyInput, alpha) => {
           this.alphaRuns.push(alpha);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { planModelExecution } from '../lib/graphOptimizer.js';
 import { planLayeredImage, splitLayeredDispatches } from '../lib/layeredPlan.js';
+import { planColumnWindows, tileOverlap } from '../lib/tileScheduler.js';
 import { LayeredPacing } from '../lib/layeredPacing.js';
 import { validateUNetModel } from '../lib/modelSpec.js';
 import { NativeUNetExecutor } from '../lib/nativeUNet.js';
@@ -48,29 +49,76 @@ function imagePlan(width, height, large = false) {
     { fuseConvPool: !large });
 }
 
+function stripExecutor(bufferMiB, bindingMiB, nodePipelineSpec) {
+  return Object.assign(Object.create(NativeUNetExecutor.prototype), {
+    _model: model(true),
+    _packedConvs: new Map([['test', { weights: { size: 8 * mib }, bias: { size: 16 } }]]),
+    _device: { limits: {
+      maxBufferSize: bufferMiB * mib,
+      maxStorageBufferBindingSize: bindingMiB * mib,
+      minStorageBufferOffsetAlignment: 256,
+      minUniformBufferOffsetAlignment: 256
+    } },
+    _convPoolOptions: () => ({ fuseConvPool: false }),
+    _nodePipelineSpec: nodePipelineSpec
+  });
+}
+
+// Even four column windows exceed these limits.
 for (const [reason, width, height, bufferMiB, bindingMiB] of [
-  ['the 448 MiB library budget', 2704, 1512, 1024, 1024],
-  ['the device buffer size', 2560, 1440, 256, 128],
-  ['the device storage binding size', 2560, 1440, 1024, 80]
+  ['the 448 MiB library budget', 5120, 2880, 4096, 4096],
+  ['the device buffer size', 2560, 1440, 64, 64],
+  ['the device storage binding size', 2560, 1440, 1024, 50]
 ]) {
   test(`leaves execution to the tile path when row strips exceed ${reason}`, async () => {
-    const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
-      _model: model(true),
-      _packedConvs: new Map([['test', { weights: { size: 8 * mib }, bias: { size: 16 } }]]),
-      _device: { limits: {
-        maxBufferSize: bufferMiB * mib,
-        maxStorageBufferBindingSize: bindingMiB * mib,
-        minStorageBufferOffsetAlignment: 256,
-        minUniformBufferOffsetAlignment: 256
-      } },
-      _convPoolOptions: () => ({ fuseConvPool: false }),
-      _nodePipelineSpec: () => assert.fail('a layout beyond the limits reached GPU preparation')
-    });
+    const executor = stripExecutor(bufferMiB, bindingMiB,
+      () => assert.fail('a layout beyond the limits reached GPU preparation'));
     const conversion = () => assert.fail('rejected strips queried the tile workspace');
     assert.equal(await executor.prepareLayered(width, height, true, 'pu', () => true, [], conversion), undefined);
     assert.equal(executor.prepareLayered(width, height, true, 'pu', () => true, [], conversion), undefined);
   });
 }
+
+test('splits strips into column windows when one window exceeds the device limits', async () => {
+  // One 2560 px window needs 338 MiB of saved features; two fit 256 MiB buffers.
+  const reached = new Error('strip compilation reached');
+  const executor = stripExecutor(256, 128, () => { throw reached; });
+  await assert.rejects(executor.prepareLayered(2560, 1440, true, 'pu', () => true, [], () => 0), reached);
+});
+
+test('column windows share one aligned width and carry seam context', () => {
+  const overlap = tileOverlap(174);
+  assert.deepEqual(planColumnWindows(1000, 1, overlap),
+    { inputWidth: 1008, overlap: 0, windows: [{ inputX: 0, outputX: 0, outputWidth: 1000 }] });
+  for (const [width, count] of [[3840, 2], [3840, 3], [2701, 4]]) {
+    const { inputWidth, windows } = planColumnWindows(width, count, overlap);
+    const padded = Math.ceil(width / 16) * 16;
+    assert.equal(inputWidth % 16, 0);
+    assert.equal(windows.reduce((sum, { outputWidth }) => sum + outputWidth, 0), width);
+    for (const [index, { inputX, outputX, outputWidth }] of windows.entries()) {
+      assert.equal(inputX % 16, 0);
+      assert.ok(inputX >= 0 && inputX + inputWidth <= padded);
+      if (index > 0) assert.equal(outputX, windows[index - 1].outputX + windows[index - 1].outputWidth);
+      // Seams keep the overlap; image edges need none.
+      assert.ok(inputX === 0 || inputX <= outputX - overlap);
+      assert.ok(inputX + inputWidth === padded || inputX + inputWidth >= outputX + outputWidth + overlap);
+    }
+  }
+});
+
+test('columns replay the window jobs in order within one arena', () => {
+  const width = 3840, height = 2160;
+  const columns = planColumnWindows(width, 2, tileOverlap(174));
+  const window = planModelExecution(model(), columns.inputWidth, height, { fuseConvPool: true });
+  const single = planLayeredImage(window, width, height, 64, 256);
+  const split = planLayeredImage(window, width, height, 64, 256, columns.windows, columns.overlap);
+  assert.equal(split.arenaBytes, single.arenaBytes);
+  assert.ok(split.arenaBytes < planLayeredImage(imagePlan(width, height), width, height, 64, 256).arenaBytes * 0.6);
+  assert.equal(split.jobs.length, single.jobs.length * 2);
+  assert.deepEqual(split.jobs.map(({ column }) => column),
+    [...single.jobs.map(() => 0), ...single.jobs.map(() => 1)]);
+  assert.equal(split.overlap, columns.overlap);
+});
 
 test('Large keeps its half-resolution intermediates in range while splitting the lower graph', () => {
   const width = 1920, height = 1080;

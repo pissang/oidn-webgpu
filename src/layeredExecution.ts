@@ -134,14 +134,16 @@ export class LayeredExecution {
     for (const job of plan.jobs) {
       const { rows: { start, end } } = job;
       const networkWidth = plan.image.inputShape.width;
+      const { inputX, outputX, outputWidth } = plan.columns[job.column];
       if (job.kind === 'pack') {
         specs.push({ job, pipeline: pack, alpha: packAlpha, groups: groups2D(networkWidth, end - start),
-          params: [width, height, networkWidth, end - start, 0, start, 0], scaleWord: 6 });
+          params: [width, height, networkWidth, end - start, inputX, start, 0], scaleWord: 6 });
         continue;
       }
       if (job.kind === 'output') {
-        specs.push({ job, pipeline: output, alpha: outputAlpha, groups: groups2D(width, end - start),
-          params: [width, networkWidth, start, end - start, job.inputs[0].origin, 0], scaleWord: 5 });
+        specs.push({ job, pipeline: output, alpha: outputAlpha, groups: groups2D(outputWidth, end - start),
+          params: [width, networkWidth, start, end - start, job.inputs[0].origin, 0, outputX, inputX, outputWidth],
+          scaleWord: 5 });
         continue;
       }
       const { node, outputShape } = job.node!;

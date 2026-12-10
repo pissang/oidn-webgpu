@@ -59,6 +59,7 @@ ${hdrInverseWGSL(transfer)}
 ${sanitizeWGSL}
 struct Params {
   width: u32, networkWidth: u32, firstRow: u32, rows: u32, sourceRow: u32, inputScale: f32,
+  outputX: u32, sourceX: u32, outputWidth: u32,
 }
 @group(0) @binding(0) var<storage, read> in_color: array<vec4f>;
 @group(0) @binding(1) var<storage, read> in_raw: array<vec4f>;
@@ -67,10 +68,11 @@ struct Params {
 
 @compute @workgroup_size(${WORKGROUP_SIZE}, ${WORKGROUP_SIZE})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.width || gid.y >= params.rows) { return; }
+  if (gid.x >= params.outputWidth || gid.y >= params.rows) { return; }
   let row = gid.y + params.firstRow;
-  let inIdx = (row - params.sourceRow) * params.networkWidth + gid.x;
-  let outIdx = row * params.width + gid.x;
+  let x = gid.x + params.outputX;
+  let inIdx = (row - params.sourceRow) * params.networkWidth + x - params.sourceX;
+  let outIdx = row * params.width + x;
   let col = in_color[inIdx];
   let raw = in_raw[outIdx];
   let inputScale = params.inputScale;

@@ -263,16 +263,18 @@ Three settings decide how a call shares the GPU with your renderer:
 What `'responsive'` runs:
 
 - **The whole image** when it fits one initial tile (432 px).
-- **Row strips** for a larger image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. Several strips can share one submission of about `targetSubmitMs`. Budget separately for your own input buffers.
+- **Row strips** for a larger image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. When the strips of the full width exceed the budget or a device limit, the image is split into up to four columns, each run as strips through its own window, which recompute only a 96–112 px context at each seam. Several strips can share one submission of about `targetSubmitMs`. Budget separately for your own input buffers.
 - **Rectangular tiles** otherwise, including for `GPUTexture` and CPU input and for profiled runs. Their edge adapts between 256 and 512 pixels toward `targetSubmitMs`, and after the first frames they may grow to larger tiles of up to 256 MiB of library buffers.
 
 Approximate largest 16:9 sizes that still run as strips:
 
 | Built-in weights | Default WebGPU limits | Sufficient device limits |
 | --- | ---: | ---: |
-| Standard (`rt_hdr`, `rt_ldr`, `rt_hdr_alb_nrm`, `rt_ldr_alb_nrm`, `rt_hdr_calb_cnrm`) | 2720 × 1530 | 3296 × 1854 |
-| Small (`rt_hdr_alb_nrm_small`) | 3440 × 1935 | 3840 × 2160 |
-| Large (`rt_hdr_calb_cnrm_large`) | 2208 × 1242 | 2688 × 1512 |
+| Standard (`rt_hdr`, `rt_ldr`, `rt_hdr_alb_nrm`, `rt_ldr_alb_nrm`, `rt_hdr_calb_cnrm`) | 3856 × 2169 | 4944 × 2781 |
+| Small (`rt_hdr_alb_nrm_small`) | 3856 × 2169 | 5472 × 3078 |
+| Large (`rt_hdr_calb_cnrm_large`) | 3856 × 2169 | 4192 × 2358 |
+
+With default limits, the 128 MiB storage binding of the RGBA32F output sets the bound for all weights. 3840 × 2160 runs as strips with every built-in weight under both limit sets.
 
 The default WGSL kernels produce the same output for the whole image, strips and rectangular tiles at a given precision, so `priority` changes timing, not output.
 
@@ -306,7 +308,7 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 }
 ```
 
-- `lastExecution` extends the `stats` of the last completed run with its grid. For strips, `tileColumns` is 1, `tileRows` counts strips and `tileOverlap` is 0.
+- `lastExecution` extends the `stats` of the last completed run with its grid. For strips, `tileColumns` counts columns (usually 1), `tileRows` counts strips per column and `tileOverlap` is the seam context, 0 for one column.
 - `debug` holds diagnostics that may change in any release: the kernel configuration, the WebNN support report (`debug.webnn`) and the rectangular tile controller.
 - Fields that 0.6 exposed stay readable and are deprecated: `kernel`, `webnn` and `dynamicTile` mirror `debug.kernel`, `debug.webnn` and `debug.tileController`, and `lastExecution.tileCount` and `lastExecution.tileTimeMs` mirror `parts` and `submitMs`.
 
