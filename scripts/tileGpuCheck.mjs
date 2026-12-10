@@ -116,8 +116,8 @@ try {
               actual = await run(unet, inputs, 'responsive');
             }
           }
-          const {route, parts, tileColumns, tileRows} = unet.getRuntimeInfo().lastExecution;
-          const layout = edge === undefined ? `${tileColumns}×${tileRows} row strips` : `${tileColumns}×${tileRows}`;
+          const {route, parts, columns, rows} = unet.getRuntimeInfo().lastExecution;
+          const layout = edge === undefined ? `${columns}×${rows} row strips` : `${columns}×${rows}`;
           const label = `${model} ${width}×${height} ${kind} ${precision} ${layout}`;
           if (parts <= 1 || route !== (edge === undefined ? 'strips' : 'tiles')) {
             throw new Error(`${label}: unexpected layout, route ${route}, ${parts} parts`);

@@ -101,9 +101,9 @@ try {
           const start = performance.now();
           const output = await run(net);
           const ms = performance.now() - start;
-          const {route, tileColumns, tileRows, tileTimeMs} = net.getRuntimeInfo().lastExecution;
+          const {route, columns, rows, submitMs} = net.getRuntimeInfo().lastExecution;
           const band = route === 'strips' ? net._session.native._layered?.plan.band : undefined;
-          return {output, record: {ms, grid: [tileColumns, tileRows], band, longestFenceMs: tileTimeMs.max}};
+          return {output, record: {ms, grid: [columns, rows], band, longestFenceMs: submitMs.max}};
         };
         const reference = await make(quality === 'fast' ? 'fp32' : 'fp16', false);
         const aligned = (value) => Math.ceil(value / 16) * 16;

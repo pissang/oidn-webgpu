@@ -142,7 +142,10 @@ export interface DenoiseRegion {
 
 /** One finished part of a `denoise` call. */
 export interface DenoiseProgress<T extends DenoiseImage = DenoiseImage> {
-  /** The whole output; regions not reported yet hold the input. */
+  /**
+   * The whole output. Regions not reported yet are zero for CPU input, a new
+   * image per call, and hold the input color for GPU input.
+   */
   output: DenoiseOutput<T>;
   /** Output rectangle this part wrote. */
   region: DenoiseRegion;
@@ -231,15 +234,15 @@ export interface DenoiseStats {
 export interface DenoiseExecutionInfo extends DenoiseStats {
   width: number;
   height: number;
-  /** Columns of the grid; for strips, the column windows, usually 1. */
-  tileColumns: number;
-  /** Rows of the grid; for strips, the strips per column. */
-  tileRows: number;
+  /** Tiles: grid columns. Strips: column windows, usually 1. `'whole'`: 1. */
+  columns: number;
+  /** Tiles: grid rows. Strips: strips per column. `'whole'`: 1. */
+  rows: number;
   /**
    * Per-side seam context in pixels: the model's tile overlap for `'whole'` and
    * `'tiles'`, even with one tile; for strips, the column seam context, 0 for one column.
    */
-  tileOverlap: number;
+  overlap: number;
   /** Network input pixels of all parts, including overlap and padding. */
   inputPixelCount: number;
   /** Distinct network input shapes. */
@@ -248,6 +251,12 @@ export interface DenoiseExecutionInfo extends DenoiseStats {
   tileCount: number;
   /** @deprecated Use `submitMs`. */
   tileTimeMs: SubmitTimes;
+  /** @deprecated Use `columns`. */
+  tileColumns: number;
+  /** @deprecated Use `rows`. */
+  tileRows: number;
+  /** @deprecated Use `overlap`. */
+  tileOverlap: number;
 }
 
 /** @deprecated Use `DenoiseExecutionInfo`, or `DenoiseStats` for the result of `denoise`. */

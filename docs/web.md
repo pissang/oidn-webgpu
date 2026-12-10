@@ -133,7 +133,7 @@ The grid of the last run is in [`getRuntimeInfo().lastExecution`](#inspect-and-p
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `output` | same as the resolved `output` | The whole output. Parts not reported yet hold undefined pixels (CPU) or the input (GPU). |
+| `output` | same as the resolved `output` | The whole output. Parts not reported yet are zero for CPU input, a new image per call, and hold the input color for GPU input. |
 | `region` | `{ x, y, width, height }` | Output rectangle this part wrote, in pixels. |
 | `data` | CPU: same type as `color`; GPU: `undefined` | The pixels of `region`. |
 | `index` | `number` | Zero-based index of the part. |
@@ -298,7 +298,7 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
   targetSubmitMs: 16,
   lastExecution: {
     route, parts, durationMs, submitMs: { min, median, mean, max },
-    width, height, tileColumns, tileRows, tileOverlap, inputPixelCount, inputShapeCount
+    width, height, columns, rows, overlap, inputPixelCount, inputShapeCount
   },
   resources: { ... }, activeExecutionCount: 0,
   debug: {
@@ -308,7 +308,7 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 }
 ```
 
-- `lastExecution` extends the `stats` of the last completed run with its grid. For strips, `tileColumns` counts columns (usually 1), `tileRows` counts strips per column and `tileOverlap` is the column seam context, 0 for one column. For `'whole'` and `'tiles'`, `tileOverlap` is the model's tile overlap, even with one tile.
+- `lastExecution` extends the `stats` of the last completed run with its grid. For tiles, `columns` × `rows` is the grid. For strips, `columns` counts column windows (usually 1), `rows` counts strips per column and `overlap` is the column seam context, 0 for one column. For `'whole'` and `'tiles'`, `overlap` is the model's tile overlap, even with one tile. The 0.6 names `tileColumns`, `tileRows` and `tileOverlap` remain as deprecated aliases.
 - `debug` holds diagnostics that may change in any release: the kernel configuration, the WebNN support report (`debug.webnn`) and the rectangular tile controller.
 - Fields that 0.6 exposed stay readable and are deprecated: `kernel`, `webnn` and `dynamicTile` mirror `debug.kernel`, `debug.webnn` and `debug.tileController`, and `lastExecution.tileCount` and `lastExecution.tileTimeMs` mirror `parts` and `submitMs`.
 

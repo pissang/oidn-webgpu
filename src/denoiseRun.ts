@@ -519,9 +519,10 @@ export class DenoiseRun<T extends DenoiseImage> {
     return {
       route, parts, durationMs: now() - this._executionStartTime, submitMs,
       width: this._width, height: this._height,
-      tileColumns: grid.columns, tileRows: grid.rows, tileOverlap: grid.overlap,
+      columns: grid.columns, rows: grid.rows, overlap: grid.overlap,
       inputPixelCount: grid.inputPixelCount, inputShapeCount: grid.inputShapeCount,
-      tileCount: parts, tileTimeMs: submitMs
+      tileCount: parts, tileTimeMs: submitMs,
+      tileColumns: grid.columns, tileRows: grid.rows, tileOverlap: grid.overlap
     };
   }
 

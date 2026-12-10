@@ -281,8 +281,8 @@ test('denoise resolves with the output and execution statistics', async () => {
   assert.equal(info.parts, 2);
   // 0.6 fields stay readable.
   assert.equal(info.tileCount, 2);
-  assert.equal(info.tileColumns, 2);
-  assert.equal(info.tileRows, 1);
+  assert.deepEqual([info.columns, info.rows], [2, 1]);
+  assert.deepEqual([info.tileColumns, info.tileRows, info.tileOverlap], [info.columns, info.rows, info.overlap]);
   assert.equal(info.tileTimeMs, info.submitMs);
   assert.equal('profile' in result, false);
   assert.deepEqual(progress, [

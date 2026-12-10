@@ -166,8 +166,9 @@ async function denoiseWithFloatGuides() {
   });
   const last: DenoiseExecutionInfo | undefined = info.lastExecution;
   const legacyStats: UNetExecutionStats | undefined = last;
+  const grid = [last?.columns, last?.rows, last?.overlap];
   const legacyFields = [legacyStats?.tileCount, legacyStats?.tileColumns, legacyStats?.tileOverlap, legacyStats?.tileTimeMs.max];
-  void [legacyFields, floatOutput, stats, route, parts, median, imageOutput, gpuOutput, profile, notPixels,
+  void [grid, legacyFields, floatOutput, stats, route, parts, median, imageOutput, gpuOutput, profile, notPixels,
     targetSubmitMs, tileSize, legacyTileSize, legacyKernel];
 }
 

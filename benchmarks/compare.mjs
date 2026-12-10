@@ -534,7 +534,8 @@ async function benchmarkVariant(browser, origin, options, variant) {
       // (planTileGrid in src/tileScheduler.ts).
       const tileEdge = Math.max(16, Math.floor(config.tileSize / 16) * 16);
       const needsTiles = config.engine !== 'webnn' && tileEdge < Math.max(config.width, config.height);
-      if (needsTiles && grid && grid.tileColumns * grid.tileRows <= 1) {
+      // 0.7.0 and earlier report the grid as tileColumns and tileRows.
+      if (needsTiles && grid && (grid.columns ?? grid.tileColumns) * (grid.rows ?? grid.tileRows) <= 1) {
         throw new Error(`fixed ${config.tileSize} px tiles ran as one tile; the build ignored the tile size`);
       }
       unet.dispose?.();
