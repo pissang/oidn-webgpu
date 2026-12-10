@@ -1,5 +1,5 @@
 /** Migration guide linked from every deprecation warning. */
-export const MIGRATION_GUIDE_URL = 'https://github.com/pissang/oidn-webgpu/blob/main/docs/migration-0.8.md';
+export const MIGRATION_GUIDE_URL = 'https://github.com/pissang/oidn-webgpu/blob/main/docs/migration-0.7.md';
 
 /** Replacement advice of each deprecated form. */
 const DEPRECATIONS = {

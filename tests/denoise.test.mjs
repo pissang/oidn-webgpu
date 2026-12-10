@@ -192,7 +192,7 @@ test('deprecation warnings name the replacement, link the guide and fire once pe
       assert.match(warning, /^oidn-webgpu: /);
       assert.ok(warning.endsWith(`See ${MIGRATION_GUIDE_URL}`));
     }
-    assert.match(MIGRATION_GUIDE_URL, /^https:\/\/github\.com\/pissang\/oidn-webgpu\/.*docs\/migration-0\.8\.md$/);
+    assert.match(MIGRATION_GUIDE_URL, /^https:\/\/github\.com\/pissang\/oidn-webgpu\/.*docs\/migration-0\.7\.md$/);
   } finally {
     restore();
   }

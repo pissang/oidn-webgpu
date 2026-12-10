@@ -1,6 +1,6 @@
-# Migrate from 0.6 to 0.8
+# Migrate from 0.6 to 0.7
 
-0.8 replaces the callback API of `oidn-webgpu` with `loadDenoiser` and a promise-based `denoise`. Every 0.6 form still runs in 0.8 without throwing, so you can upgrade first and migrate call sites one at a time. Each deprecated form logs one `console.warn` per page that names its replacement. The full API is in the [browser guide](web.md); the release notes are in [CHANGELOG.md](../CHANGELOG.md).
+0.7.1 replaces the callback API of `oidn-webgpu` with `loadDenoiser` and a promise-based `denoise`. Every 0.6 form still runs in 0.7.1 without throwing, so you can upgrade first and migrate call sites one at a time. Each deprecated form logs one `console.warn` per page that names its replacement. The full API is in the [browser guide](web.md); the release notes are in [CHANGELOG.md](../CHANGELOG.md).
 
 - [Typical flow: before and after](#typical-flow-before-and-after)
 - [Deprecated forms](#deprecated-forms)
@@ -33,7 +33,7 @@ const abort = unet.tileExecute({
 // later: abort();
 ```
 
-0.8:
+0.7.1:
 
 ```ts
 import { loadDenoiser } from 'oidn-webgpu';

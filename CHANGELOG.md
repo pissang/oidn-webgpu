@@ -4,7 +4,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
-0.8.0 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2; 0.7.0 is deprecated on npm. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.8.md).
+0.7.1 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2. 0.7.0 is deprecated: its API differs from 0.7.1 and is not supported. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).
 
 ### Added
 
@@ -51,7 +51,7 @@ These forms keep working and log a warning. Replacements:
 
 ### Default tiling performance
 
-Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.8.0 with default options (FP16, `'responsive'` routing) after the layout settles. The 0.8 column was measured on an earlier build that picks the same strip layouts at these sizes. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
+Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.1 with default options (FP16, `'responsive'` routing) after the layout settles. The 0.7.1 column was measured on an earlier build that picks the same strip layouts at these sizes. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
 
 | Resolution | Small | Standard | Large |
 | --- | ---: | ---: | ---: |

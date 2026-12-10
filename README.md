@@ -35,7 +35,7 @@ const { output } = await denoiser.denoise({ color: ctx.getImageData(0, 0, width,
 ctx.putImageData(output, 0, 0);
 ```
 
-The [browser guide](docs/web.md) covers HDR input, auxiliary images, GPU buffers, cancellation, warm-up and sharing the GPU with a renderer. Upgrading from 0.6: [Migrate from 0.6 to 0.8](docs/migration-0.8.md).
+The [browser guide](docs/web.md) covers HDR input, auxiliary images, GPU buffers, cancellation, warm-up and sharing the GPU with a renderer. Upgrading from 0.6: [Migrate from 0.6 to 0.7](docs/migration-0.7.md).
 
 ## Choose weights
 
@@ -59,7 +59,7 @@ The model size and auxiliary inputs are read from the file. HDR vs. LDR is not, 
 | Document                                                                 | Covers                                                                                   |
 | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
 | [docs/web.md](docs/web.md)                                               | Browser API: loading, inputs, `denoise`, GPU pipelines, sharing, precision, profiling    |
-| [docs/migration-0.8.md](docs/migration-0.8.md)                           | Browser upgrade from 0.6: before/after code, deprecated forms, behavior changes          |
+| [docs/migration-0.7.md](docs/migration-0.7.md)                           | Browser upgrade from 0.6: before/after code, deprecated forms, behavior changes          |
 | [native/README.md](native/README.md)                                     | GPU C/C++, CUDA, Rust and CPU C APIs, image contract, builds and precompiled packages    |
 | [native/examples/gpu-integration.md](native/examples/gpu-integration.md) | GPU C API step by step in plain C, C++17 wrapper details, Windows CUDA adapter           |
 | [docs/development.md](docs/development.md)                               | Architecture, build/test/benchmark commands, updating OIDN models, CI                    |

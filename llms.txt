@@ -11,7 +11,7 @@
 
 - [README](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/README.md): overview, runtimes, browser quick start, weights table
 - [Browser guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/web.md): minimal API, options, input formats and GPU buffer contract, `denoise` error/abort contract, warm-up, GPU sharing (`priority`, `targetSubmitMs`, `scheduling`), precision, profiling, experimental options, low-level exports
-- [Migrate from 0.6 to 0.8](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/migration-0.8.md): before/after code, every deprecated browser form and its replacement, behavior changes
+- [Migrate from 0.6 to 0.7](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/migration-0.7.md): before/after code, every deprecated browser form and its replacement, behavior changes
 - [Native guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/native/README.md): native APIs, availability by release, packages and builds. Sections by heading anchor (github.com pages resolve them; in the raw file, find the matching heading):
   - `#choose-an-api`: which API fits which renderer, and which release contains it
   - `#get-the-library`: CMake targets, Windows deployment, building from source
