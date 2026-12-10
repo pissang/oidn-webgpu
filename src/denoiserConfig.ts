@@ -122,7 +122,7 @@ export class TilingPolicy {
    * Resolves the partitioning of one run. An explicit `tiling` (per call or
    * as the default) ignores the deprecated `maxTileSize` and
    * `dynamicTile: false`; the deprecated `wholeImage` alias does not.
-   * `wholeImage: false` requests the default partitioning, as in 0.6.
+   * `wholeImage: false` requests `'auto'`, as in 0.6.
    */
   resolve(
     tiling: Tiling | undefined,

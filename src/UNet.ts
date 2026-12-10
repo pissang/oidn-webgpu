@@ -478,8 +478,8 @@ class Denoiser {
    */
   tileExecute<T extends DenoiseImage>(params: RunParams<T> & {
     /**
-     * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is the
-     * default partitioning; `tiling` takes precedence.
+     * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is
+     * `tiling: 'auto'`; `tiling` takes precedence.
      */
     wholeImage?: boolean;
     done: (outputData: DenoiseOutput<T>) => void | Promise<void>;

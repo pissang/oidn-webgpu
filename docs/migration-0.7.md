@@ -60,7 +60,7 @@ try {
 | --- | --- | --- |
 | `unet.tileExecute({ color, albedo, normal, done, error, progress, ...options })`, returns an abort function | `await denoiser.denoise({ color, albedo, normal }, { signal, progress, ...options })` | `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`. `tileExecute` keeps its 0.6 contract: input validation errors throw synchronously, each run ends with exactly one `done` or `error` call unless aborted, and nothing is called after an abort. |
 | `wholeImage: true` (`tileExecute`, `prepareForImage`) | `tiling: 'none'` | `tiling` wins when both are given. |
-| `wholeImage: false` | Remove it | Same as the default partitioning (`DenoiserOptions.tiling`), including row strips. |
+| `wholeImage: false` | `tiling: 'auto'`, or remove it while `DenoiserOptions.tiling` is `'auto'` | Automatic routing, including row strips. |
 | `initUNetFromURL(url, { device }, options)` and `initUNetFromBuffer(buffer, { device }, options)` | `loadDenoiser(source, { device, ...options })` | The wrappers also accept `(source, options)`; a third argument selects the 0.6 form. `initUNetFromURL` still does not check the HTTP status; `loadDenoiser` rejects on a non-OK status. `loadDenoiser` also takes a `URL` or `Uint8Array`. |
 | `UNet` class | `Denoiser` | Same class: `instanceof` works with either name. |
 | `UNetOptions`, `UNetExecutionStats`, `UNetEngineSetting` types | `DenoiserOptions`, `DenoiseStats`, `EngineSetting` | Type aliases. |
