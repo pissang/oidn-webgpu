@@ -91,7 +91,7 @@ try {
           if (edge === undefined && (precision === 'fp32' ||
               (!model.endsWith('_large') && !requiredFeatures.includes('subgroups')))) continue;
           const unet = await initUNetFromBuffer(tza, {device}, {
-            precision, hdr, aux, maxTileSize: edge, dynamicTile: edge === undefined
+            precision, hdr, aux, ...(edge === undefined ? {} : { tiling: { tileSize: edge } })
           });
           const expected = await run(unet, inputs, true);
           let actual = await run(unet, inputs, undefined);

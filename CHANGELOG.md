@@ -4,6 +4,10 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
+### Changed
+
+- The deprecated `maxTileSize`, `dynamicTile: false` and `wholeImage: false`, and the `tileOverlap` option, no longer disable row strips, so code written for 0.6 gets the default row-strip speed-up. `maxTileSize` and `dynamicTile: false` still size rectangular tiles when strips do not apply, and `tileOverlap` applies to rectangular tiles only. `wholeImage: false` now means the default partitioning, as in 0.6, instead of `tiling: 'tiles'`. Row strips can use up to the 448 MiB library buffer budget; use `tiling: 'tiles'` or `tiling: { tileSize }` to opt out. See [Migrate from 0.6 to 0.7](docs/migration-0.7.md#deprecated-forms).
+
 ## [0.7.0] - 2026-12-10
 
 0.7.0 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and simpler options. The names follow the native `Denoiser` and `DenoiserOptions`. Every earlier form keeps working and is deprecated; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).

@@ -59,20 +59,21 @@ try {
 | 0.6 form | 0.7 replacement | Notes |
 | --- | --- | --- |
 | `unet.tileExecute({ color, albedo, normal, done, error, progress, ...options })`, returns an abort function | `await denoiser.denoise({ color, albedo, normal }, { signal, progress, ...options })` | `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`. `tileExecute` keeps its 0.6 contract: input validation errors throw synchronously, each run ends with exactly one `done` or `error` call unless aborted, and nothing is called after an abort. |
-| `wholeImage: true` / `false` (`tileExecute`, `prepareForImage`) | `tiling: 'none'` / `'tiles'` | `tiling` wins when both are given. |
+| `wholeImage: true` (`tileExecute`, `prepareForImage`) | `tiling: 'none'` | `tiling` wins when both are given. |
+| `wholeImage: false` | Remove it | Same as the default partitioning (`DenoiserOptions.tiling`), including row strips. |
 | `initUNetFromURL(url, { device }, options)` and `initUNetFromBuffer(buffer, { device }, options)` | `loadDenoiser(source, { device, ...options })` | The wrappers also accept `(source, options)`; a third argument selects the 0.6 form. `initUNetFromURL` still does not check the HTTP status; `loadDenoiser` rejects on a non-OK status. `loadDenoiser` also takes a `URL` or `Uint8Array`. |
 | `UNet` class | `Denoiser` | Same class: `instanceof` works with either name. |
 | `UNetOptions`, `UNetExecutionStats`, `UNetEngineSetting` types | `DenoiserOptions`, `DenoiseStats`, `EngineSetting` | Type aliases. |
 | `aux: true` / `false` matching the weights | Omit `aux` | Inferred from the weights. A value that does not match the weights still throws. |
 | Top-level `engine`, `kernel`, `gemm`, `subgroupMatrix` | `experimental: { engine, kernel, gemm, subgroupMatrix }` | A field in `experimental` wins over the top-level one. Not covered by semver. |
-| `maxTileSize: N` with `dynamicTile: false` | `tiling: { tileSize: N }` | Fixed, deterministic tiles. |
-| `maxTileSize` to opt out of row strips | `tiling: 'tiles'` | Adaptive rectangular tiles, at most 512 pixels. |
+| `maxTileSize: N` with `dynamicTile: false` | `tiling: { tileSize: N }` | Fixed, deterministic tiles without row strips. |
+| `maxTileSize: N` alone | Remove it, or `tiling: 'tiles'` to opt out of row strips | Adaptive rectangular tiles, at most 512 pixels. |
 | `dynamicTile: true` | Remove it | Adaptive tiles are the default. |
 | `dynamicTile: { targetTileTimeMs }` | `targetSubmitMs` | `targetSubmitMs` wins when both are given. The other `dynamicTile` object fields keep tuning adaptive tiles. |
 | `unet.profileNextExecution()` + `unet.getLastExecutionProfile()` | `denoise(inputs, { profile: true })`, then read `profile` from the result | `profileNextExecution()` also applies to the next `denoise` call, but only `profile: true` puts the profile in the result. |
 | `parseTZA`, `planTileGrid`, `detectUNetModelSpec`, `validateUNetModel`, `OIDN_UNET_*_SPEC`, `optimizeModelGraph`, `planModelExecution`, `NativeUNetExecutor`, `resolveNativeUNetPrecision`, `selectSubgroupMatrixConfig`, `WebNNUNetExecutor` and their types from `oidn-webgpu` | The same names from `oidn-webgpu/advanced` | See [Low-level exports](web.md#low-level-exports). |
 
-`maxTileSize` and `dynamicTile` keep their 0.6 behavior while `tiling` is not given: `maxTileSize` disables row strips and automatic larger tiles and caps adaptive tiles, and `dynamicTile: false` fixes the tile edge at `maxTileSize` (default 512). An explicit `tiling`, as the default or per call, overrides both.
+Since 0.7.1, `maxTileSize`, `dynamicTile: false` and `tileOverlap` size rectangular tiles only and keep row strips, so 0.6 code that sets them gets the default speed-up. While `tiling` is not given, `maxTileSize` caps rectangular tiles and disables automatic larger tiles, and `dynamicTile: false` fixes the rectangular tile edge at `maxTileSize` (default 512). An explicit `tiling`, as the default or per call, overrides both. To keep 0.7.0 behavior, or to bound library buffer memory below the 448 MiB strip budget, use `tiling: 'tiles'` or `tiling: { tileSize }`.
 
 ## Behavior changes to check
 

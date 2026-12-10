@@ -105,7 +105,7 @@ const { output, stats, profile } = await denoiser.denoise({ color, albedo, norma
 | `progress(output, tileData, tile, index, count)` | callback, may return a promise | none | Called after each tile or strip is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
 | `tiling` | `Tiling` | `DenoiserOptions.tiling` | Spatial partitioning; see [Tiling and scheduling](#tiling-and-scheduling). |
 | `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between GPU submissions; see [Tiling and scheduling](#tiling-and-scheduling). |
-| `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Advanced. Context pixels added on each edge shared with another tile. Smaller is faster, with a risk of visible seams. Setting it disables row strips and automatic larger tiles. |
+| `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Advanced. Context pixels added on each edge shared with another tile. Applies to rectangular tiles; row strips ignore it. Smaller is faster, with a risk of visible seams. Setting it disables automatic larger tiles. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
 | `profile` | `boolean` | `false` | Return per-layer GPU timings; see [Inspect and profile](#inspect-and-profile). |
 
@@ -237,8 +237,8 @@ An unsupported value makes `loadDenoiser` and `denoise` reject.
 What `'auto'` runs:
 
 - **One tile** when the image fits one initial tile.
-- **Row strips** for a multi-tile image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), no deprecated `maxTileSize` or `dynamicTile: false`, no `tileOverlap`, no `denoiseAlpha`, `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. Budget separately for your own input buffers.
-- **Rectangular tiles** otherwise, including for `GPUTexture` and CPU input and for profiled runs. They aim for `targetSubmitMs` per tile and, after the first frames, may grow to larger tiles of up to 256 MiB of library buffers.
+- **Row strips** for a multi-tile image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), no `denoiseAlpha`, `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. Budget separately for your own input buffers.
+- **Rectangular tiles** otherwise, including for `GPUTexture` and CPU input and for profiled runs. They aim for `targetSubmitMs` per tile and, after the first frames, may grow to larger tiles of up to 256 MiB of library buffers. A `tileOverlap` or the deprecated `maxTileSize` and `dynamicTile: false` keep them at the adaptive or fixed size instead.
 
 Approximate largest 16:9 sizes that still run as strips:
 

@@ -83,17 +83,17 @@ export interface DenoiserOptions {
    */
   targetSubmitMs?: number;
   /**
-   * Hard upper bound for an output tile edge in pixels. Defaults to 512.
-   * Setting it disables row strips and automatic larger tiles unless
-   * `tiling` is given explicitly.
+   * Hard upper bound for a rectangular output tile edge in pixels. Defaults
+   * to 512. Setting it disables automatic larger tiles unless `tiling` is
+   * given explicitly; row strips are unaffected.
    * @deprecated Use `tiling: { tileSize }` for fixed tiles or
    * `tiling: 'tiles'` to opt out of row strips.
    */
   maxTileSize?: number;
   /**
-   * Adaptive tile size. Enabled by default. `false` always uses
-   * `maxTileSize` for deterministic rectangular tiling unless `tiling` is
-   * given explicitly. The object fields keep tuning adaptive tiles.
+   * Adaptive tile size. Enabled by default. `false` uses `maxTileSize` for
+   * rectangular tiles unless `tiling` is given explicitly; row strips are
+   * unaffected. The object fields keep tuning adaptive tiles.
    * @deprecated Use `tiling: { tileSize }` for fixed tiles and
    * `targetSubmitMs` for the time target; `dynamicTile: true` can be removed.
    */
@@ -164,8 +164,9 @@ export interface DenoiseOptions<T extends DenoiseImage = DenoiseImage> {
   /** Spatial partitioning. Defaults to `DenoiserOptions.tiling`. */
   tiling?: Tiling;
   /**
-   * Per-side context for boundaries shared with another tile. Defaults to
-   * half of the model receptive field rounded up to 16 pixels.
+   * Per-side context for boundaries shared with another rectangular tile.
+   * Defaults to half of the model receptive field rounded up to 16 pixels.
+   * Row strips need no overlap and ignore it.
    */
   tileOverlap?: number;
   /** How JavaScript yields between GPU submissions. Defaults to `'event-loop'`. */
@@ -344,8 +345,7 @@ class Denoiser {
     const size = `${width}x${height}`;
     const executor = session.native;
     const route = session.layeredRoutes.get(size);
-    if (tiling === 'auto' && options.tileOverlap === undefined && executor &&
-        resolved.preferLarger && route !== 'tiles' &&
+    if (tiling === 'auto' && executor && resolved.strips && route !== 'tiles' &&
         session.layeredKernels(executor) && plan.tiles.length > 1) {
       // Matches the automatic route that GPUBuffer inputs take on their first frame.
       if (executor.currentLayered(width, height)) return;
@@ -478,8 +478,8 @@ class Denoiser {
    */
   tileExecute<T extends DenoiseImage>(params: RunParams<T> & {
     /**
-     * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is
-     * `tiling: 'tiles'`; `tiling` takes precedence.
+     * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is the
+     * default partitioning; `tiling` takes precedence.
      */
     wholeImage?: boolean;
     done: (outputData: DenoiseOutput<T>) => void | Promise<void>;

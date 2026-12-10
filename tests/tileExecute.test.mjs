@@ -343,9 +343,9 @@ test('uses row strips from the first frame of a multi-tile size', async () => {
   assert.equal(await frame(), true);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height]]);
-  // An explicit overlap bypasses automatic routing. Another size takes the
-  // strip workspace; returning prepares the original size again.
-  assert.equal(await frame({ tileOverlap: 16 }), false);
+  // Strips have no overlap, so a custom overlap keeps them. Another size
+  // takes the strip workspace; returning prepares the original size again.
+  assert.equal(await frame({ tileOverlap: 16 }), true);
   assert.equal(await frame({ color: { ...color, width: 320 } }), true);
   assert.equal(await frame(), true);
   assert.deepEqual(attempts, [[color.width, color.height], [320, color.height], [color.width, color.height]]);
@@ -366,8 +366,13 @@ test('tiling none runs one tile when it fits and falls back to strips otherwise'
   assert.equal(await frame({ tiling: 'none', color: { ...color, width: 640 } }), true);
 });
 
-test('tiling tiles and wholeImage false keep rectangular tiles', async () => {
-  for (const options of [{ tiling: 'tiles' }, { wholeImage: false }, { tiling: 'tiles', wholeImage: true }]) {
+test('wholeImage false takes the automatic route', async () => {
+  const { frame } = createLayeredCandidate();
+  assert.equal(await frame({ wholeImage: false }), true);
+});
+
+test('tiling tiles keeps rectangular tiles', async () => {
+  for (const options of [{ tiling: 'tiles' }, { tiling: 'tiles', wholeImage: true }]) {
     const { unet, fallback, frame } = createLayeredCandidate();
     assert.equal(await frame(options), false);
     assert.equal(lastExecution(unet).tileCount, fallback.tiles.length);
@@ -499,13 +504,13 @@ test('falls back before the first GPU tile is emitted when the larger workspace 
   assert.equal(lastExecution(unet).tileCount, emitted.length);
 });
 
-test('explicit wholeImage false bypasses the warmed default GPU tile plan', async () => {
+test("explicit tiling 'tiles' bypasses the warmed default GPU tile plan", async () => {
   const emitted = [];
   const { unet, color, fallback } = createWarmedGPUTileExecution(async (_input, _tileData, _output, tile) => {
     emitted.push(tile);
     return new GPUBuffer();
   }, fakeNativeExecutor({ tileFootprint: () => assert.fail('explicit tiling requested a footprint') }));
-  assert.equal((await run(unet, { color, wholeImage: false })).type, 'done');
+  assert.equal((await run(unet, { color, tiling: 'tiles' })).type, 'done');
   assert.deepEqual(emitted, fallback.tiles);
 });
 
@@ -665,23 +670,30 @@ test('invalid tiling values throw from tileExecute and reject from denoise', asy
   await assert.rejects(unet.prepareForImage(32, 16, { tiling: { tileSize: 0 } }), /Unsupported tiling/);
 });
 
-test('explicit tiling overrides the deprecated maxTileSize and dynamicTile false', async () => {
+test('the deprecated maxTileSize and dynamicTile false size rectangular tiles only', async () => {
   const legacy = { maxTileSize: 128, dynamicTile: false };
   const { unet, color, frame } = createLayeredCandidate({ options: legacy });
   const legacyPlan = planTileGrid(color.width, color.height, 128, 96);
   const adaptivePlan = planTileGrid(color.width, color.height, 432, 96);
-  // Without tiling, the deprecated options keep their behavior.
-  assert.equal(await frame(), false);
-  assert.equal(lastExecution(unet).tileCount, legacyPlan.tiles.length);
-  assert.equal(await frame({ wholeImage: false }), false);
-  assert.equal(lastExecution(unet).tileCount, legacyPlan.tiles.length);
-  // Explicit 'tiles' uses adaptive 512 px tiles and 'auto' routes to strips.
+  // Without tiling, the deprecated options keep row strips.
+  assert.equal(await frame(), true);
+  assert.equal(await frame({ wholeImage: false }), true);
+  // Explicit 'tiles' uses adaptive 512 px tiles.
   assert.equal(await frame({ tiling: 'tiles' }), false);
   assert.equal(lastExecution(unet).tileCount, adaptivePlan.tiles.length);
-  assert.equal(await frame({ tiling: 'auto' }), true);
-  // An explicit default counts as explicit too.
-  const byDefault = createLayeredCandidate({ options: { ...legacy, tiling: 'auto' } });
-  assert.equal(await byDefault.frame(), true);
+  // When no strip layout fits, the fallback keeps the deprecated tile size.
+  const noStrips = createLayeredCandidate({ options: legacy });
+  noStrips.executor.fits = false;
+  assert.equal(await noStrips.frame(), false);
+  assert.equal(lastExecution(noStrips.unet).tileCount, legacyPlan.tiles.length);
+});
+
+test('a custom overlap keeps fallback tiles when strips do not fit', async () => {
+  const { unet, color, executor, frame } = createLayeredCandidate();
+  executor.fits = false;
+  assert.equal(await frame({ tileOverlap: 32 }), false);
+  const plan = planTileGrid(color.width, color.height, unet.getRuntimeInfo().dynamicTile.currentTileSize, 32);
+  assert.equal(lastExecution(unet).tileCount, plan.tiles.length);
 });
 
 test('an abort from the first strip progress callback stops the run', async () => {

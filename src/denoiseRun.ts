@@ -90,7 +90,7 @@ export class DenoiseRun<T extends DenoiseImage> {
   private readonly _resolvedTiling: ResolvedTiling;
   private readonly _fallbackPlan: TilePlan;
   private _plan: TilePlan;
-  private readonly _defaultPlanner?: DefaultGPUTilePlanner;
+  private _defaultPlanner?: DefaultGPUTilePlanner;
   private readonly _hdr: boolean;
   private readonly _rawData?: Float32Array;
   private readonly _inputScale: number = 1;
@@ -140,7 +140,7 @@ export class DenoiseRun<T extends DenoiseImage> {
     );
     this._plan = this._fallbackPlan;
     let defaultPlanner: DefaultGPUTilePlanner | undefined;
-    if (resolvedTiling.preferLarger && resolvedTiling.mode === 'auto' && tileOverlap === undefined && !denoiseAlpha) {
+    if (resolvedTiling.strips && resolvedTiling.mode === 'auto' && !denoiseAlpha) {
       const limits = session.device.limits;
       const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
       if ([color, albedo, normal].every((image) =>
@@ -355,6 +355,12 @@ export class DenoiseRun<T extends DenoiseImage> {
       const retired = session.layeredInUse ? undefined : executor.retireLayered?.();
       if (retired) await this._prepare(retired);
       if (!this._active) return;
+      // A custom overlap or a deprecated tile size keeps the fallback tiles.
+      if (!this._resolvedTiling.largerTiles || this._params.tileOverlap !== undefined) {
+        this._defaultPlanner = session.defaultGPUTilePlanner = undefined;
+        await this._executeTile(0);
+        return;
+      }
       const selectCandidate = () => {
         const weightBytes = executor.weightBuffers.reduce((total, buffer) => total + buffer.size, 0);
         return defaultPlanner.select(this._fallbackPlan, minTileSize, targetTileTimeMs, limits, weightBytes,

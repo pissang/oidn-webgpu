@@ -314,21 +314,27 @@ test('tiling options resolve against the deprecated maxTileSize and dynamicTile'
   const policy = (options) => new TilingPolicy(normalizeDenoiserOptions({ hdr: true, ...options }), true);
   const resolve = (tiling, tiles, wholeImage) => tiling.resolve(tiles, wholeImage, () => true);
   const plain = policy({});
-  assert.equal(resolve(plain).preferLarger, true);
+  assert.equal(resolve(plain).strips, true);
+  assert.equal(resolve(plain).largerTiles, true);
   assert.equal(resolve(plain, 'tiles').controller.maxTileSize, 512);
 
   for (const legacy of [{ maxTileSize: 256 }, { dynamicTile: false }, { maxTileSize: 256, dynamicTile: false }]) {
     const tiling = policy(legacy);
     const implicit = resolve(tiling);
-    assert.equal(implicit.preferLarger, false);
+    // The deprecated options size rectangular tiles and keep row strips.
+    assert.equal(implicit.strips, true);
+    assert.equal(implicit.largerTiles, false);
     assert.equal(implicit.controller, tiling.defaultController);
     for (const tiles of ['auto', 'tiles']) {
       const explicit = resolve(tiling, tiles);
-      assert.equal(explicit.preferLarger, true);
+      assert.equal(explicit.largerTiles, true);
       assert.equal(explicit.controller.maxTileSize, 512);
       assert.equal(explicit.controller.enabled, true);
     }
-    assert.equal(resolve(policy({ ...legacy, tiling: 'auto' })).preferLarger, true);
+    assert.equal(resolve(policy({ ...legacy, tiling: 'auto' })).largerTiles, true);
+    // wholeImage: false requests the default partitioning, as in 0.6.
+    assert.equal(resolve(tiling, undefined, false).mode, 'auto');
+    assert.equal(resolve(tiling, undefined, false).strips, true);
     // getRuntimeInfo keeps reporting the deprecated controller.
     const denoiser = await load(legacy);
     assert.equal(denoiser.getRuntimeInfo().dynamicTile.maxTileSize, legacy.maxTileSize ?? 512);
@@ -340,7 +346,7 @@ test('tiling options resolve against the deprecated maxTileSize and dynamicTile'
   assert.equal(fixed.getRuntimeInfo().targetSubmitMs, 10);
   const resolved = resolve(policy(fixedOptions));
   assert.equal(resolved.fixedTileSize, 288);
-  assert.equal(resolved.preferLarger, false);
+  assert.equal(resolved.strips, false);
   assert.equal(resolve(policy(fixedOptions), 'auto').fixedTileSize, undefined);
   for (const tileSize of [0, 2.5, '64']) {
     await assert.rejects(load({ tiling: { tileSize } }), /Unsupported tiling/);
