@@ -4,7 +4,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
-0.7.1 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2. 0.7.0 is deprecated because of bugs; use 0.7.1. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).
+0.7.1 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2. 0.7.1 supersedes 0.7.0, which is deprecated. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).
 
 ### Added
 
