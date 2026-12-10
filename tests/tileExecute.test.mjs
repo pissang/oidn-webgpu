@@ -290,11 +290,26 @@ function createLayeredCandidate(settings = {}) {
     },
     async retireLayered() { this.active = undefined; },
     admits: true,
-    async activateLayered({workspace}) {
+    allocations: 0,
+    allocate(width, height) {
+      this.allocations++;
+      return {
+        width, height,
+        output: layeredOutput,
+        plan: { jobs, inputPixelCount: width * height },
+        nextBatch: () => ({ end: jobs.length }),
+        submit() {},
+        observeBatch() {},
+        dispose: () => this.disposed++
+      };
+    },
+    async activateLayered({ workspace, bands }) {
       if (!this.admits) {
-        workspace.dispose();
+        workspace?.dispose();
         return undefined;
       }
+      // Compiled bands without a workspace allocate at activation.
+      workspace ??= this.allocate(bands[0].width, bands[0].height);
       // Like the executor, activation releases the previous workspace.
       if (this.active && this.active !== workspace) this.active.dispose();
       this.active = workspace;
@@ -307,17 +322,9 @@ function createLayeredCandidate(settings = {}) {
     async getLastExecutionProfile() { return { layers: [] }; },
     prepareLayered(width, height) {
       attempts.push([width, height]);
-      const workspace = {
-        width, height,
-        output: layeredOutput,
-        plan: { jobs, inputPixelCount: width * height },
-        nextBatch: () => ({ end: jobs.length }),
-        submit() {},
-        observeBatch() {},
-        dispose: () => this.disposed++
-      };
       if (!this.fits) return undefined;
-      return this.compilation ? this.compilation.promise.then(() => ({workspace})) : {workspace};
+      const prepared = () => ({ workspace: this.allocate(width, height), bands: [{ width, height }] });
+      return this.compilation ? this.compilation.promise.then(prepared) : prepared();
     }
   });
   const { unet, color, fallback } = createWarmedGPUTileExecution(async () => new GPUBuffer(), executor, settings);
@@ -733,4 +740,18 @@ test('concurrent preparation of two sizes allocates their strips one at a time',
   assert.equal(peak, 1);
   // Only the latest preparation stays staged; the first was released.
   assert.equal(executor.disposed, 1);
+});
+
+test('a run that takes rectangular tiles releases staged strip buffers and keeps their bands', async () => {
+  const { unet, color, executor, attempts, frame } = createLayeredCandidate();
+  await unet.prepareForImage(color.width, color.height);
+  assert.equal(executor.allocations, 1);
+  // A texture input of the prepared size takes rectangular tiles.
+  const texture = { data: new GPUTexture(), width: color.width, height: color.height };
+  assert.equal(await frame({ color: texture }), false);
+  assert.equal(executor.disposed, 1);
+  // The next buffer input of that size allocates the staged bands without recompiling.
+  assert.equal(await frame(), true);
+  assert.equal(executor.allocations, 2);
+  assert.deepEqual(attempts, [[color.width, color.height]]);
 });

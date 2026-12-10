@@ -181,6 +181,7 @@ Preparing never releases buffers that a running or completed `denoise` call uses
 - The strip workspace and output of the current image size stay valid. The next `denoise` of the prepared size takes over and releases the previous strips and the previous `output.data`.
 - Prepared strips are allocated ahead only when they and the resident strips together fit the 448 MiB budget. Otherwise `prepareForImage` compiles the shaders, and the next `denoise` of that size allocates the strips after releasing the previous ones.
 - Strip preparations of one denoiser run one at a time, so concurrent `prepareForImage` calls for several sizes stay within the budget. Only the latest prepared size stays staged.
+- A run that takes rectangular tiles, for example with a `GPUTexture` input, releases the buffers of prepared strips. Their compiled shaders stay, and the next strip run of that size allocates them again.
 
 ### Tiling and scheduling
 

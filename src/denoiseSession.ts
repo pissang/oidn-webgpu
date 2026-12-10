@@ -217,7 +217,7 @@ export class DenoiseSession {
     }
     if (!prepared) return undefined;
     if (!isCurrent()) {
-      if ('workspace' in prepared) prepared.workspace.dispose();
+      prepared.workspace?.dispose();
       return undefined;
     }
     this.defaultGPUWorkspace = undefined;
@@ -239,7 +239,7 @@ export class DenoiseSession {
       return undefined;
     }
     if (prepared && !isCurrent()) {
-      if ('workspace' in prepared) prepared.workspace.dispose();
+      prepared.workspace?.dispose();
       return undefined;
     }
     return prepared;
@@ -253,7 +253,19 @@ export class DenoiseSession {
   private _discardStaged() {
     const staged = this._staged;
     this._staged = undefined;
-    if (staged && 'workspace' in staged.prepared) staged.prepared.workspace.dispose();
+    staged?.prepared.workspace?.dispose();
+  }
+
+  /**
+   * Releases the buffers of staged strips when a run takes rectangular
+   * tiles, which allocate their own workspace. The compiled bands stay
+   * staged and allocate when a run of their size activates them.
+   */
+  releaseStagedBuffers() {
+    const staged = this._staged;
+    if (!staged?.prepared.workspace) return;
+    staged.prepared.workspace.dispose();
+    this._staged = { size: staged.size, prepared: { bands: staged.prepared.bands } };
   }
 
   canProfile() {

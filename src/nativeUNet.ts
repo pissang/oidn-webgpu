@@ -70,7 +70,12 @@ interface CompiledLayered {
   pipelines: Map<string, GPUComputePipeline>;
 }
 
-export type PreparedLayered = { workspace: LayeredExecution } | { bands: CompiledLayered[] };
+/**
+ * Compiled strip bands, preferred first. A workspace allocated ahead
+ * belongs to the first band; releasing it leaves the bands to allocate at
+ * activation.
+ */
+export type PreparedLayered = { workspace?: LayeredExecution; bands: readonly CompiledLayered[] };
 
 /** Hooks of the denoise run that owns a CPU execution. */
 export interface CPURunControl {
@@ -330,7 +335,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
           workspace?.dispose();
           return undefined;
         }
-        if (workspace) return { workspace };
+        if (workspace) return { workspace, bands: [compiled] };
       }
       // The preferred band may fit after releasing P1. Compile the fallback
       // bands now as well so activation never has to compile a shader.
@@ -367,14 +372,14 @@ export class NativeUNetExecutor extends NativeUNetCore {
 
   /** @internal Transfers a prepared workspace to the strip path at a frame boundary. */
   async activateLayered(prepared: PreparedLayered, isActive: () => boolean, releaseTileOutput: () => void) {
-    let workspace = 'workspace' in prepared ? prepared.workspace : undefined;
+    let workspace = prepared.workspace;
     try {
       await this._asyncDevice.queue.onSubmittedWorkDone();
       if (!isActive() || this._disposed) return undefined;
       this._destroyLayered();
       this._retainTileShapes([]);
       releaseTileOutput();
-      if ('bands' in prepared) {
+      if (!workspace) {
         for (const compiled of prepared.bands) {
           workspace = await this._allocateLayered(compiled);
           if (workspace || !isActive() || this._disposed) break;

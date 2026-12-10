@@ -134,7 +134,7 @@ try {
           return result instanceof Promise ? result.then((workspace) => {
             preparationMs = performance.now() - start;
             preparations.push({ startedFrame, readyFrame: currentFrame, ms: preparationMs,
-              staged: workspace && 'workspace' in workspace });
+              staged: !!workspace?.workspace });
             return workspace;
           }) : result;
         };

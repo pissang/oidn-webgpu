@@ -195,11 +195,11 @@ test('a strip workspace allocated ahead counts the resident workspace toward the
   await executor.prepare();
   const prepare = (height) => executor.prepareLayered(1920, height, true, 'pu', () => true, [], () => 0);
   const first = await prepare(1080);
-  assert.ok(first && 'workspace' in first);
+  assert.ok(first?.workspace);
   assert.ok(await executor.activateLayered(first, () => true, () => {}));
   // Allocating 1920x1088 next to the resident 1920x1080 workspace would exceed 448 MiB.
   const next = await prepare(1088);
-  assert.ok(next && 'bands' in next, 'allocation waits for activation');
+  assert.ok(next && !next.workspace && next.bands.length, 'allocation waits for activation');
   assert.ok(device.peak <= 448 * mib, `peak ${(device.peak / mib).toFixed(1)} MiB`);
   // Activation releases the resident workspace before it allocates.
   assert.ok(await executor.activateLayered(next, () => true, () => {}));
