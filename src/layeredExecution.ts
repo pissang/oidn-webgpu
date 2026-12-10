@@ -22,7 +22,10 @@ interface JobSpec {
   /** Conversion jobs: the variant that denoises the alpha channel. */
   alpha?: NativePipelineSpec;
   groups: Dispatch;
+  /** u32 uniform words; the conversion jobs end with the f32 HDR input scale. */
   params: number[];
+  /** Conversion jobs: the word of `params` that holds the input scale. */
+  scaleWord?: number;
   node?: NodePipeline;
 }
 
@@ -97,6 +100,7 @@ export class LayeredExecution {
   private readonly _work: { stage: number; work: number }[];
   private _lastBindings?: readonly GPUBuffer[];
   private _lastAlpha = false;
+  private _inputScale = 1;
   private _disposed = false;
 
   static describe(
@@ -132,12 +136,12 @@ export class LayeredExecution {
       const networkWidth = plan.image.inputShape.width;
       if (job.kind === 'pack') {
         specs.push({ job, pipeline: pack, alpha: packAlpha, groups: groups2D(networkWidth, end - start),
-          params: [width, height, networkWidth, end - start, 0, start] });
+          params: [width, height, networkWidth, end - start, 0, start, 0], scaleWord: 6 });
         continue;
       }
       if (job.kind === 'output') {
         specs.push({ job, pipeline: output, alpha: outputAlpha, groups: groups2D(width, end - start),
-          params: [width, networkWidth, start, end - start, job.inputs[0].origin] });
+          params: [width, networkWidth, start, end - start, job.inputs[0].origin, 0], scaleWord: 5 });
         continue;
       }
       const { node, outputShape } = job.node!;
@@ -189,10 +193,16 @@ export class LayeredExecution {
     let params: GPUBuffer | undefined;
     try {
       this._params = params = _resources.track('gpu-buffer', _device.createBuffer({
-        label: 'oidn/rows/params', size: stride * jobs.length, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true
+        label: 'oidn/rows/params', size: stride * jobs.length,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, mappedAtCreation: true
       }));
-      const data = new Uint32Array(params.getMappedRange());
-      for (const [index, job] of jobs.entries()) data.set(job.params, index * stride / 4);
+      const mapped = params.getMappedRange();
+      const data = new Uint32Array(mapped);
+      const floats = new Float32Array(mapped);
+      for (const [index, job] of jobs.entries()) {
+        data.set(job.params, index * stride / 4);
+        if (job.scaleWord !== undefined) floats[index * stride / 4 + job.scaleWord] = this._inputScale;
+      }
       params.unmap();
 
       this._jobs = jobs.map((spec, index) => {
@@ -227,6 +237,17 @@ export class LayeredExecution {
 
   createProfile() {
     return new LayeredProfile(this._device, this._resources, this.plan.jobs);
+  }
+
+  /** HDR color scale of the conversion jobs; 1 for LDR. */
+  setInputScale(scale: number) {
+    if (scale === this._inputScale) return;
+    this._inputScale = scale;
+    const stride = LayeredExecution.uniformStride(this._device.limits);
+    const value = new Float32Array([scale]);
+    for (const [index, { spec }] of this._jobs.entries()) {
+      if (spec.scaleWord !== undefined) this._device.queue.writeBuffer(this._params, index * stride + spec.scaleWord * 4, value);
+    }
   }
 
   nextBatch(first: number, targetMs: number) {

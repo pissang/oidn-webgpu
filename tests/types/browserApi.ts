@@ -8,13 +8,15 @@ import {
   loadDenoiser,
   NativeUNetExecutor as DeprecatedExecutor,
   UNet,
+  type DenoiseExecutionInfo,
   type DenoiseResult,
+  type DenoiseRoute,
   type DenoiseStats,
   type DenoiserOptions,
+  type DenoiserRuntimeInfo,
   type EngineSetting,
   type NativeUNetExecutionProfile,
-  type Quality,
-  type Tiling,
+  type Priority,
   type UNetEngineSetting,
   type UNetExecutionStats,
   type UNetOptions,
@@ -63,7 +65,6 @@ const deprecatedExecutor: DeprecatedExecutor = new DeprecatedExecutor(device, mo
 const options: DenoiserOptions = {
   device,
   hdr: true,
-  tiling: 'auto',
   targetSubmitMs: 16,
   experimental: { engine: 'wgsl', kernel: 'auto' }
 };
@@ -71,7 +72,7 @@ const unet: Promise<Denoiser> = loadDenoiser('weights.tza', options);
 void loadDenoiser(new URL('https://example.test/weights.tza'));
 void loadDenoiser(tza, { device });
 void loadDenoiser(new Uint8Array(tza));
-const legacy: Promise<UNet> = initUNetFromURL('weights.tza', { device }, { quality: 'fast' });
+const legacy: Promise<UNet> = initUNetFromURL('weights.tza', { device }, { hdr: true });
 const legacyTwo: Promise<Denoiser> = initUNetFromURL('weights.tza', { device, hdr: true });
 const legacyUndefined = initUNetFromBuffer(tza, undefined, { hdr: true });
 const fromLib = initFromLib('weights.tza', { device });
@@ -81,13 +82,14 @@ const asDenoiser: Denoiser = null as unknown as UNet;
 const legacyOptions: UNetOptions = options;
 const engineSetting: EngineSetting = 'wgsl';
 const legacyEngine: UNetEngineSetting = engineSetting;
-// @ts-expect-error Unknown tiling mode.
-void loadDenoiser(tza, { device, tiling: 'whole' });
-void loadDenoiser(tza, { device, tiling: { tileSize: 256 } });
-// @ts-expect-error tileSize is a number of pixels.
-void loadDenoiser(tza, { device, tiling: { tileSize: 'x' } });
-// Deprecated tiling options still type-check.
-void loadDenoiser(tza, { device, maxTileSize: 256, dynamicTile: false });
+// @ts-expect-error tiling was removed in 0.7.1.
+void loadDenoiser(tza, { device, tiling: 'none' });
+// @ts-expect-error quality was removed in 0.7.1.
+void loadDenoiser(tza, { device, quality: 'high' });
+// @ts-expect-error priority is per call.
+void loadDenoiser(tza, { device, priority: 'throughput' });
+// Deprecated 0.6 options still type-check.
+void loadDenoiser(tza, { device, aux: true, maxTileSize: 256, dynamicTile: false, engine: 'wgsl' });
 // @ts-expect-error Unknown experimental engine.
 void loadDenoiser(tza, { experimental: { engine: 'cpu' } });
 // @ts-expect-error Weights are a URL, a string or bytes.
@@ -97,59 +99,76 @@ initUNetFromBuffer(tza, {}, {});
 
 async function denoiseWithFloatGuides() {
   const denoiser = await unet;
-  const quality: Quality = denoiser.getRuntimeInfo().quality;
-  const defaultTiling: Tiling = denoiser.getRuntimeInfo().tiling;
-  const targetSubmitMs: number = denoiser.getRuntimeInfo().targetSubmitMs;
+  const info: DenoiserRuntimeInfo = denoiser.getRuntimeInfo();
+  const targetSubmitMs: number = info.targetSubmitMs;
+  const tileSize: number = info.debug.tileController.currentTileSize;
+  // 0.6 paths stay readable.
+  const legacyTileSize: number = info.dynamicTile.currentTileSize;
+  const legacyKernel = info.kernel?.configured;
   const floatImage = { data: new Float32Array(64 * 64 * 4), width: 64, height: 64 };
   const byteImage = new ImageData(64, 64);
 
-  const cpu = await denoiser.denoise({ color: floatImage, albedo: floatImage, normal: byteImage });
+  const cpu = await denoiser.denoise({ color: floatImage, albedo: floatImage, normal: byteImage }, { inputScale: 2 });
   const floatOutput: Float32Array = cpu.output.data;
   const stats: DenoiseStats = cpu.stats;
-  const legacyStats: UNetExecutionStats = stats;
+  const route: DenoiseRoute = stats.route;
+  const parts: number = stats.parts;
+  const median: number = stats.submitMs.median;
+  // @ts-expect-error The grid is in getRuntimeInfo().lastExecution.
+  void stats.tileColumns;
+  const priority: Priority = 'throughput';
   const ldr = await denoiser.denoise({ color: byteImage }, {
     signal: new AbortController().signal,
-    tiling: 'none',
+    priority,
     scheduling: 'animation-frame',
-    progress(outputImage, tileData, tile, index, count) {
+    progress({ output: outputImage, region, data, index, count }) {
       const image: ImageData = outputImage;
-      void [image, tileData, tile.x, index, count];
+      const pixels: ImageData | undefined = data;
+      void [image, pixels, region.x, region.width, index, count];
     }
   });
   const imageOutput: ImageData = ldr.output;
   const gpu: DenoiseResult<{ data: GPUBuffer; width: number; height: number }> =
-    await denoiser.denoise({ color: { data: color, width: 64, height: 64 } }, { profile: true, denoiseAlpha: true });
+    await denoiser.denoise({ color: { data: color, width: 64, height: 64 } }, {
+      profile: true, denoiseAlpha: true,
+      progress({ data }) {
+        const none: undefined = data;
+        void none;
+      }
+    });
   const gpuOutput: GPUBuffer = gpu.output.data;
   const profile: NativeUNetExecutionProfile | undefined = gpu.profile;
   // @ts-expect-error GPU output is a buffer, not CPU pixels.
   const notPixels: Float32Array = gpu.output.data;
-  // @ts-expect-error Unknown tiling mode.
-  void denoiser.denoise({ color: byteImage }, { tiling: 'whole' });
-  await denoiser.denoise({ color: byteImage }, { tiling: { tileSize: 384 } });
-  void denoiser.prepareForImage(64, 64, { tiling: { tileSize: 384 } });
-  // @ts-expect-error tileSize is required in the object form.
-  void denoiser.denoise({ color: byteImage }, { tiling: {} });
-  // @ts-expect-error tileSize is a number of pixels.
-  void denoiser.denoise({ color: byteImage }, { tiling: { tileSize: 'x' } });
-  const fixedDefault: Tiling = { tileSize: 512 };
-  void fixedDefault;
+  // @ts-expect-error Unknown priority.
+  void denoiser.denoise({ color: byteImage }, { priority: 'fast' });
+  // @ts-expect-error tiling was removed in 0.7.1.
+  void denoiser.denoise({ color: byteImage }, { tiling: 'none' });
+  // @ts-expect-error tileOverlap is only accepted by the deprecated tileExecute.
+  void denoiser.denoise({ color: byteImage }, { tileOverlap: 16 });
+  void denoiser.prepareForImage(64, 64, { priority: 'throughput' });
+  void denoiser.prepareForImage(64, 64, { wholeImage: true, tileOverlap: 16 });
   // @ts-expect-error denoise takes an AbortSignal, not a callback.
   void denoiser.denoise({ color: byteImage }, { signal: () => {} });
   // @ts-expect-error wholeImage is only accepted by the deprecated tileExecute.
   void denoiser.denoise({ color: byteImage }, { wholeImage: true });
 
-  // Deprecated callback API.
+  // Deprecated callback API keeps its 0.6 contract.
   denoiser.tileExecute({ color: floatImage, albedo: floatImage, normal: byteImage, done() {} });
   denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: floatImage, done() {} });
-  const tiling: Tiling = 'none';
-  denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: byteImage, tiling, done() {} });
-  denoiser.tileExecute({ color: byteImage, wholeImage: true, done(image: ImageData) { void image; } });
-  void denoiser.prepareForImage(64, 64, { tiling: 'tiles' });
-  const ran: 'none' | 'tiles' | 'strips' | undefined = denoiser.getRuntimeInfo().lastExecution?.tiling;
-  // @ts-expect-error Unknown tiling mode.
-  denoiser.tileExecute({ color: byteImage, albedo: byteImage, normal: byteImage, tiling: 'whole', done() {} });
-  void [ran, legacyStats, floatOutput, stats, imageOutput, gpuOutput, profile, notPixels, defaultTiling, targetSubmitMs];
-  return quality;
+  denoiser.tileExecute({
+    color: byteImage, wholeImage: true, tileOverlap: 16, scheduling: 'event-loop',
+    progress(output, tileData, tile, index, count) {
+      const image: ImageData = output;
+      void [image, tileData, tile.x, tile.width, index, count];
+    },
+    done(image: ImageData) { void image; }
+  });
+  const last: DenoiseExecutionInfo | undefined = info.lastExecution;
+  const legacyStats: UNetExecutionStats | undefined = last;
+  const legacyFields = [legacyStats?.tileCount, legacyStats?.tileColumns, legacyStats?.tileOverlap, legacyStats?.tileTimeMs.max];
+  void [legacyFields, floatOutput, stats, route, parts, median, imageOutput, gpuOutput, profile, notPixels,
+    targetSubmitMs, tileSize, legacyTileSize, legacyKernel];
 }
 
 // @ts-expect-error The executor needs a WebGPU device.

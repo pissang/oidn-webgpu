@@ -222,6 +222,7 @@ export class TileProcessor {
       const encoder = nativeExecutor ? device.createCommandEncoder({ label: 'oidn/tile' }) : undefined;
       const { color, albedo, normal } = inputData;
       dataProcessGPU.setImageSize(width, height);
+      dataProcessGPU.setInputScale(isHDR ? inputScale : 1);
       dataProcessGPU.setInputTile(srcTile);
       if (copyInput) {
         // Initialize the areas that later tiles will replace.

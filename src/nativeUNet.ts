@@ -17,7 +17,6 @@ import {
   type OIDNGPUQuerySet
 } from './gpuTypes.js';
 import type { ValidatedUNetModel } from './modelSpec.js';
-import type { Quality } from './quality.js';
 import {
   createInputPackShader,
   NativeUNetCore,
@@ -98,14 +97,10 @@ export class NativeUNetExecutor extends NativeUNetCore {
   /** The latest CPU run; an aborted run can leave its readback map in flight. */
   private _cpuRun?: Promise<void>;
 
-  /**
-   * @param options `quality` is accepted for parity with the native tiers;
-   * every tier currently uses the `high` kernels.
-   */
   constructor(
     device: GPUDevice,
     model: ValidatedUNetModel,
-    options?: NativeUNetOptions & { quality?: Quality }
+    options?: NativeUNetOptions
   ) {
     super(asOIDNDevice(device), model, options, true);
   }

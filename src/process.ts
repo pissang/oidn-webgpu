@@ -58,7 +58,7 @@ export function createLayeredOutputShader(isHDR: boolean, transfer: HDRTransfer,
 ${hdrInverseWGSL(transfer)}
 ${sanitizeWGSL}
 struct Params {
-  width: u32, networkWidth: u32, firstRow: u32, rows: u32, sourceRow: u32,
+  width: u32, networkWidth: u32, firstRow: u32, rows: u32, sourceRow: u32, inputScale: f32,
 }
 @group(0) @binding(0) var<storage, read> in_color: array<vec4f>;
 @group(0) @binding(1) var<storage, read> in_raw: array<vec4f>;
@@ -73,7 +73,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let outIdx = row * params.width + gid.x;
   let col = in_color[inIdx];
   let raw = in_raw[outIdx];
-  let inputScale = 1.0;
+  let inputScale = params.inputScale;
   ${colorOutputCode(isHDR, denoiseAlpha)}
 }
 `;
@@ -98,6 +98,7 @@ struct Params {
   imageSize: vec2i,
   tileSize: vec2i,
   tileOffset: vec2i,
+  inputScale: f32,
 }
 ${names.map((name, binding) =>
   `@group(0) @binding(${binding}) var<storage, read> in_${name}: array<vec4f>;`
@@ -117,7 +118,7 @@ return;
   }
   let inIdx = position.y * params.imageSize.x + position.x;
   let col = in_color[inIdx];
-  ${colorInputCode(isHDR, denoiseAlpha, '1.0')}
+  ${colorInputCode(isHDR, denoiseAlpha, 'params.inputScale')}
   ${names.slice(1).map((name) => `let ${name} = sanitize(in_${name}[inIdx].rgb, 0.0, 1.0);`).join('\n  ')}
   ${Array.from({ length: blocks }, (_, block) => {
 const lanes = [0, 1, 2, 3].map((lane) => channels[block * 4 + lane] ?? '0.0');
@@ -126,6 +127,9 @@ return `outData[outIdx + ${block}] = ${type}(vec4f(${lanes.join(', ')}));`;
 }`;
 }
 
+/** Size of the packed input shader's `Params`: three vec2i and an f32, padded to 8 bytes. */
+const PACKED_INPUT_PARAMS_BYTES = 32;
+
 export class GPUDataProcess {
   private _inputPassAux;
   private _inputPassColor;
@@ -133,6 +137,7 @@ export class GPUDataProcess {
   private _copyPass;
   private _packedInputPipelines = new Map<string, GPUComputePipeline>();
   private _packedInputUniform?: GPUBuffer;
+  private _inputScale = 1;
 
   private _isInputTexture?: boolean;
   private _denoiseAlpha?: boolean;
@@ -331,6 +336,16 @@ ${colorOutputCode(isHDR, denoiseAlpha)}
     });
   }
 
+  /** HDR color scale applied before the transfer function and undone on output. */
+  setInputScale(scale: number) {
+    if (scale === this._inputScale) return;
+    this._inputScale = scale;
+    const data = new Float32Array([scale]);
+    this._inputPassAux.setUniform('inputScale', data);
+    this._inputPassColor.setUniform('inputScale', data);
+    this._outputPass.setUniform('inputScale', data);
+  }
+
   setImageSize(w: number, h: number) {
     this._outputPass.setUniform('imageSize', new Int32Array([w, h]));
     this._outputPass.setSize(w, h);
@@ -441,12 +456,13 @@ ${colorOutputCode(isHDR, denoiseAlpha)}
     }
     const params = this._packedInputUniform ??= device.createBuffer({
       label: 'oidn/forward-packed/params',
-      size: 6 * 4,
+      size: PACKED_INPUT_PARAMS_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
-    device.queue.writeBuffer(params, 0, new Int32Array([
-      imageWidth, imageHeight, tile.width, tile.height, tile.x, tile.y
-    ]));
+    const data = new ArrayBuffer(PACKED_INPUT_PARAMS_BYTES);
+    new Int32Array(data, 0, 6).set([imageWidth, imageHeight, tile.width, tile.height, tile.x, tile.y]);
+    new Float32Array(data, 24, 1)[0] = this._inputScale;
+    device.queue.writeBuffer(params, 0, data);
     const bindings = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [...inputBuffers, packed, params].map((buffer, binding) => ({

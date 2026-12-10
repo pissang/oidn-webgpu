@@ -6,7 +6,7 @@ import type { NativeUNetExecutionProfile, NativeUNetExecutor, PreparedLayered } 
 import type { GPUDataProcess, HDRTransfer } from './process.js';
 import { OIDN_TILE_ALIGNMENT } from './tileScheduler.js';
 import { TileProcessor, type TileExecutor } from './tileProcessor.js';
-import type { DenoiseStats, Tiling } from './UNet.js';
+import type { DenoiseExecutionInfo, Priority } from './UNet.js';
 import type { WebNNUNetExecutor } from './webnnUNet.js';
 import { WORKGROUP_SIZE } from './WGPUComputePass.js';
 
@@ -72,6 +72,7 @@ export class DenoiseSession {
   readonly hdr: boolean;
   readonly hdrTransfer: HDRTransfer;
   readonly tiling: TilingPolicy;
+  readonly defaultPriority: Priority;
   readonly tiles: TileProcessor;
   readonly native?: NativeUNetExecutor;
   readonly webnn?: WebNNUNetExecutor;
@@ -94,7 +95,7 @@ export class DenoiseSession {
   automaticTilePreparation?: Promise<unknown>;
   layeredInUse = false;
 
-  lastExecution?: DenoiseStats;
+  lastExecution?: DenoiseExecutionInfo;
   profileNextImage = false;
   lastImageProfile?: NativeUNetExecutionProfile;
 
@@ -105,15 +106,17 @@ export class DenoiseSession {
     aux: boolean,
     config: DenoiserConfig,
     backend: DenoiserBackend,
-    autoRoutingKernels: boolean | undefined,
-    readonly deviceLoss: DeviceLossMonitor
+    automaticKernels: boolean | undefined,
+    readonly deviceLoss: DeviceLossMonitor,
+    fixedTileSize?: number
   ) {
     this.aux = aux;
     this.hdr = config.hdr;
     this.hdrTransfer = config.hdrTransfer;
     this.native = backend.native;
     this.webnn = backend.webnn;
-    this.tiling = new TilingPolicy(config, autoRoutingKernels);
+    this.defaultPriority = config.defaultPriority;
+    this.tiling = new TilingPolicy(config.targetSubmitMs, automaticKernels, fixedTileSize);
     this.tiles = new TileProcessor(device, aux, config.hdrTransfer, backend.native, backend.webnn);
     this.executeTile = backend.executeTile ?? this.tiles.executeTile;
     this.createTilePlanner = backend.createTilePlanner ?? ((width, height) => new DefaultGPUTilePlanner(width, height));
@@ -124,14 +127,8 @@ export class DenoiseSession {
     return roundUp(this.modelSpec.receptiveField / 2, OIDN_TILE_ALIGNMENT);
   }
 
-  resolveTileOverlap(tileOverlap: number | undefined) {
-    return tileOverlap === undefined
-      ? this.defaultTileOverlap
-      : roundUp(Math.max(0, tileOverlap), OIDN_TILE_ALIGNMENT);
-  }
-
-  resolveTiling(width: number, height: number, tiling?: Tiling, wholeImage?: boolean) {
-    return this.tiling.resolve(tiling, wholeImage, () => this.wholeImageFits(width, height));
+  resolveRoute(width: number, height: number, priority: Priority) {
+    return this.tiling.resolve(priority, () => this.wholeImageFits(width, height));
   }
 
   /** Checks one whole-image tile against the device's buffer and dispatch limits. */

@@ -2,30 +2,41 @@ import Denoiser from './UNet.js';
 import type { DenoiserOptions } from './UNet.js';
 import { initWebGPUBackend } from './backend.js';
 import * as advanced from './advanced.js';
+import { warnDeprecated } from './deprecation.js';
 
 export { Denoiser };
 export type {
+  DenoiseExecutionInfo,
   DenoiseImage,
   DenoiseInputs,
   DenoiseOptions,
   DenoiseOutput,
+  DenoiseProgress,
   DenoiseProgressCallback,
+  DenoiseRegion,
   DenoiseResult,
+  DenoiseRoute,
   DenoiseStats,
+  DenoiserDebugInfo,
   DenoiserOptions,
+  DenoiserRuntimeInfo,
   EngineSetting,
   ExperimentalOptions,
   GPUImageData,
   GPUImageDataOutput,
   HDRImageData,
+  KernelInfo,
+  Priority,
   Scheduling,
-  Tiling,
+  SubmitTimes,
+  TileControllerInfo,
+  TileExecuteParams,
+  TileProgressCallback,
   UNetEngineSetting,
   UNetExecutionStats,
   UNetOptions
 } from './UNet.js';
 export type { Tile } from './process.js';
-export type { Quality } from './quality.js';
 export type { HDRTransfer } from './process.js';
 export type { UNetModelSpec } from './modelSpec.js';
 export type {
@@ -109,6 +120,7 @@ export function initUNetFromBuffer(
   opts: DenoiserOptions | undefined
 ): Promise<Denoiser>;
 export async function initUNetFromBuffer(tzaBuffer: ArrayBuffer, ...args: InitArgs) {
+  warnDeprecated('initUNetFromBuffer');
   return createDenoiser(tzaBuffer, resolveInitArgs(args));
 }
 
@@ -121,6 +133,7 @@ export function initUNetFromURL(
   opts: DenoiserOptions | undefined
 ): Promise<Denoiser>;
 export async function initUNetFromURL(modelPath: string, ...args: InitArgs) {
+  warnDeprecated('initUNetFromURL');
   // Unlike loadDenoiser, this keeps the 0.6 behavior of not checking the HTTP status.
   const res = await fetch(modelPath);
   return createDenoiser(await res.arrayBuffer(), resolveInitArgs(args));
@@ -158,9 +171,9 @@ export const WebNNUNetExecutor = advanced.WebNNUNetExecutor;
 /** @deprecated Import from `oidn-webgpu/advanced`. */
 export type WebNNUNetExecutor = advanced.WebNNUNetExecutor;
 
-/** @deprecated Use `tiling: { tileSize }` for fixed tiles and `targetSubmitMs` for the time target. */
+/** @deprecated Type of the deprecated `dynamicTile` option, which has no effect; `targetSubmitMs` sets the time target. */
 export type DynamicTileOptions = advanced.DynamicTileOptions;
-/** @deprecated Type of the deprecated `dynamicTile` option; use `tiling`. */
+/** @deprecated Type of the deprecated `dynamicTile` option, which has no effect. */
 export type DynamicTileSetting = advanced.DynamicTileSetting;
 /** @deprecated Import from `oidn-webgpu/advanced`. */
 export type PlannedTile = advanced.PlannedTile;
