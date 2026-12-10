@@ -400,7 +400,7 @@ async function benchmarkVariant(browser, origin, options, variant) {
       let unet;
       try {
         if (typeof oidn.loadDenoiser === 'function') {
-          // 0.7.0 fixes the tile edge with `tiling: { tileSize }`; 0.7.1 ignores
+          // 0.7.0 fixes the tile edge with `tiling: { tileSize }`; 0.8 ignores
           // that option and reads the internal fourth constructor argument.
           // Both builds export the same names, so pass both forms.
           const { aux, maxTileSize, dynamicTile, engine, kernel, gemm, subgroupMatrix, ...rest } = runtimeOptions;

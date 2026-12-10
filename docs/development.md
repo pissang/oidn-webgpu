@@ -365,7 +365,7 @@ Windows builds use PowerShell to keep Git Bash's `link.exe` out of the MSVC link
 | --- | --- | --- |
 | `README.md` | Everyone; npm package page | Runtimes, weights table, doc index |
 | `docs/web.md` | Browser API users | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseRun.ts`, `src/tileScheduler.ts`, `package.json` `exports` |
-| `docs/migration-0.7.md` | Browser users upgrading from 0.6 | Deprecated forms in `src/main.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`; `src/deprecation.ts`; `CHANGELOG.md` `[Unreleased]` |
+| `docs/migration-0.8.md` | Browser users upgrading from 0.6 | Deprecated forms in `src/main.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`; `src/deprecation.ts`; `CHANGELOG.md` `[Unreleased]` |
 | `native/README.md` | Rust, C and C++ users; also shipped as the package README | `native/src/denoiser.rs`, `native/src/gpu_capi/`, `native/include/`, `scripts/native-build.mjs` |
 | `native/examples/gpu-integration.md` | C API hosts adapting an existing renderer; shipped with native examples | `native/include/oidn_webgpu_gpu.h`, platform headers and native host examples |
 | `native/examples/gpu-integration.md#windows-cuda-adapter` | CUDA renderer developers | `native/include/oidn_webgpu_cuda.hpp`, `native/cuda/`, `native/examples/cuda_dx12_gpu.cu` |

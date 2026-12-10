@@ -82,9 +82,9 @@ const asDenoiser: Denoiser = null as unknown as UNet;
 const legacyOptions: UNetOptions = options;
 const engineSetting: EngineSetting = 'wgsl';
 const legacyEngine: UNetEngineSetting = engineSetting;
-// @ts-expect-error tiling was removed in 0.7.1.
+// @ts-expect-error tiling is not part of the API.
 void loadDenoiser(tza, { device, tiling: 'none' });
-// @ts-expect-error quality was removed in 0.7.1.
+// @ts-expect-error quality is not part of the API.
 void loadDenoiser(tza, { device, quality: 'high' });
 // @ts-expect-error priority is per call.
 void loadDenoiser(tza, { device, priority: 'throughput' });
@@ -142,7 +142,7 @@ async function denoiseWithFloatGuides() {
   const notPixels: Float32Array = gpu.output.data;
   // @ts-expect-error Unknown priority.
   void denoiser.denoise({ color: byteImage }, { priority: 'fast' });
-  // @ts-expect-error tiling was removed in 0.7.1.
+  // @ts-expect-error tiling is not part of the API.
   void denoiser.denoise({ color: byteImage }, { tiling: 'none' });
   // @ts-expect-error tileOverlap is only accepted by the deprecated tileExecute.
   void denoiser.denoise({ color: byteImage }, { tileOverlap: 16 });

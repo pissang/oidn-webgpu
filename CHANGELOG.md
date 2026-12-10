@@ -4,7 +4,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
-0.7.1 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. It replaces 0.7.0, which was withdrawn from npm; these notes describe the changes from 0.6.2. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).
+0.8.0 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2; 0.7.0 was unpublished from npm. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.8.md).
 
 ### Added
 
@@ -42,10 +42,6 @@ These forms keep working and log a warning. Replacements:
   - The `UNetOptions`, `UNetExecutionStats` and `UNetEngineSetting` types: use `DenoiserOptions`, `DenoiseExecutionInfo` and `EngineSetting`.
   - Low-level exports from `oidn-webgpu` (`parseTZA`, `planTileGrid`, `detectUNetModelSpec`, `validateUNetModel`, `OIDN_UNET_*_SPEC`, `optimizeModelGraph`, `planModelExecution`, `NativeUNetExecutor`, `resolveNativeUNetPrecision`, `selectSubgroupMatrixConfig`, `WebNNUNetExecutor` and their types): import them from `oidn-webgpu/advanced`.
 
-### Removed
-
-- The 0.7.0 options `tiling`, `quality` and `DenoiseOptions.tileOverlap`, and the `Tiling` and `Quality` types. Passed at run time, they log a warning and have no effect, except that `tiling: 'none'` selects `priority: 'throughput'`. They no longer throw for unsupported values.
-
 ### Fixed
 
 - Fixed FP16 and FP32 tiled output artifacts caused by misaligned input tiles in 0.6.2 and earlier releases that used this tiler. CPU HDR input now uses one exposure scale per image so changing the tile grid does not change exposure.
@@ -55,7 +51,7 @@ These forms keep working and log a warning. Replacements:
 
 ### Default tiling performance
 
-Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.x with default options (FP16, `'responsive'` routing) after the layout settles. The 0.7 column was measured on the 0.7.0 build, whose default routing 0.7.1 keeps. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
+Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.8.0 with default options (FP16, `'responsive'` routing) after the layout settles. The 0.8 column was measured on an earlier build that picks the same strip layouts at these sizes. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
 
 | Resolution | Small | Standard | Large |
 | --- | ---: | ---: | ---: |

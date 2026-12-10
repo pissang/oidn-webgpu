@@ -1,12 +1,9 @@
-# Migrate from 0.6 to 0.7
+# Migrate from 0.6 to 0.8
 
-0.7 replaces the callback API of `oidn-webgpu` with `loadDenoiser` and a promise-based `denoise`. Every 0.6 form still runs in 0.7.x without throwing, so you can upgrade first and migrate call sites one at a time. Each deprecated form logs one `console.warn` per page that names its replacement. The full API is in the [browser guide](web.md); the release notes are in [CHANGELOG.md](../CHANGELOG.md).
-
-0.7.0 was withdrawn from npm; install 0.7.1 or later. Options that only 0.7.0 had (`tiling`, `quality`, `DenoiseOptions.tileOverlap`) were removed; see [Options from 0.7.0](#options-from-070).
+0.8 replaces the callback API of `oidn-webgpu` with `loadDenoiser` and a promise-based `denoise`. Every 0.6 form still runs in 0.8 without throwing, so you can upgrade first and migrate call sites one at a time. Each deprecated form logs one `console.warn` per page that names its replacement. The full API is in the [browser guide](web.md); the release notes are in [CHANGELOG.md](../CHANGELOG.md).
 
 - [Typical flow: before and after](#typical-flow-before-and-after)
 - [Deprecated forms](#deprecated-forms)
-- [Options from 0.7.0](#options-from-070)
 - [Behavior changes to check](#behavior-changes-to-check)
 
 ## Typical flow: before and after
@@ -36,7 +33,7 @@ const abort = unet.tileExecute({
 // later: abort();
 ```
 
-0.7:
+0.8:
 
 ```ts
 import { loadDenoiser } from 'oidn-webgpu';
@@ -89,20 +86,6 @@ Forms marked **no effect** are accepted, log a warning and change nothing; remov
 | `UNet` class | `Denoiser` | Same class: `instanceof` works with either name. Type-only and import-only, so no warning. |
 | `UNetOptions`, `UNetExecutionStats`, `UNetEngineSetting` types | `DenoiserOptions`, `DenoiseExecutionInfo` (or `DenoiseStats` for `denoise` results), `EngineSetting` | Type aliases; no warning. |
 | `parseTZA`, `planTileGrid`, `detectUNetModelSpec`, `validateUNetModel`, `OIDN_UNET_*_SPEC`, `optimizeModelGraph`, `planModelExecution`, `NativeUNetExecutor`, `resolveNativeUNetPrecision`, `selectSubgroupMatrixConfig`, `WebNNUNetExecutor` and their types from `oidn-webgpu` | The same names from `oidn-webgpu/advanced` | Import-only, so no warning. See [Low-level exports](web.md#low-level-exports). |
-
-## Options from 0.7.0
-
-0.7.0 was published briefly and withdrawn. Its new options were replaced in 0.7.1; passing them at run time never throws.
-
-| 0.7.0 form | 0.7.1 |
-| --- | --- |
-| `tiling: 'none'` (load time or per call) | Maps to `priority: 'throughput'` with a warning. Pass `priority: 'throughput'` to `denoise` instead. |
-| `tiling: 'auto'`, `'tiles'` or `{ tileSize }` | **No effect**, with a warning. Remove it. |
-| `quality` | **No effect**, with a warning. Its three values produced the same output in the browser. |
-| `DenoiseOptions.tileOverlap` | Removed from the type; **no effect**, with a warning. |
-| `progress(output, tileData, tile, index, count)` on `denoise` | `progress({ output, data, region, index, count })` |
-| `stats.tiling`, `stats.tileCount`, `stats.tileTimeMs` and the grid in `stats` | `stats.route` (`'whole' \| 'strips' \| 'tiles'`), `stats.parts`, `stats.submitMs`; the grid is in `getRuntimeInfo().lastExecution` |
-| `getRuntimeInfo().quality`, `.tiling` | Removed |
 
 ## Behavior changes to check
 

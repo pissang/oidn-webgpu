@@ -1,6 +1,6 @@
 # Browser guide
 
-API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](../src/main.ts) (exports, `loadDenoiser`), [`src/UNet.ts`](../src/UNet.ts) (`Denoiser`, `DenoiserOptions`, `denoise`) and [`src/advanced.ts`](../src/advanced.ts) (`oidn-webgpu/advanced`). Upgrading from 0.6: see [Migrate from 0.6 to 0.7](migration-0.7.md).
+API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](../src/main.ts) (exports, `loadDenoiser`), [`src/UNet.ts`](../src/UNet.ts) (`Denoiser`, `DenoiserOptions`, `denoise`) and [`src/advanced.ts`](../src/advanced.ts) (`oidn-webgpu/advanced`). Upgrading from 0.6: see [Migrate from 0.6 to 0.8](migration-0.8.md).
 
 - [Minimal API](#minimal-api)
 - [Requirements](#requirements)
@@ -368,4 +368,4 @@ These APIs follow semver but change more often than the main entry point.
 
 ## Deprecated APIs
 
-`tileExecute`, `initUNetFromURL` / `initUNetFromBuffer`, the `UNet` names, `wholeImage`, an explicit `aux`, top-level experimental options, `profileNextExecution` / `getLastExecutionProfile` and low-level imports from the main entry keep working. `maxTileSize`, `dynamicTile` and `tileOverlap` are accepted and have no effect. Each deprecated option or call logs one `console.warn` per page that names the replacement. Replacements are in [Migrate from 0.6 to 0.7](migration-0.7.md#deprecated-forms).
+`tileExecute`, `initUNetFromURL` / `initUNetFromBuffer`, the `UNet` names, `wholeImage`, an explicit `aux`, top-level experimental options, `profileNextExecution` / `getLastExecutionProfile` and low-level imports from the main entry keep working. `maxTileSize`, `dynamicTile` and `tileOverlap` are accepted and have no effect. Each deprecated option or call logs one `console.warn` per page that names the replacement. Replacements are in [Migrate from 0.6 to 0.8](migration-0.8.md#deprecated-forms).
