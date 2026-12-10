@@ -37,7 +37,7 @@ Everything else is optional tuning, inspection or [low-level](#low-level-exports
   | --- | --- |
   | `shader-f16` | FP16 activations and weights (default when present) |
   | `timestamp-query` | Per-layer GPU profiling |
-  | `subgroups` | Faster kernels for selected layers of OIDN Small and Standard FP16 weights; required for their [row strips](#tiling-and-scheduling) |
+  | `subgroups` | Faster kernels for selected layers of OIDN Small and Standard FP16 weights; required for their [row strips](#sharing-the-gpu) |
   | `chromium-experimental-subgroup-matrix` | Enables `experimental.kernel: 'subgroup-matrix'` together with `subgroups` |
 
 Without a `device`, the library requests a high-performance adapter, every feature above that the adapter supports, and the adapter's buffer and workgroup limits. With your own `device`, request these features and limits when you create it; WebGPU cannot enable them later.
@@ -50,7 +50,7 @@ loadDenoiser(source: string | URL | ArrayBuffer | Uint8Array, options?: Denoiser
 
 - A string or `URL` is fetched; a non-OK HTTP status rejects.
 - The promise resolves after the TZA file is validated and shape-independent shaders are compiled.
-- It rejects for an unsupported `quality` or `tiling` value, an `aux` value that does not match the weights, and weights that fail validation.
+- It rejects for an `aux` value that does not match the weights and for weights that fail validation.
 - Pick the weights file with the [table in the README](../README.md#choose-weights).
 
 `DenoiserOptions`:
@@ -60,13 +60,12 @@ loadDenoiser(source: string | URL | ArrayBuffer | Uint8Array, options?: Denoiser
 | `device` | `GPUDevice` | requested by the library | Device to run on; see [Requirements](#requirements). |
 | `hdr` | `boolean` | `false` | Color is linear HDR. Must match the weights; the file does not record it. |
 | `hdrTransfer` | `'pu' \| 'log'` | `'pu'` | `'log'` for RTLightmap weights. Ignored for LDR. |
-| `aux` | `boolean` | from the weights | The model reads albedo and normal: `true` for 9 input channels, `false` for 3. Omit it; a value that does not match the weights throws. |
 | `precision` | `'auto' \| 'fp16' \| 'fp32'` | `'auto'` | `'auto'` uses FP16 when the device has `shader-f16`; `'fp16'` throws without it. See [Precision](#precision). |
-| `quality` | `'high' \| 'balanced' \| 'fast'` | `'high'` | Kept for parity with the native quality tiers. In the browser, `'balanced'` and `'fast'` currently produce the same output as `'high'`. |
-| `tiling` | `Tiling` | `'auto'` | Default spatial partitioning of each `denoise` call; see [Tiling and scheduling](#tiling-and-scheduling). |
-| `targetSubmitMs` | `number` | `16` | GPU time to aim for per submission, in milliseconds, for rectangular tiles and row strips. |
+| `targetSubmitMs` | `number` | `16` | GPU time to aim for per submission of a `'responsive'` call, in milliseconds; see [Sharing the GPU](#sharing-the-gpu). |
 | `modelSpec` | `UNetModelSpec` | detected | Graph for weights that no built-in descriptor matches; see [New or custom OIDN models](#new-or-custom-oidn-models). |
 | `experimental` | `ExperimentalOptions` | `{}` | Not covered by semver; see [Experimental options](#experimental-options). |
+
+Whether the model reads albedo and normal images (`aux`) is inferred from the weights: 9 input channels read them, 3 do not.
 
 ## Input formats
 
@@ -82,12 +81,12 @@ Value contract:
 
 - CPU 8-bit values are divided by 255. Float32 albedo and normal values are used directly; each guide can independently be 8-bit or float.
 - Albedo is linear RGB in [0, 1]. Normals use [0, 1] encoding (`n * 0.5 + 0.5`) on CPU and GPU. OIDN and the [native API](../native/README.md#image-contract) take signed [-1, 1] normals instead.
-- GPU LDR color is in [0, 1]. GPU HDR color is used at scale 1: pre-scale the image (for example by exposure) if its values are far from 1. CPU HDR color is scaled by the full image's average log luminance before the HDR transfer, and the scale is undone on output.
+- GPU LDR color is in [0, 1]. HDR color is multiplied by `inputScale` before the HDR transfer, and the output is divided by it. The default is the full image's average log luminance scale for CPU input and 1 for GPU input; pass `inputScale` to `denoise` when GPU values are far from 1 (for example the inverse of the exposure).
 - Inputs are sanitized like OIDN: NaN becomes 0, color is clamped to [0, 1] (LDR) or [0, FLT_MAX] after scaling (HDR), and albedo and normals to [0, 1]. The network output is sanitized the same way before the inverse transfer, so output is never NaN or negative and LDR output is at most 1. Extreme HDR input (for example +inf) can still produce +inf output.
 
 GPU input contract:
 
-- A `GPUBuffer` holds tightly packed `vec4<f32>` pixels (16 bytes per pixel) and needs `GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC`. The library picks one tile, row strips or rectangular tiles at run time, and the multi-tile routes copy the color buffer, so both flags are needed in every case.
+- A `GPUBuffer` holds tightly packed `vec4<f32>` pixels (16 bytes per pixel) and needs `GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC`. The library picks the whole image, row strips or rectangular tiles at run time, and the multi-part routes copy the color buffer, so both flags are needed in every case.
 - A `GPUTexture` is read with `textureLoad` from a float `texture_2d`. Texture inputs never use row strips.
 - Output lifetime: `output.data` stays valid until the next `denoise` of the same denoiser replaces it, or until `dispose()`. Copy it if you need it longer. CPU outputs are new objects that the caller owns.
 
@@ -102,10 +101,10 @@ const { output, stats, profile } = await denoiser.denoise({ color, albedo, norma
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `signal` | `AbortSignal` | none | Cancels the run; see the contract below. |
-| `progress(output, tileData, tile, index, count)` | callback, may return a promise | none | Called after each tile or strip is submitted on the GPU or written on the CPU. `tile` is the output rectangle `{ x, y, width, height }`. `tileData` holds that rectangle for CPU input and is `undefined` for GPU input. |
-| `tiling` | `Tiling` | `DenoiserOptions.tiling` | Spatial partitioning; see [Tiling and scheduling](#tiling-and-scheduling). |
-| `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between GPU submissions; see [Tiling and scheduling](#tiling-and-scheduling). |
-| `tileOverlap` | `number` | half the receptive field, rounded up to 16 | Advanced. Context pixels added on each edge shared with another tile. Applies to rectangular tiles; row strips ignore it. Smaller is faster, with a risk of visible seams. Setting it disables automatic larger tiles. |
+| `priority` | `'responsive' \| 'throughput'` | `'responsive'` | Whether the call yields the GPU between parts; see [Sharing the GPU](#sharing-the-gpu). |
+| `scheduling` | `'event-loop' \| 'animation-frame'` | `'event-loop'` | How JavaScript yields between GPU submissions; see [Sharing the GPU](#sharing-the-gpu). |
+| `progress({ output, region, data, index, count })` | callback, may return a promise | none | Called after each part is submitted on the GPU or written on the CPU. See [Progress](#progress). |
+| `inputScale` | `number` | CPU: average log luminance scale; GPU: `1` | HDR only: multiplies color before the HDR transfer and divides the output by it. Must lie in [2⁻¹²⁶, 2¹²⁶], the f32 range in which WGSL guarantees division accuracy. Ignored for LDR weights. |
 | `denoiseAlpha` | `boolean` | `false` | GPU input only: denoise the alpha channel and pass RGB through. |
 | `profile` | `boolean` | `false` | Return per-layer GPU timings; see [Inspect and profile](#inspect-and-profile). |
 
@@ -114,21 +113,44 @@ The promise resolves to:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `output` | see [Input formats](#input-formats) | Full denoised image: same type as CPU `color`, or `{ data: GPUBuffer, width, height }` for GPU input. |
-| `stats` | `DenoiseStats` | Statistics of this run, the same object as `getRuntimeInfo().lastExecution` after it. `stats.tiling` is `'none'`, `'tiles'` or `'strips'`. |
+| `stats` | `DenoiseStats` | `{ route, parts, durationMs, submitMs }` of this run; see below. |
 | `profile` | `{ totalMs, layers: { id, durationMs }[] }` | Present only with `profile: true` on a device with `timestamp-query` and the WGSL engine. |
+
+`stats` (`DenoiseStats`):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `route` | `'whole' \| 'strips' \| 'tiles'` | The route that ran: the whole image as one tile, row strips, or rectangular tiles. |
+| `parts` | `number` | Number of tiles or strips; 1 for `'whole'`. |
+| `durationMs` | `number` | Wall time from the call to completion, in milliseconds. |
+| `submitMs` | `{ min, median, mean, max }` | Time per submission in milliseconds, from encoding to queue completion. It includes CPU encoding and waits behind earlier queued work, so it can exceed GPU execution time; use `profile: true` for GPU time. |
+
+The grid of the last run is in [`getRuntimeInfo().lastExecution`](#inspect-and-profile).
+
+### Progress
+
+`progress` receives one object per part:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `output` | same as the resolved `output` | The whole output. Parts not reported yet are zero for CPU input, a new image per call, and hold the input color for GPU input. |
+| `region` | `{ x, y, width, height }` | Output rectangle this part wrote, in pixels. |
+| `data` | CPU: same type as `color`; GPU: `undefined` | The pixels of `region`. |
+| `index` | `number` | Zero-based index of the part. |
+| `count` | `number` | Number of parts of the call. |
 
 Contract:
 
 - Errors: `denoise` never throws synchronously; every failure rejects the promise.
-  - Input validation errors (missing or unexpected `albedo`/`normal`, CPU color and guides of different sizes, an unsupported `tiling`) reject before any GPU work.
+  - Input validation errors (missing or unexpected `albedo`/`normal`, CPU color and guides of different sizes, an unsupported `priority`, an `inputScale` outside [2⁻¹²⁶, 2¹²⁶]) reject before any GPU work.
   - GPU errors, device loss and exceptions thrown by `progress` reject.
   - WebGPU validation and out-of-memory errors raised while the run encodes and submits its work (for example, an input buffer without `STORAGE` usage) reject with the `GPUError` when the run completes.
 - Abort:
   - Aborting `signal` rejects with a `DOMException` named `AbortError`, whatever reason was passed to `abort()`.
   - An already-aborted signal rejects without submitting work.
   - After an abort, `progress` is not called again. A tile that was already submitted may still finish on the GPU.
-- Concurrency: at most one denoising tile is in flight on the GPU. To restart with new input, abort the previous run first.
-- Chaining GPU work: for a display or upscaling pass on the same GPU queue, submit the pass from `progress`. The final tile is submitted when `index === count - 1`.
+- Concurrency: at most one denoising part is in flight on the GPU. To restart with new input, abort the previous run first.
+- Chaining GPU work: for a display or upscaling pass on the same GPU queue, submit the pass from `progress`. The final part is submitted when `index === count - 1`.
 
 Canonical run with cancellation:
 
@@ -205,52 +227,58 @@ const lightmap = await loadDenoiser('/weights/rtlightmap_hdr.tza', {
 ### Warm up
 
 ```ts
-prepareForImage(width: number, height: number, options?: { tiling?: Tiling; tileOverlap?: number }): Promise<void>
+prepareForImage(width: number, height: number, options?: { priority?: 'responsive' | 'throughput' }): Promise<void>
 ```
 
 Shape-specific pipelines and buffers are created the first time an image size is seen, so the first frame of a new size is slower: with default options, row-strip shader compilation took about 140–170 ms on an NVIDIA RTX 4060 Laptop GPU. Call `prepareForImage` while a loading state is visible:
 
 ```ts
-await denoiser.prepareForImage(width, height); // the automatic layout
-await denoiser.prepareForImage(width, height, { tiling: 'none' }); // when denoise passes tiling
+await denoiser.prepareForImage(width, height); // 'responsive' calls
+await denoiser.prepareForImage(width, height, { priority: 'throughput' }); // 'throughput' calls
 ```
 
-- Pass the same `tiling` and `tileOverlap` you will pass to `denoise`. Without `tiling` it uses `DenoiserOptions.tiling`.
-- With default options and a multi-tile image, it prepares the row strips that FP16 `GPUBuffer` inputs use.
+- Pass the `priority` you will pass to `denoise`.
+- With `'responsive'` and a multi-tile image, it prepares the row strips that FP16 `GPUBuffer` inputs use.
 - It never invalidates the buffers or `output.data` of a running or completed `denoise` call. The next `denoise` of the prepared size takes over the prepared resources.
 - Calls are safe to overlap; only the most recently prepared size stays allocated ahead.
 - Automatic larger rectangular tiles may still allocate buffers later.
 
-### Tiling and scheduling
+### Sharing the GPU
 
-`tiling` selects the spatial partitioning, as a `DenoiserOptions` default or per `denoise` and `prepareForImage` call (the per-call value wins):
+Three settings decide how a call shares the GPU with your renderer:
 
-| `tiling` | Behavior | `stats.tiling` |
+| Setting | Where | Default | Decides |
+| --- | --- | --- | --- |
+| `priority` | `denoise`, `prepareForImage` | `'responsive'` | Whether to yield the GPU between parts. |
+| `targetSubmitMs` | `DenoiserOptions` | `16` | How long each submission of a `'responsive'` call takes, in milliseconds of GPU time. |
+| `scheduling` | `denoise` | `'event-loop'` | How JavaScript waits between submissions. |
+
+`priority`:
+
+| Value | Behavior | `stats.route` |
 | --- | --- | --- |
-| `'auto'` (default) | The library picks one tile, row strips or rectangular tiles; see below. | `'none'`, `'strips'` or `'tiles'` |
-| `'none'` | One tile for the whole image when it fits the device's buffer and dispatch limits; otherwise falls back to `'auto'`. Slightly faster than strips but submits the whole network at once. | `'none'`, or what `'auto'` ran |
-| `'tiles'` | Rectangular tiles whose output edge adapts between 256 and 512 pixels toward `targetSubmitMs`. No row strips. | `'tiles'` or `'none'` |
-| `{ tileSize: number }` | Fixed rectangular tiles with this output edge, aligned down to a multiple of 16 (minimum 16). `tileSize` must be a positive integer. Deterministic: no strips, no adaptation. | `'tiles'` or `'none'` |
+| `'responsive'` | Splits the image into parts of about `targetSubmitMs` each and yields between submissions; see below. | `'whole'`, `'strips'` or `'tiles'` |
+| `'throughput'` | Submits the whole image at once when it fits the device's buffer and dispatch limits, which can occupy the GPU for the whole call; otherwise behaves like `'responsive'`. Slightly faster than strips. | `'whole'`, or what `'responsive'` ran |
 
-An unsupported value makes `loadDenoiser` and `denoise` reject.
+What `'responsive'` runs:
 
-What `'auto'` runs:
-
-- **One tile** when the image fits one initial tile.
-- **Row strips** for a multi-tile image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. Budget separately for your own input buffers.
-- **Rectangular tiles** otherwise, including for `GPUTexture` and CPU input and for profiled runs. They aim for `targetSubmitMs` per tile and, after the first frames, may grow to larger tiles of up to 256 MiB of library buffers. A `tileOverlap` or the deprecated `maxTileSize` and `dynamicTile: false` keep them at the adaptive or fixed size instead.
+- **The whole image** when it fits one initial tile (432 px).
+- **Row strips** for a larger image when all of these hold: built-in weights, FP16, `GPUBuffer` inputs, default [experimental options](#experimental-options), `subgroups` on the device for Small and Standard weights, and a strip layout that fits the device limits and the library's fixed 448 MiB buffer budget. Strips run from the first frame and recompute almost no overlap. When the strips of the full width exceed the budget or a device limit, the image is split into up to four columns, each run as strips through its own window, which recompute only a 96–112 px context at each seam. Several strips can share one submission of about `targetSubmitMs`. Budget separately for your own input buffers.
+- **Rectangular tiles** otherwise, including for `GPUTexture` and CPU input and for profiled runs. Their edge adapts between 256 and 512 pixels toward `targetSubmitMs`, and after the first frames they may grow to larger tiles of up to 256 MiB of library buffers.
 
 Approximate largest 16:9 sizes that still run as strips:
 
 | Built-in weights | Default WebGPU limits | Sufficient device limits |
 | --- | ---: | ---: |
-| Standard (`rt_hdr`, `rt_ldr`, `rt_hdr_alb_nrm`, `rt_ldr_alb_nrm`, `rt_hdr_calb_cnrm`) | 2720 × 1530 | 3296 × 1854 |
-| Small (`rt_hdr_alb_nrm_small`) | 3440 × 1935 | 3840 × 2160 |
-| Large (`rt_hdr_calb_cnrm_large`) | 2208 × 1242 | 2688 × 1512 |
+| Standard (`rt_hdr`, `rt_ldr`, `rt_hdr_alb_nrm`, `rt_ldr_alb_nrm`, `rt_hdr_calb_cnrm`) | 3856 × 2169 | 4944 × 2781 |
+| Small (`rt_hdr_alb_nrm_small`) | 3856 × 2169 | 5472 × 3078 |
+| Large (`rt_hdr_calb_cnrm_large`) | 3856 × 2169 | 4192 × 2358 |
 
-With the default overlap, the default WGSL kernels produce the same output for one tile, strips and rectangular tiles at a given precision. Reducing `tileOverlap` can change the output near tile edges.
+With default limits, the 128 MiB storage binding of the RGBA32F output sets the bound for all weights. 3840 × 2160 runs as strips with every built-in weight under both limit sets.
 
-`scheduling` controls the pause between GPU submissions. Several row strips can share one submission of about `targetSubmitMs`.
+The default WGSL kernels produce the same output for the whole image, strips and rectangular tiles at a given precision, so `priority` changes timing, not output.
+
+`scheduling`:
 
 - `'event-loop'` continues on the next macrotask. It has the lowest latency and completes in background tabs.
 - `'animation-frame'` makes at most one submission per display frame. Use it when an interactive renderer shares the GPU. If no frame arrives within 100 ms, the next submission runs anyway.
@@ -261,23 +289,28 @@ FP16 halves activation and weight storage and is the default where `shader-f16` 
 
 ## Inspect and profile
 
-`denoiser.getRuntimeInfo()` returns the resolved configuration and the last run's statistics:
+`denoiser.getRuntimeInfo()` returns the resolved configuration, the last run and GPU resources:
 
 ```ts
 {
-  configuredEngine: 'auto', gpuEngine: 'wgsl', precision: 'fp16', quality: 'high',
+  configuredEngine: 'auto', gpuEngine: 'wgsl', precision: 'fp16',
   model: 'oidn-unet-large-v1', modelFamily, inputChannels: 9, aux: true, hdr: true, hdrTransfer: 'pu',
-  tiling: 'auto', targetSubmitMs: 16,
-  kernel: { configured, gemm, subgroupMatrix, ... },
-  dynamicTile: { enabled, currentTileSize, minTileSize, maxTileSize, targetTileTimeMs },
-  lastExecution: { tiling, tileCount, tileColumns, tileRows, durationMs, tileTimeMs: { min, median, mean, max }, ... },
-  resources: { ... }, activeExecutionCount: 0
+  targetSubmitMs: 16,
+  lastExecution: {
+    route, parts, durationMs, submitMs: { min, median, mean, max },
+    width, height, columns, rows, overlap, inputPixelCount, inputShapeCount
+  },
+  resources: { ... }, activeExecutionCount: 0,
+  debug: {
+    kernel: { configured, gemm, subgroupMatrix, ... },
+    tileController: { enabled, currentTileSize, minTileSize, maxTileSize, targetTileTimeMs }
+  }
 }
 ```
 
-- `tiling` is the `DenoiserOptions` default and may be a `{ tileSize }` object.
-- `lastExecution` is the `stats` of the last run. For strips, `tileRows` counts strips.
-- `dynamicTile` reports the rectangular-tile controller, including the deprecated `maxTileSize` and `dynamicTile` options.
+- `lastExecution` extends the `stats` of the last completed run with its grid. For tiles, `columns` × `rows` is the grid. For strips, `columns` counts column windows (usually 1), `rows` counts strips per column and `overlap` is the column seam context, 0 for one column. For `'whole'` and `'tiles'`, `overlap` is the model's tile overlap, even with one tile. The 0.6 names `tileColumns`, `tileRows` and `tileOverlap` remain as deprecated aliases.
+- `debug` holds diagnostics that may change in any release: the kernel configuration, the WebNN support report (`debug.webnn`) and the rectangular tile controller.
+- Fields that 0.6 exposed stay readable and are deprecated: `kernel`, `webnn` and `dynamicTile` mirror `debug.kernel`, `debug.webnn` and `debug.tileController`, and `lastExecution.tileCount` and `lastExecution.tileTimeMs` mirror `parts` and `submitMs`.
 
 Per-layer GPU timings need `timestamp-query` on the device and the WGSL engine:
 
@@ -335,4 +368,4 @@ These APIs follow semver but change more often than the main entry point.
 
 ## Deprecated APIs
 
-`tileExecute`, `initUNetFromURL` / `initUNetFromBuffer`, the `UNet` names, `wholeImage`, `maxTileSize`, `dynamicTile`, top-level experimental options, `profileNextExecution` / `getLastExecutionProfile` and low-level imports from the main entry keep working in 0.7.x without warnings. Replacements and behavior differences are in [Migrate from 0.6 to 0.7](migration-0.7.md#deprecated-forms).
+`tileExecute`, `initUNetFromURL` / `initUNetFromBuffer`, the `UNet` names, `wholeImage`, an explicit `aux`, top-level experimental options, `profileNextExecution` / `getLastExecutionProfile` and low-level imports from the main entry keep working. `maxTileSize`, `dynamicTile` and `tileOverlap` are accepted and have no effect. Each deprecated option or call logs one `console.warn` per page that names the replacement. Replacements are in [Migrate from 0.6 to 0.7](migration-0.7.md#deprecated-forms).

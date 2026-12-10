@@ -209,6 +209,41 @@ export function planTileGrid(
   };
 }
 
+/** Per-side context of a tile seam: half the receptive field, aligned. */
+export function tileOverlap(receptiveField: number) {
+  return alignUp(receptiveField / 2, OIDN_TILE_ALIGNMENT);
+}
+
+/** One vertical slice of the image, denoised through an input window of the shared width. */
+export interface ColumnWindow {
+  /** First input column of the window, aligned like a tile origin. */
+  inputX: number;
+  outputX: number;
+  outputWidth: number;
+}
+
+/**
+ * Splits the width into `columns` slices whose input windows share one width
+ * and carry `overlap` context at each seam. Windows follow the tile alignment
+ * rules, so each output column matches the whole-image result.
+ */
+export function planColumnWindows(width: number, columns: number, overlap: number) {
+  const alignedOverlap = alignUp(overlap, OIDN_TILE_ALIGNMENT);
+  const desired = Array.from({ length: columns }, (_, column) => {
+    const output = partitionRange(width, columns, column);
+    const start = column === 0 ? output.start : Math.max(0, output.start - alignedOverlap);
+    const end = column === columns - 1 ? output.end : Math.min(width, output.end + alignedOverlap);
+    return { output, input: alignRangeWithinImage(start, end, width) };
+  });
+  const inputWidth = Math.max(...desired.map(({ input }) => input.end - input.start));
+  const windows: ColumnWindow[] = desired.map(({ output, input }) => ({
+    inputX: alignRangeWithinImage(input.start, input.end, width, inputWidth).start,
+    outputX: output.start,
+    outputWidth: output.end - output.start
+  }));
+  return { inputWidth, overlap: columns > 1 ? alignedOverlap : 0, windows };
+}
+
 function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
 }

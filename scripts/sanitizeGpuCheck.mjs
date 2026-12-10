@@ -93,12 +93,7 @@ try {
       readback.destroy();
       return data;
     };
-    const run = (unet, inputs) => new Promise((resolve, reject) => unet.tileExecute({
-      ...inputs,
-      wholeImage: true,
-      done: resolve,
-      error: reject
-    }));
+    const run = async (unet, inputs) => (await unet.denoise(inputs, { priority: 'throughput' })).output;
     const compare = (name, a, b) => {
       let mismatches = 0;
       let invalid = 0;
@@ -111,7 +106,7 @@ try {
 
     const results = [];
     for (const precision of ['fp32', ...(device.features.has('shader-f16') ? ['fp16'] : [])]) {
-      const unet = await oidn.initUNetFromBuffer(weights, { device }, { hdr: true, aux: true, precision, dynamicTile: false });
+      const unet = await oidn.loadDenoiser(weights, { device, hdr: true, precision });
       const gpu = async (set) => download((await run(unet, {
         color: { data: upload(color[set]), width, height },
         albedo: { data: upload(albedo[set]), width, height },

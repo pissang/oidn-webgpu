@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 
 import { createDenoiserWithBackend } from '../lib/UNet.js';
+import { setDeprecationSink } from '../lib/deprecation.js';
 import { OIDN_UNET_LARGE_SPEC, OIDN_UNET_SMALL_SPEC } from '../lib/modelSpec.js';
 import { parseTZA } from '../lib/tza.js';
 
@@ -90,7 +91,8 @@ export function fakeNativeExecutor(fields = {}) {
 /**
  * A Denoiser on the plain 3-channel weights. `executeTile` replaces per-tile
  * conversion and execution; `native` and `createTilePlanner` replace the
- * WGSL executor and the adaptive GPU tile planner.
+ * WGSL executor and the adaptive GPU tile planner. `tileSize` forces fixed
+ * rectangular tiles through the internal seam.
  */
 export function createDenoiser({
   device = fakeDevice(),
@@ -98,24 +100,32 @@ export function createDenoiser({
   executeTile,
   native = fakeNativeExecutor(),
   createTilePlanner,
-  options = {}
+  options = {},
+  tileSize
 } = {}) {
   return createDenoiserWithBackend(
     () => ({ native, executeTile, createTilePlanner }),
     weightTensors(weights),
     device,
-    options
+    options,
+    tileSize === undefined ? {} : { tileSize }
   );
 }
 
-/** Options of the 16 px fixed-tile denoiser most scheduling tests use. */
+/** Model options of the 16 px fixed-tile denoiser most scheduling tests use; pass `tileSize: 16` too. */
 export function smallTileOptions(receptiveField = 0) {
-  return {
-    modelSpec: { ...OIDN_UNET_SMALL_SPEC, receptiveField },
-    maxTileSize: 16,
-    dynamicTile: false
-  };
+  return { modelSpec: { ...OIDN_UNET_SMALL_SPEC, receptiveField } };
 }
+
+/** Captures deprecation warnings until `restore` is called. */
+export function captureDeprecations() {
+  const warnings = [];
+  setDeprecationSink((message) => warnings.push(message));
+  return { warnings, restore: () => setDeprecationSink(() => {}) };
+}
+
+// Tests exercise deprecated forms on purpose; keep the console quiet.
+setDeprecationSink(() => {});
 
 /** Runs the deprecated callback API and reports how it settled. */
 export function run(denoiser, overrides = {}) {

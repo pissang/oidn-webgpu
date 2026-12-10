@@ -1,8 +1,16 @@
 import type { ExecutableModelNode, ModelExecutionPlan, ModelValueShape, PlannedModelNode } from './graphOptimizer.js';
+import type { ColumnWindow } from './tileScheduler.js';
 
 export const LAYERED_BANDS = [256, 128, 64, 32, 16, 8, 4, 1] as const;
 export const LAYERED_BUDGET = 448 * 1024 * 1024;
 export const LAYERED_PARAM_ALLOWANCE = 256 * 1024;
+/** Most vertical slices a strip layout splits an image into to fit the budget. */
+export const LAYERED_MAX_COLUMNS = 4;
+/**
+ * Shortest band, in input rows, preferred over another column. Shorter bands
+ * multiply dispatches and cost more than the seam context of one more column.
+ */
+export const LAYERED_MIN_PREFERRED_BAND = 64;
 
 export interface Rows {
   start: number;
@@ -22,6 +30,8 @@ interface LayeredBuffer {
 
 export interface LayeredJob {
   kind: 'pack' | 'network' | 'output';
+  /** Index into `LayeredPlan.columns`; the columns replay the same jobs in order. */
+  column: number;
   node?: PlannedModelNode;
   stage: number;
   rows: Rows;
@@ -30,7 +40,11 @@ export interface LayeredJob {
 }
 
 export interface LayeredPlan {
+  /** Network plan of one column window. */
   image: ModelExecutionPlan;
+  columns: readonly ColumnWindow[];
+  /** Seam context of each column window; 0 for one column. */
+  overlap: number;
   jobs: LayeredJob[];
   surfaces: Map<string, Surface>;
   arenaBytes: number;
@@ -184,12 +198,18 @@ function place(surfaces: Map<string, Surface>, usages: Map<string, { first: numb
   return Math.max(0, ...[...local.values()].map(({ offset, size }) => offset + size));
 }
 
+/**
+ * Plans strips of one column window. `width` and `height` are the image's;
+ * the columns replay the window's jobs one after another in the same arena.
+ */
 export function planLayeredImage(
   image: ModelExecutionPlan,
   width: number,
   height: number,
   band: number,
-  alignment: number
+  alignment: number,
+  columns: readonly ColumnWindow[] = [{ inputX: 0, outputX: 0, outputWidth: width }],
+  overlap = 0
 ): LayeredPlan | undefined {
   const phases = layerPhases(image);
   if (!phases) return undefined;
@@ -257,7 +277,7 @@ export function planLayeredImage(
 
       if (packsInput) {
         const rows = demand.get(image.spec.input)!;
-        add({ kind: 'pack', stage, rows, inputs: [], output: view(image.spec.input) });
+        add({ kind: 'pack', column: 0, stage, rows, inputs: [], output: view(image.spec.input) });
         inputPixelCount += (rows.end - rows.start) * image.inputShape.width;
       }
 
@@ -267,7 +287,7 @@ export function planLayeredImage(
         const first = rolling ? Math.max(start, produced.get(node.id) ?? 0) : start;
         if (first === end) continue;
         add({
-          kind: 'network', stage, node: layer, rows: { start: first, end },
+          kind: 'network', column: 0, stage, node: layer, rows: { start: first, end },
           inputs: layerInputs(node).map(view), output: view(node.id)
         });
         produced.set(node.id, end);
@@ -275,7 +295,7 @@ export function planLayeredImage(
       if (stage === 4) {
         const { start, end } = demand.get(image.spec.output)!;
         if (start < height) add({
-          kind: 'output', stage, rows: { start, end: Math.min(end, height) },
+          kind: 'output', column: 0, stage, rows: { start, end: Math.min(end, height) },
           inputs: [view(image.spec.output)]
         });
       }
@@ -321,5 +341,9 @@ export function planLayeredImage(
   for (const id of group[4].keys()) surfaces.get(id)!.offset += d;
   const outputBytes = Math.max(80, width * height * 16);
   const largestBinding = Math.max(outputBytes, ...[...surfaces.values()].map(({ size }) => size));
-  return { image, jobs, surfaces, arenaBytes, outputBytes, largestBinding, band, inputPixelCount };
+  return {
+    image, columns, overlap, surfaces, arenaBytes, outputBytes, largestBinding, band,
+    jobs: columns.flatMap((_, column) => jobs.map((job) => ({ ...job, column }))),
+    inputPixelCount: inputPixelCount * columns.length
+  };
 }

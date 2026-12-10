@@ -142,13 +142,13 @@ const stripSizes = (name) => name === 'large'
   : [[1920, 1080], [2560, 1440], [1280, 720], [1000, 562]];
 
 /** Browser executor: whole-image tiles plus every strip band at several sizes. */
-async function browserVariant({ model, precision, quality, subgroups, limits }) {
+async function browserVariant({ model, precision, subgroups, limits }) {
   const features = ['timestamp-query'];
   if (precision === 'fp16') features.push('shader-f16');
   if (subgroups) features.push('subgroups');
   const device = fakeDevice({ features, limits: LIMITS[limits], vendor: 'apple' });
   const validated = loadModel(model);
-  const executor = new NativeUNetExecutor(device, validated, { precision, quality });
+  const executor = new NativeUNetExecutor(device, validated, { precision });
   await executor.prepare();
   for (const [width, height] of [[288, 288], [544, 544], [1024, 576], [1920, 1088]]) {
     executor.prewarm([{ width, height }]);
@@ -188,14 +188,12 @@ function coreVariant({ model, precision, kernel, gemm, subgroupMatrix, features:
 function variants() {
   const list = [];
   for (const model of Object.keys(WEIGHTS)) {
-    for (const quality of ['high', 'fast']) {
-      for (const precision of ['fp16', 'fp32']) {
-        for (const subgroups of [true, false]) {
-          for (const limits of ['max', 'default']) {
-            if (limits === 'default' && (quality !== 'high' || !subgroups)) continue;
-            list.push([`browser/${model}/${quality}/${precision}/${subgroups ? 'subgroups' : 'no-subgroups'}/${limits}`,
-              () => browserVariant({ model, precision, quality, subgroups, limits })]);
-          }
+    for (const precision of ['fp16', 'fp32']) {
+      for (const subgroups of [true, false]) {
+        for (const limits of ['max', 'default']) {
+          if (limits === 'default' && !subgroups) continue;
+          list.push([`browser/${model}/${precision}/${subgroups ? 'subgroups' : 'no-subgroups'}/${limits}`,
+            () => browserVariant({ model, precision, subgroups, limits })]);
         }
       }
     }

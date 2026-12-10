@@ -1,5 +1,5 @@
 import { HostTensor } from './tza.js';
-import type { Tile, HDRTransfer } from './process.js';
+import { Tile, type HDRTransfer } from './process.js';
 import type { DynamicTileSetting } from './tileScheduler.js';
 import { OIDN_TILE_ALIGNMENT, planTileGrid } from './tileScheduler.js';
 import { tileInputShapes } from './defaultGPUTilePlanner.js';
@@ -20,8 +20,14 @@ import {
   type NativeUNetPrecisionSetting
 } from './nativeUNet.js';
 import { WebNNUNetExecutor } from './webnnUNet.js';
-import type { Quality } from './quality.js';
-import { normalizeDenoiserOptions, type DenoiserConfig } from './denoiserConfig.js';
+import {
+  normalizeDenoiserOptions,
+  normalizePriority,
+  normalizeRunOptions,
+  type DenoiserConfig,
+  type PriorityOptions
+} from './denoiserConfig.js';
+import { warnDeprecated } from './deprecation.js';
 import { DenoiseRun, type RunComplete, type RunParams } from './denoiseRun.js';
 import { DenoiseSession, DeviceLossMonitor, type DenoiserBackend } from './denoiseSession.js';
 
@@ -57,51 +63,31 @@ export interface DenoiserOptions {
    * adapter with every optional feature the library can use.
    */
   device?: GPUDevice;
-  /**
-   * The model reads albedo and normal images. Defaults to what the weights
-   * expect: `true` for 9 input channels, `false` for 3. A value that does not
-   * match the weights throws.
-   */
-  aux?: boolean;
   /** Color is linear HDR. Must match the weights. Defaults to `false`. */
   hdr?: boolean;
   /** HDR transfer function expected by the trained model. Defaults to PU. */
   hdrTransfer?: HDRTransfer;
   /** `auto` selects FP16 when shader-f16 was enabled on the GPUDevice. */
   precision?: NativeUNetPrecisionSetting;
-  /** Denoising quality. Defaults to 'high'; 'balanced' and 'fast' currently use the 'high' policy. */
-  quality?: Quality;
   /**
-   * Default spatial partitioning of each `denoise` call. Defaults to `'auto'`.
-   * An explicit value takes precedence over the deprecated `maxTileSize` and
-   * `dynamicTile: false`.
-   */
-  tiling?: Tiling;
-  /**
-   * GPU time to aim for per submission, in milliseconds, for rectangular
-   * tiles and row strips. Defaults to 16.
+   * GPU time to aim for per submission of a `'responsive'` call, in
+   * milliseconds. Defaults to 16.
    */
   targetSubmitMs?: number;
-  /**
-   * Hard upper bound for a rectangular output tile edge in pixels. Defaults
-   * to 512. Setting it disables automatic larger tiles unless `tiling` is
-   * given explicitly; row strips are unaffected.
-   * @deprecated Use `tiling: { tileSize }` for fixed tiles or
-   * `tiling: 'tiles'` to opt out of row strips.
-   */
-  maxTileSize?: number;
-  /**
-   * Adaptive tile size. Enabled by default. `false` uses `maxTileSize` for
-   * rectangular tiles unless `tiling` is given explicitly; row strips are
-   * unaffected. The object fields keep tuning adaptive tiles.
-   * @deprecated Use `tiling: { tileSize }` for fixed tiles and
-   * `targetSubmitMs` for the time target; `dynamicTile: true` can be removed.
-   */
-  dynamicTile?: DynamicTileSetting;
   /** Versioned topology descriptor for future/custom OIDN TZA models. */
   modelSpec?: UNetModelSpec;
   /** @experimental Not covered by semver. Takes precedence over the deprecated top-level fields. */
   experimental?: ExperimentalOptions;
+  /**
+   * The model reads albedo and normal images. A value that does not match
+   * the weights throws.
+   * @deprecated Inferred from the weights: 9 input channels read guides, 3 do not. Remove it.
+   */
+  aux?: boolean;
+  /** @deprecated No effect. Remove it. */
+  maxTileSize?: number;
+  /** @deprecated No effect. Remove it; `targetSubmitMs` sets the GPU time per submission. */
+  dynamicTile?: DynamicTileSetting;
   /** @deprecated Use `experimental.engine`. */
   engine?: EngineSetting;
   /** @deprecated Use `experimental.kernel`. */
@@ -146,31 +132,63 @@ export interface DenoiseInputs<T extends DenoiseImage = DenoiseImage> {
   normal?: DenoiseImage;
 }
 
+/** A rectangle of the image, in pixels. */
+export interface DenoiseRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** One finished part of a `denoise` call. */
+export interface DenoiseProgress<T extends DenoiseImage = DenoiseImage> {
+  /**
+   * The whole output. Regions not reported yet are zero for CPU input, a new
+   * image per call, and hold the input color for GPU input.
+   */
+  output: DenoiseOutput<T>;
+  /** Output rectangle this part wrote. */
+  region: DenoiseRegion;
+  /** CPU input: the pixels of `region`. GPU input: `undefined`. */
+  data: T extends GPUImageData ? undefined : T;
+  /** Zero-based index of this part. */
+  index: number;
+  /** Number of parts of the call. */
+  count: number;
+}
+
 export type DenoiseProgressCallback<T extends DenoiseImage> = (
-  outputData: DenoiseOutput<T>,
-  tileData: DenoiseOutput<T> | undefined,
-  tile: Tile,
-  currentIdx: number,
-  totalIdx: number
+  progress: DenoiseProgress<T>
 ) => void | Promise<void>;
 
 export type Scheduling = 'animation-frame' | 'event-loop';
 
+/**
+ * How a `denoise` call shares the GPU.
+ * - `'responsive'` splits the image into one tile, row strips or rectangular
+ *   tiles so each submission takes about `targetSubmitMs`, and yields between
+ *   submissions.
+ * - `'throughput'` submits the whole image at once when it fits the device
+ *   limits, which can occupy the GPU for the whole call, and otherwise
+ *   behaves like `'responsive'`.
+ */
+export type Priority = 'responsive' | 'throughput';
+
 export interface DenoiseOptions<T extends DenoiseImage = DenoiseImage> {
   /** Aborting rejects the promise with a DOMException named `AbortError`. */
   signal?: AbortSignal;
-  /** Called after each tile or strip is submitted on the GPU or written on the CPU. */
+  /** Called after each part is submitted on the GPU or written on the CPU. */
   progress?: DenoiseProgressCallback<T>;
-  /** Spatial partitioning. Defaults to `DenoiserOptions.tiling`. */
-  tiling?: Tiling;
-  /**
-   * Per-side context for boundaries shared with another rectangular tile.
-   * Defaults to half of the model receptive field rounded up to 16 pixels.
-   * Row strips need no overlap and ignore it.
-   */
-  tileOverlap?: number;
+  /** Defaults to `'responsive'`. */
+  priority?: Priority;
   /** How JavaScript yields between GPU submissions. Defaults to `'event-loop'`. */
   scheduling?: Scheduling;
+  /**
+   * HDR only: multiplies color before the transfer function and divides the
+   * output by it. Must lie in [2^-126, 2^126]. Defaults to the average
+   * log luminance scale for CPU input and 1 for GPU input. Ignored for LDR.
+   */
+  inputScale?: number;
   /** GPU input only: denoise the alpha channel and pass RGB through. */
   denoiseAlpha?: boolean;
   /** Return per-layer GPU timings. Needs `timestamp-query` and the WGSL engine. */
@@ -188,41 +206,138 @@ function abortError() {
   return new DOMException('The denoise operation was aborted.', 'AbortError');
 }
 
+/** The route a call ran: one tile, row strips, or rectangular tiles. */
+export type DenoiseRoute = 'whole' | 'strips' | 'tiles';
+
 /**
- * Spatial partitioning of an image.
- * - `'auto'` lets the library choose one tile, row strips or rectangular tiles.
- * - `'none'` processes the whole image at once when it fits the device limits
- *   and otherwise falls back to `'auto'`.
- * - `'tiles'` uses rectangular tiles whose edge adapts between 256 and 512
- *   pixels toward `targetSubmitMs`.
- * - `{ tileSize }` uses fixed rectangular tiles with this output edge in
- *   pixels, aligned down to a multiple of 16 (at least 16).
+ * Time per submission in milliseconds, from encoding to queue completion. It
+ * includes CPU encoding and waits behind earlier queued work, so it can exceed
+ * GPU execution time; `profile: true` reports GPU time.
  */
-export type Tiling = 'auto' | 'none' | 'tiles' | { tileSize: number };
-
-/** @deprecated Use `DenoiseStats`. */
-export type UNetExecutionStats = DenoiseStats;
-
-export interface DenoiseStats {
-  width: number;
-  height: number;
-  /** Partitioning that ran: one tile, rectangular tiles, or row strips. */
-  tiling: 'none' | 'tiles' | 'strips';
-  tileCount: number;
-  tileColumns: number;
-  tileRows: number;
-  tileOverlap: number;
-  inputPixelCount: number;
-  inputShapeCount: number;
-  durationMs: number;
-  tileTimeMs: {
-    min: number;
-    median: number;
-    mean: number;
-    max: number;
-  };
+export interface SubmitTimes {
+  min: number;
+  median: number;
+  mean: number;
+  max: number;
 }
 
+export interface DenoiseStats {
+  route: DenoiseRoute;
+  /** Number of tiles or strips; 1 for `'whole'`. */
+  parts: number;
+  /** Wall time from the call to completion, in milliseconds. */
+  durationMs: number;
+  submitMs: SubmitTimes;
+}
+
+/** `DenoiseStats` of the latest completed call with its grid, from `getRuntimeInfo()`. */
+export interface DenoiseExecutionInfo extends DenoiseStats {
+  width: number;
+  height: number;
+  /** Tiles: grid columns. Strips: column windows, usually 1. `'whole'`: 1. */
+  columns: number;
+  /** Tiles: grid rows. Strips: strips per column. `'whole'`: 1. */
+  rows: number;
+  /**
+   * Per-side seam context in pixels: the model's tile overlap for `'whole'` and
+   * `'tiles'`, even with one tile; for strips, the column seam context, 0 for one column.
+   */
+  overlap: number;
+  /** Network input pixels of all parts, including overlap and padding. */
+  inputPixelCount: number;
+  /** Distinct network input shapes. */
+  inputShapeCount: number;
+  /** @deprecated Use `parts`. */
+  tileCount: number;
+  /** @deprecated Use `submitMs`. */
+  tileTimeMs: SubmitTimes;
+  /** @deprecated Use `columns`. */
+  tileColumns: number;
+  /** @deprecated Use `rows`. */
+  tileRows: number;
+  /** @deprecated Use `overlap`. */
+  tileOverlap: number;
+}
+
+/** @deprecated Use `DenoiseExecutionInfo`, or `DenoiseStats` for the result of `denoise`. */
+export type UNetExecutionStats = DenoiseExecutionInfo;
+
+/** State of the rectangular tile size controller. */
+export interface TileControllerInfo {
+  /** Adapts the tile edge toward `targetSubmitMs`. */
+  enabled: boolean;
+  currentTileSize: number;
+  minTileSize: number;
+  maxTileSize: number;
+  targetTileTimeMs: number;
+}
+
+/** Kernel configuration of the WGSL engine. */
+export interface KernelInfo {
+  configured: NativeUNetKernelSetting;
+  gemm: NativeUNetExecutor['gemm'];
+  maxSpatialInputBlocks: number;
+  subgroupsAvailable: boolean;
+  subgroupMatrix: NativeUNetExecutor['subgroupMatrix'];
+}
+
+/** Diagnostics of `getRuntimeInfo()`; the fields may change in any release. */
+export interface DenoiserDebugInfo {
+  /** WGSL engine only. */
+  kernel?: KernelInfo;
+  /** WebNN engine only. */
+  webnn?: WebNNUNetExecutor['support'];
+  tileController: TileControllerInfo;
+}
+
+export interface DenoiserRuntimeInfo {
+  configuredEngine: EngineSetting;
+  gpuEngine: 'webnn' | 'wgsl';
+  precision: NativeUNetExecutor['precision'];
+  aux: boolean;
+  hdr: boolean;
+  hdrTransfer: HDRTransfer;
+  model: string;
+  modelFamily: UNetModelSpec['family'];
+  inputChannels: number;
+  /** GPU time to aim for per submission, in milliseconds. */
+  targetSubmitMs: number;
+  resources: ReturnType<NativeUNetExecutor['getResourceInfo']>;
+  /** The latest completed call. */
+  lastExecution?: DenoiseExecutionInfo;
+  /** Calls that have started and not settled. */
+  activeExecutionCount: number;
+  debug: DenoiserDebugInfo;
+  /** @deprecated Read `debug.kernel`. */
+  kernel?: KernelInfo;
+  /** @deprecated Read `debug.webnn`. */
+  webnn?: WebNNUNetExecutor['support'];
+  /** @deprecated Read `debug.tileController`. */
+  dynamicTile: TileControllerInfo;
+}
+
+/** Positional progress callback of the deprecated `tileExecute`. */
+export type TileProgressCallback<T extends DenoiseImage> = (
+  outputData: DenoiseOutput<T>,
+  tileData: DenoiseOutput<T> | undefined,
+  tile: Tile,
+  currentIdx: number,
+  totalIdx: number
+) => void | Promise<void>;
+
+/** Parameters of the deprecated `tileExecute`. */
+export interface TileExecuteParams<T extends DenoiseImage> extends DenoiseInputs<T> {
+  denoiseAlpha?: boolean;
+  scheduling?: Scheduling;
+  /** @deprecated `true` is `priority: 'throughput'`; `false` is the default `'responsive'`. */
+  wholeImage?: boolean;
+  /** @deprecated No effect; tiles use the default overlap. */
+  tileOverlap?: number;
+  progress?: TileProgressCallback<T>;
+  done: (outputData: DenoiseOutput<T>) => void | Promise<void>;
+  /** Receives asynchronous execution, queue, and callback failures. */
+  error?: (reason: unknown) => void | Promise<void>;
+}
 
 /** Creates the executors of a denoiser. */
 export type DenoiserBackendFactory = (
@@ -231,6 +346,17 @@ export type DenoiserBackendFactory = (
   config: DenoiserConfig
 ) => DenoiserBackend;
 
+/** @internal Construction hooks for the library's tests and GPU checks; not covered by semver. */
+export interface DenoiserInternals {
+  /** Replaces the executors. */
+  backend?: DenoiserBackendFactory;
+  /**
+   * Forces rectangular tiles of this output edge in pixels, aligned down to
+   * 16, on `'responsive'` calls, without row strips or tile growth.
+   */
+  tileSize?: number;
+}
+
 function createBackend(device: GPUDevice, model: ValidatedUNetModel, config: DenoiserConfig): DenoiserBackend {
   if (config.engine === 'webnn') {
     return { webnn: new WebNNUNetExecutor(device, model, { precision: config.precision }) };
@@ -238,7 +364,6 @@ function createBackend(device: GPUDevice, model: ValidatedUNetModel, config: Den
   return {
     native: new NativeUNetExecutor(device, model, {
       precision: config.precision,
-      quality: config.quality,
       kernel: config.kernel,
       gemm: config.gemm,
       subgroupMatrix: config.subgroupMatrix
@@ -246,22 +371,39 @@ function createBackend(device: GPUDevice, model: ValidatedUNetModel, config: Den
   };
 }
 
-let backendOverride: DenoiserBackendFactory | undefined;
+function controllerInfo(session: DenoiseSession): TileControllerInfo {
+  const { enabled, tileSize, minTileSize, maxTileSize, targetTileTimeMs } = session.tiling.controller;
+  return { enabled, currentTileSize: tileSize, minTileSize, maxTileSize, targetTileTimeMs };
+}
+
+function kernelInfo(native: NativeUNetExecutor): KernelInfo {
+  return {
+    configured: native.kernelSetting,
+    gemm: native.gemm,
+    maxSpatialInputBlocks: native.maxSpatialInputBlocks,
+    subgroupsAvailable: native.subgroupsAvailable,
+    subgroupMatrix: native.subgroupMatrix
+  };
+}
 
 class Denoiser {
   private _device: GPUDevice;
   private _engine: EngineSetting;
-  private _quality: Quality;
   private _session: DenoiseSession;
 
+  /**
+   * Prefer `loadDenoiser`, which also parses the weights and compiles the
+   * shaders. Call `prepare()` before the first denoise.
+   * @param internals Internal; not covered by semver.
+   */
   constructor(
     hostTensors: Map<string, HostTensor>,
     device: GPUDevice,
-    opts: DenoiserOptions = {}
+    opts: DenoiserOptions = {},
+    internals: DenoiserInternals = {}
   ) {
     const config = normalizeDenoiserOptions(opts);
     this._engine = config.engine;
-    this._quality = config.quality;
     const modelSpec = config.modelSpec ?? detectUNetModelSpec(hostTensors);
     const validatedModel = validateUNetModel(hostTensors, modelSpec);
 
@@ -277,15 +419,16 @@ class Denoiser {
 
     this._device = device;
     const deviceLoss = new DeviceLossMonitor(device);
-    const backend = (backendOverride ?? createBackend)(device, validatedModel, config);
+    const backend = (internals.backend ?? createBackend)(device, validatedModel, config);
     const native = backend.native;
-    const autoRoutingKernels = native
+    const automaticKernels = native
       ? (modelSpec === OIDN_UNET_SMALL_SPEC || modelSpec === OIDN_UNET_LARGE_SPEC) &&
         native.precision === 'fp16' && native.kernelSetting === 'auto' &&
         config.gemm === undefined && config.subgroupMatrix === undefined
       : undefined;
     this._session = new DenoiseSession(
-      device, validatedModel.spec, validatedModel.inputChannels, aux, config, backend, autoRoutingKernels, deviceLoss
+      device, validatedModel.spec, validatedModel.inputChannels, aux, config, backend, automaticKernels, deviceLoss,
+      internals.tileSize
     );
   }
 
@@ -299,12 +442,9 @@ class Denoiser {
     if (session.webnn) {
       await session.webnn.prepare();
       const overlap = session.defaultTileOverlap;
-      const { controller, fixedTileSize } = session.resolveTiling(1, 1);
-      const outputTileEdges = fixedTileSize === undefined
-        ? [controller.tileSize, controller.minTileSize]
-        : [fixedTileSize];
+      const { tileSize, minTileSize } = session.tiling.controller;
       await session.webnn.prewarm(
-        [...new Set(outputTileEdges)].map((edge) => ({
+        [...new Set([tileSize, minTileSize])].map((edge) => ({
           width: edge + 2 * overlap,
           height: edge + 2 * overlap
         }))
@@ -317,35 +457,38 @@ class Denoiser {
   /**
    * Prepares the input shapes selected for an image before its first denoise.
    * Hosts can call this while they still display their model-loading state.
+   * Pass the `priority` of the `denoise` calls that follow.
    */
   async prepareForImage(
     width: number,
     height: number,
     options: {
-      tileOverlap?: number;
-      tiling?: Tiling;
-      /** @deprecated Use `tiling`. */
+      /** Defaults to `'responsive'`. */
+      priority?: Priority;
+      /** @deprecated Use `priority`: `true` is `'throughput'`, `false` is `'responsive'`. */
       wholeImage?: boolean;
+      /** @deprecated No effect. */
+      tileOverlap?: number;
     } = {}
   ) {
     const session = this._session;
-    const resolved = session.resolveTiling(width, height, options.tiling, options.wholeImage);
-    const tiling = resolved.mode;
+    const priority = normalizePriority(options as PriorityOptions, session.defaultPriority);
+    const route = session.resolveRoute(width, height, priority);
     const plan = planTileGrid(
       width,
       height,
-      tiling === 'none'
+      route.whole
         ? Math.ceil(Math.max(width, height) / OIDN_TILE_ALIGNMENT) * OIDN_TILE_ALIGNMENT
-        : resolved.fixedTileSize ?? resolved.controller.tileSize,
-      session.resolveTileOverlap(options.tileOverlap)
+        : route.controller.tileSize,
+      session.defaultTileOverlap
     );
     const shapes = tileInputShapes(plan);
     const pending = session.automaticTilePreparation;
     if (pending) await pending.catch(() => undefined);
     const size = `${width}x${height}`;
     const executor = session.native;
-    const route = session.layeredRoutes.get(size);
-    if (tiling === 'auto' && executor && resolved.strips && route !== 'tiles' &&
+    const layeredRoute = session.layeredRoutes.get(size);
+    if (!route.whole && executor && route.automatic && layeredRoute !== 'tiles' &&
         session.layeredKernels(executor) && plan.tiles.length > 1) {
       // Matches the automatic route that GPUBuffer inputs take on their first frame.
       if (executor.currentLayered(width, height)) return;
@@ -361,46 +504,37 @@ class Denoiser {
     session.native?.prewarm(shapes);
   }
 
-  getRuntimeInfo() {
+  /**
+   * The resolved configuration, the latest completed call and GPU resources.
+   * `debug` holds diagnostics that may change in any release.
+   */
+  getRuntimeInfo(): DenoiserRuntimeInfo {
     const session = this._session;
-    const { tiling } = session;
     const native = session.native;
     const executor = session.webnn ?? native!;
+    const debug: DenoiserDebugInfo = {
+      kernel: native ? kernelInfo(native) : undefined,
+      webnn: session.webnn?.support,
+      tileController: controllerInfo(session)
+    };
     return {
       configuredEngine: this._engine,
-      gpuEngine: session.webnn ? 'webnn' as const : 'wgsl' as const,
+      gpuEngine: session.webnn ? 'webnn' : 'wgsl',
       precision: executor.precision,
-      quality: this._quality,
       aux: session.aux,
       hdr: session.hdr,
-      /** Default spatial partitioning of `denoise` calls. */
-      tiling: tiling.config.tiling,
-      /** GPU time to aim for per submission, in milliseconds. */
-      targetSubmitMs: tiling.targetController.targetTileTimeMs,
-      kernel: native
-        ? {
-            configured: native.kernelSetting,
-            gemm: native.gemm,
-            maxSpatialInputBlocks: native.maxSpatialInputBlocks,
-            subgroupsAvailable: native.subgroupsAvailable,
-            subgroupMatrix: native.subgroupMatrix
-          }
-        : undefined,
-      webnn: session.webnn?.support,
-      resources: executor.getResourceInfo(),
+      hdrTransfer: session.hdrTransfer,
       model: session.modelSpec.id,
       modelFamily: session.modelSpec.family,
       inputChannels: session.inputChannels,
-      hdrTransfer: session.hdrTransfer,
-      dynamicTile: {
-        enabled: tiling.defaultController.enabled,
-        currentTileSize: tiling.defaultController.tileSize,
-        minTileSize: tiling.defaultController.minTileSize,
-        maxTileSize: tiling.defaultController.maxTileSize,
-        targetTileTimeMs: tiling.defaultController.targetTileTimeMs
-      },
+      targetSubmitMs: session.tiling.controller.targetTileTimeMs,
+      resources: executor.getResourceInfo(),
       lastExecution: session.lastExecution,
-      activeExecutionCount: session.deviceLoss.activeCount
+      activeExecutionCount: session.deviceLoss.activeCount,
+      debug,
+      kernel: debug.kernel,
+      webnn: debug.webnn,
+      dynamicTile: debug.tileController
     };
   }
 
@@ -409,6 +543,7 @@ class Denoiser {
    * @deprecated Pass `profile: true` to `denoise`; the profile is in its result.
    */
   profileNextExecution() {
+    warnDeprecated('profileNextExecution');
     if (!this._session.canProfile()) return false;
     this._session.profileNextImage = true;
     return true;
@@ -416,6 +551,7 @@ class Denoiser {
 
   /** @deprecated Pass `profile: true` to `denoise`; the profile is in its result. */
   getLastExecutionProfile() {
+    warnDeprecated('getLastExecutionProfile');
     const profile = this._session.lastImageProfile;
     return profile ? Promise.resolve(profile) : undefined;
   }
@@ -431,7 +567,7 @@ class Denoiser {
     inputs: DenoiseInputs<T>,
     options: DenoiseOptions<T> = {}
   ): Promise<DenoiseResult<T>> {
-    const { signal, profile, progress, tiling, tileOverlap, scheduling, denoiseAlpha } = options;
+    const { signal, profile, progress, scheduling, denoiseAlpha } = options;
     return new Promise<DenoiseResult<T>>((resolve, reject) => {
       if (signal?.aborted) {
         reject(abortError());
@@ -452,7 +588,8 @@ class Denoiser {
       const run = this._createRun<T>(
         {
           color: inputs.color, albedo: inputs.albedo, normal: inputs.normal,
-          progress, tiling, tileOverlap, scheduling, denoiseAlpha,
+          ...normalizeRunOptions(options as PriorityOptions & DenoiseOptions<T>, this._session.defaultPriority),
+          progress, scheduling, denoiseAlpha,
           error: (reason) => {
             if (settled) return;
             settle();
@@ -474,18 +611,17 @@ class Denoiser {
 
   /**
    * @deprecated Use `denoise`, which returns a promise and takes an
-   * AbortSignal. `tileExecute` keeps its callback contract.
+   * AbortSignal. `tileExecute` keeps its 0.6 callback contract.
    */
-  tileExecute<T extends DenoiseImage>(params: RunParams<T> & {
-    /**
-     * @deprecated Use `tiling`. `true` is `tiling: 'none'` and `false` is
-     * `tiling: 'auto'`; `tiling` takes precedence.
-     */
-    wholeImage?: boolean;
-    done: (outputData: DenoiseOutput<T>) => void | Promise<void>;
-  }): () => void {
-    const { done } = params;
-    return this._createRun(params, false, (output) => done(output)).start();
+  tileExecute<T extends DenoiseImage>(params: TileExecuteParams<T>): () => void {
+    warnDeprecated('tileExecute');
+    const { color, albedo, normal, denoiseAlpha, scheduling, progress, done, error } = params;
+    return this._createRun<T>({
+      color, albedo, normal, denoiseAlpha, scheduling, error,
+      ...normalizeRunOptions(params as PriorityOptions, this._session.defaultPriority),
+      progress: progress && (({ output, data, region, index, count }) =>
+        progress(output, data as DenoiseOutput<T> | undefined, new Tile(region.x, region.y, region.width, region.height), index, count))
+    }, false, (output) => done(output)).start();
   }
 
   private _createRun<T extends DenoiseImage>(
@@ -509,14 +645,10 @@ export function createDenoiserWithBackend(
   factory: DenoiserBackendFactory,
   hostTensors: Map<string, HostTensor>,
   device: GPUDevice,
-  opts: DenoiserOptions = {}
+  opts: DenoiserOptions = {},
+  internals: Omit<DenoiserInternals, 'backend'> = {}
 ) {
-  backendOverride = factory;
-  try {
-    return new Denoiser(hostTensors, device, opts);
-  } finally {
-    backendOverride = undefined;
-  }
+  return new Denoiser(hostTensors, device, opts, { ...internals, backend: factory });
 }
 
 export default Denoiser;

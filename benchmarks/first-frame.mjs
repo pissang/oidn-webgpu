@@ -73,7 +73,7 @@ try {
             await gpu.queue.onSubmittedWorkDone();
             times.push(performance.now() - start);
             const info = net.getRuntimeInfo().lastExecution;
-            layouts.push(net._session.native?._layered?.output === output.data ? 'P2' : `P1:${info.tileColumns}x${info.tileRows}`);
+            layouts.push(net._session.native?._layered?.output === output.data ? 'P2' : `P1:${info.columns}x${info.rows}`);
           }
           net.dispose();
           if (errors.length) throw new Error(errors.join('\n'));

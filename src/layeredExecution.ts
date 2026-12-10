@@ -22,17 +22,23 @@ interface JobSpec {
   /** Conversion jobs: the variant that denoises the alpha channel. */
   alpha?: NativePipelineSpec;
   groups: Dispatch;
+  /** u32 uniform words; the conversion jobs end with the f32 HDR input scale. */
   params: number[];
+  /** Conversion jobs: the word of `params` that holds the input scale. */
+  scaleWord?: number;
   node?: NodePipeline;
 }
 
 const blocks = (shape: ModelValueShape) => Math.ceil(shape.channels / 4);
 const groups2D = (width: number, height: number): Dispatch => [Math.ceil(width / 8), Math.ceil(height / 8), 1];
 
+/** WebGPU's largest query set; a long strip layout spreads its passes over several. */
+const MAX_QUERY_SET_COUNT = 4096;
+
 class LayeredProfile {
-  private readonly _queries: GPUQuerySet;
-  private readonly _resolve: GPUBuffer;
-  private readonly _readback: GPUBuffer;
+  private readonly _queries: GPUQuerySet[] = [];
+  private readonly _resolve!: GPUBuffer;
+  private readonly _readback!: GPUBuffer;
   private readonly _indices = new Map<number, { index: number; id: string }>();
 
   constructor(device: GPUDevice, private readonly _resources: OIDNResourceTracker, jobs: readonly LayeredJob[]) {
@@ -43,23 +49,39 @@ class LayeredProfile {
       this._indices.set(jobIndex, { index: this._indices.size * 2, id });
     }
     const count = this._indices.size * 2;
-    this._queries = _resources.track('gpu-query-set', device.createQuerySet({ type: 'timestamp', count }));
-    this._resolve = _resources.track('gpu-buffer', device.createBuffer({
-      size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
-    }));
-    this._readback = _resources.track('gpu-buffer', device.createBuffer({
-      size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-    }));
+    try {
+      for (let first = 0; first < count; first += MAX_QUERY_SET_COUNT) {
+        this._queries.push(_resources.track('gpu-query-set', device.createQuerySet({
+          type: 'timestamp', count: Math.min(MAX_QUERY_SET_COUNT, count - first)
+        })));
+      }
+      this._resolve = _resources.track('gpu-buffer', device.createBuffer({
+        size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
+      }));
+      this._readback = _resources.track('gpu-buffer', device.createBuffer({
+        size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      }));
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
   writes(jobIndex: number): GPUComputePassTimestampWrites | undefined {
     const mark = this._indices.get(jobIndex);
-    if (mark) return { querySet: this._queries, beginningOfPassWriteIndex: mark.index, endOfPassWriteIndex: mark.index + 1 };
-    return undefined;
+    if (!mark) return undefined;
+    const index = mark.index % MAX_QUERY_SET_COUNT;
+    return {
+      querySet: this._queries[Math.floor(mark.index / MAX_QUERY_SET_COUNT)],
+      beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1
+    };
   }
 
   resolve(encoder: GPUCommandEncoder) {
-    encoder.resolveQuerySet(this._queries, 0, this._indices.size * 2, this._resolve, 0);
+    // Each set's results start at a multiple of 4096 × 8 bytes, which meets the 256-byte offset alignment.
+    for (const [set, queries] of this._queries.entries()) {
+      encoder.resolveQuerySet(queries, 0, queries.count, this._resolve, set * MAX_QUERY_SET_COUNT * 8);
+    }
     encoder.copyBufferToBuffer(this._resolve, 0, this._readback, 0, this._readback.size);
   }
 
@@ -75,11 +97,13 @@ class LayeredProfile {
     return { totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers };
   }
 
+  /** Also releases what a constructor that threw had created. */
   dispose() {
-    if (this._readback.mapState === 'mapped') this._readback.unmap();
-    this._resources.release('gpu-query-set', this._queries, () => this._queries.destroy());
-    this._resources.release('gpu-buffer', this._resolve, () => this._resolve.destroy());
-    this._resources.release('gpu-buffer', this._readback, () => this._readback.destroy());
+    const { _resolve: resolve, _readback: readback } = this;
+    if (readback?.mapState === 'mapped') readback.unmap();
+    for (const queries of this._queries) this._resources.release('gpu-query-set', queries, () => queries.destroy());
+    if (resolve) this._resources.release('gpu-buffer', resolve, () => resolve.destroy());
+    if (readback) this._resources.release('gpu-buffer', readback, () => readback.destroy());
   }
 }
 
@@ -97,6 +121,7 @@ export class LayeredExecution {
   private readonly _work: { stage: number; work: number }[];
   private _lastBindings?: readonly GPUBuffer[];
   private _lastAlpha = false;
+  private _inputScale = 1;
   private _disposed = false;
 
   static describe(
@@ -130,14 +155,16 @@ export class LayeredExecution {
     for (const job of plan.jobs) {
       const { rows: { start, end } } = job;
       const networkWidth = plan.image.inputShape.width;
+      const { inputX, outputX, outputWidth } = plan.columns[job.column];
       if (job.kind === 'pack') {
         specs.push({ job, pipeline: pack, alpha: packAlpha, groups: groups2D(networkWidth, end - start),
-          params: [width, height, networkWidth, end - start, 0, start] });
+          params: [width, height, networkWidth, end - start, inputX, start, 0], scaleWord: 6 });
         continue;
       }
       if (job.kind === 'output') {
-        specs.push({ job, pipeline: output, alpha: outputAlpha, groups: groups2D(width, end - start),
-          params: [width, networkWidth, start, end - start, job.inputs[0].origin] });
+        specs.push({ job, pipeline: output, alpha: outputAlpha, groups: groups2D(outputWidth, end - start),
+          params: [width, networkWidth, start, end - start, job.inputs[0].origin, 0, outputX, inputX, outputWidth],
+          scaleWord: 5 });
         continue;
       }
       const { node, outputShape } = job.node!;
@@ -189,10 +216,16 @@ export class LayeredExecution {
     let params: GPUBuffer | undefined;
     try {
       this._params = params = _resources.track('gpu-buffer', _device.createBuffer({
-        label: 'oidn/rows/params', size: stride * jobs.length, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true
+        label: 'oidn/rows/params', size: stride * jobs.length,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, mappedAtCreation: true
       }));
-      const data = new Uint32Array(params.getMappedRange());
-      for (const [index, job] of jobs.entries()) data.set(job.params, index * stride / 4);
+      const mapped = params.getMappedRange();
+      const data = new Uint32Array(mapped);
+      const floats = new Float32Array(mapped);
+      for (const [index, job] of jobs.entries()) {
+        data.set(job.params, index * stride / 4);
+        if (job.scaleWord !== undefined) floats[index * stride / 4 + job.scaleWord] = this._inputScale;
+      }
       params.unmap();
 
       this._jobs = jobs.map((spec, index) => {
@@ -227,6 +260,17 @@ export class LayeredExecution {
 
   createProfile() {
     return new LayeredProfile(this._device, this._resources, this.plan.jobs);
+  }
+
+  /** HDR color scale of the conversion jobs; 1 for LDR. */
+  setInputScale(scale: number) {
+    if (scale === this._inputScale) return;
+    this._inputScale = scale;
+    const stride = LayeredExecution.uniformStride(this._device.limits);
+    const value = new Float32Array([scale]);
+    for (const [index, { spec }] of this._jobs.entries()) {
+      if (spec.scaleWord !== undefined) this._device.queue.writeBuffer(this._params, index * stride + spec.scaleWord * 4, value);
+    }
   }
 
   nextBatch(first: number, targetMs: number) {

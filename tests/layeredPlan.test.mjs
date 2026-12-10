@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { planModelExecution } from '../lib/graphOptimizer.js';
 import { planLayeredImage, splitLayeredDispatches } from '../lib/layeredPlan.js';
+import { planColumnWindows, tileOverlap } from '../lib/tileScheduler.js';
 import { LayeredPacing } from '../lib/layeredPacing.js';
 import { validateUNetModel } from '../lib/modelSpec.js';
 import { NativeUNetExecutor } from '../lib/nativeUNet.js';
@@ -10,8 +11,8 @@ import { parseTZA } from '../lib/tza.js';
 
 const mib = 1024 ** 2;
 
-function model(large = false) {
-  const path = new URL(large ? '../weights/rt_hdr_calb_cnrm_large.tza' : '../weights/rt_hdr_alb_nrm_small.tza', import.meta.url);
+function model(large = false, weights = large ? 'rt_hdr_calb_cnrm_large' : 'rt_hdr_alb_nrm_small') {
+  const path = new URL(`../weights/${weights}.tza`, import.meta.url);
   return validateUNetModel(parseTZA(Uint8Array.from(readFileSync(path)).buffer));
 }
 
@@ -48,29 +49,86 @@ function imagePlan(width, height, large = false) {
     { fuseConvPool: !large });
 }
 
+function stripExecutor(bufferMiB, bindingMiB, nodePipelineSpec, weights = 'rt_hdr_calb_cnrm_large') {
+  const large = weights.endsWith('_large');
+  return Object.assign(Object.create(NativeUNetExecutor.prototype), {
+    _model: model(large, weights),
+    _packedConvs: new Map([['test', { weights: { size: 8 * mib }, bias: { size: 16 } }]]),
+    _device: { limits: {
+      maxBufferSize: bufferMiB * mib,
+      maxStorageBufferBindingSize: bindingMiB * mib,
+      minStorageBufferOffsetAlignment: 256,
+      minUniformBufferOffsetAlignment: 256
+    } },
+    _convPoolOptions: () => ({ fuseConvPool: !large }),
+    _nodePipelineSpec: nodePipelineSpec
+  });
+}
+
+// Even four column windows exceed these limits.
 for (const [reason, width, height, bufferMiB, bindingMiB] of [
-  ['the 448 MiB library budget', 2704, 1512, 1024, 1024],
-  ['the device buffer size', 2560, 1440, 256, 128],
-  ['the device storage binding size', 2560, 1440, 1024, 80]
+  ['the 448 MiB library budget', 5120, 2880, 4096, 4096],
+  ['the device buffer size', 2560, 1440, 64, 64],
+  ['the device storage binding size', 2560, 1440, 1024, 50]
 ]) {
   test(`leaves execution to the tile path when row strips exceed ${reason}`, async () => {
-    const executor = Object.assign(Object.create(NativeUNetExecutor.prototype), {
-      _model: model(true),
-      _packedConvs: new Map([['test', { weights: { size: 8 * mib }, bias: { size: 16 } }]]),
-      _device: { limits: {
-        maxBufferSize: bufferMiB * mib,
-        maxStorageBufferBindingSize: bindingMiB * mib,
-        minStorageBufferOffsetAlignment: 256,
-        minUniformBufferOffsetAlignment: 256
-      } },
-      _convPoolOptions: () => ({ fuseConvPool: false }),
-      _nodePipelineSpec: () => assert.fail('a layout beyond the limits reached GPU preparation')
-    });
+    const executor = stripExecutor(bufferMiB, bindingMiB,
+      () => assert.fail('a layout beyond the limits reached GPU preparation'));
     const conversion = () => assert.fail('rejected strips queried the tile workspace');
     assert.equal(await executor.prepareLayered(width, height, true, 'pu', () => true, [], conversion), undefined);
     assert.equal(executor.prepareLayered(width, height, true, 'pu', () => true, [], conversion), undefined);
   });
 }
+
+test('splits strips into column windows when one window exceeds the device limits', async () => {
+  // One 2560 px window needs 338 MiB of saved features; two fit 256 MiB buffers.
+  const reached = new Error('strip compilation reached');
+  const executor = stripExecutor(256, 128, () => { throw reached; });
+  await assert.rejects(executor.prepareLayered(2560, 1440, true, 'pu', () => true, [], () => 0), reached);
+});
+
+test('a wider window at one column count does not end the column search', async () => {
+  // Standard windows for 512 px are 512, 352, 384 and 320 px wide over 1–4 columns.
+  assert.deepEqual([1, 2, 3, 4].map((count) => planColumnWindows(512, count, tileOverlap(174)).inputWidth),
+    [512, 352, 384, 320]);
+  const reached = new Error('strip compilation reached');
+  const executor = stripExecutor(4096, 4096, () => { throw reached; }, 'rt_hdr_alb_nrm');
+  await assert.rejects(executor.prepareLayered(512, 16384, true, 'pu', () => true, [], () => 0), reached);
+});
+
+test('column windows share one aligned width and carry seam context', () => {
+  const overlap = tileOverlap(174);
+  assert.deepEqual(planColumnWindows(1000, 1, overlap),
+    { inputWidth: 1008, overlap: 0, windows: [{ inputX: 0, outputX: 0, outputWidth: 1000 }] });
+  for (const [width, count] of [[3840, 2], [3840, 3], [2701, 4]]) {
+    const { inputWidth, windows } = planColumnWindows(width, count, overlap);
+    const padded = Math.ceil(width / 16) * 16;
+    assert.equal(inputWidth % 16, 0);
+    assert.equal(windows.reduce((sum, { outputWidth }) => sum + outputWidth, 0), width);
+    for (const [index, { inputX, outputX, outputWidth }] of windows.entries()) {
+      assert.equal(inputX % 16, 0);
+      assert.ok(inputX >= 0 && inputX + inputWidth <= padded);
+      if (index > 0) assert.equal(outputX, windows[index - 1].outputX + windows[index - 1].outputWidth);
+      // Seams keep the overlap; image edges need none.
+      assert.ok(inputX === 0 || inputX <= outputX - overlap);
+      assert.ok(inputX + inputWidth === padded || inputX + inputWidth >= outputX + outputWidth + overlap);
+    }
+  }
+});
+
+test('columns replay the window jobs in order within one arena', () => {
+  const width = 3840, height = 2160;
+  const columns = planColumnWindows(width, 2, tileOverlap(174));
+  const window = planModelExecution(model(), columns.inputWidth, height, { fuseConvPool: true });
+  const single = planLayeredImage(window, width, height, 64, 256);
+  const split = planLayeredImage(window, width, height, 64, 256, columns.windows, columns.overlap);
+  assert.equal(split.arenaBytes, single.arenaBytes);
+  assert.ok(split.arenaBytes < planLayeredImage(imagePlan(width, height), width, height, 64, 256).arenaBytes * 0.6);
+  assert.equal(split.jobs.length, single.jobs.length * 2);
+  assert.deepEqual(split.jobs.map(({ column }) => column),
+    [...single.jobs.map(() => 0), ...single.jobs.map(() => 1)]);
+  assert.equal(split.overlap, columns.overlap);
+});
 
 test('Large keeps its half-resolution intermediates in range while splitting the lower graph', () => {
   const width = 1920, height = 1080;
@@ -188,6 +246,78 @@ function budgetDevice() {
   };
   return device;
 }
+
+test('allocation failure of the long bands falls back to short bands', async () => {
+  // One allocation may hold at most 122 MiB: every long-band arena of Standard
+  // 1920x1080 exceeds it, and the 32-row arena fits.
+  const device = budgetDevice();
+  const createBuffer = device.createBuffer;
+  let outOfMemory = false;
+  device.createBuffer = (descriptor) => {
+    if (descriptor.size > 122 * mib) outOfMemory = true;
+    return createBuffer(descriptor);
+  };
+  device.popErrorScope = async () => {
+    const error = outOfMemory ? { message: 'out of memory' } : null;
+    outOfMemory = false;
+    return error;
+  };
+  const executor = new NativeUNetExecutor(device, model(false, 'rt_hdr_alb_nrm'), { precision: 'fp16' });
+  await executor.prepare();
+  const prepared = await executor.prepareLayered(1920, 1080, true, 'pu', () => true, [], () => 0);
+  assert.ok(prepared && !prepared.workspace);
+  const bands = prepared.bands.map(({ plan }) => plan.band);
+  assert.ok(bands.includes(32), `compiled bands ${bands}`);
+  const workspace = await executor.activateLayered(prepared, () => true, () => {});
+  assert.ok(workspace);
+  assert.ok(workspace.plan.band < 64, `activated band ${workspace.plan.band}`);
+  executor.dispose();
+});
+
+test('short bands keep the column count of the long bands that failed to allocate', async () => {
+  // Standard 3280x1845 picks two columns for long bands, all above 188 MiB;
+  // two columns of 32 rows fit, one column does not at any band.
+  const device = budgetDevice();
+  const createBuffer = device.createBuffer;
+  let outOfMemory = false;
+  device.createBuffer = (descriptor) => {
+    if (descriptor.size > 188 * mib) outOfMemory = true;
+    return createBuffer(descriptor);
+  };
+  device.popErrorScope = async () => {
+    const error = outOfMemory ? { message: 'out of memory' } : null;
+    outOfMemory = false;
+    return error;
+  };
+  const executor = new NativeUNetExecutor(device, model(false, 'rt_hdr_alb_nrm'), { precision: 'fp16' });
+  await executor.prepare();
+  const prepared = await executor.prepareLayered(3280, 1845, true, 'pu', () => true, [], () => 0);
+  assert.ok(prepared && !prepared.workspace);
+  assert.deepEqual([...new Set(prepared.bands.map(({ plan }) => plan.columns.length))], [2]);
+  const workspace = await executor.activateLayered(prepared, () => true, () => {});
+  assert.ok(workspace);
+  assert.equal(workspace.plan.columns.length, 2);
+  assert.ok(workspace.plan.band < 64, `activated band ${workspace.plan.band}`);
+  executor.dispose();
+});
+
+test('a strip profile that fails during setup releases what it created', async () => {
+  const device = budgetDevice();
+  device.createQuerySet = ({ count }) => ({ count, destroy() {} });
+  const executor = new NativeUNetExecutor(device, model(true), { precision: 'fp16' });
+  await executor.prepare();
+  const workspace = await executor.activateLayered(
+    await executor.prepareLayered(1920, 1080, true, 'pu', () => true, [], () => 0), () => true, () => {});
+  const before = executor.getResourceInfo().byKind;
+  const createBuffer = device.createBuffer;
+  device.createBuffer = () => { throw new Error('resolve buffer failed'); };
+  assert.throws(() => workspace.createProfile(), /resolve buffer failed/);
+  device.createBuffer = createBuffer;
+  const after = executor.getResourceInfo().byKind;
+  assert.equal(after['gpu-query-set']?.live ?? 0, before['gpu-query-set']?.live ?? 0);
+  assert.ok((after['gpu-query-set']?.created ?? 0) > 0, 'a query set was created before the failure');
+  executor.dispose();
+});
 
 test('a strip workspace allocated ahead counts the resident workspace toward the budget', async () => {
   const device = budgetDevice();

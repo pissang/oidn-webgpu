@@ -8,7 +8,7 @@ import { hdrForwardWGSL, hdrInverseWGSL, type HDRTransfer } from '../hdrTransfer
 import { sanitizeWGSL } from '../sanitize.js';
 import type { ValidatedUNetModel } from '../modelSpec.js';
 import type { NativeUNetCore, NativeUNetPrecision } from '../nativeUNetCore.js';
-import { OIDN_TILE_ALIGNMENT, planTileGrid } from '../tileScheduler.js';
+import { OIDN_TILE_ALIGNMENT, planTileGrid, tileOverlap } from '../tileScheduler.js';
 import type { RecordedBuffer, RecordingDevice } from './recordingDevice.js';
 
 export interface NativeDenoiseOptions {
@@ -169,7 +169,7 @@ export function recordDenoiseExecution(
   }
   const output = storageBuffer(device, 'oidn/external/output', imageBytes) as RecordedBuffer;
 
-  const overlap = alignUp(model.spec.receptiveField / 2, OIDN_TILE_ALIGNMENT);
+  const overlap = tileOverlap(model.spec.receptiveField);
   const plan = planTileGrid(
     width,
     height,

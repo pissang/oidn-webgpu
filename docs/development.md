@@ -43,7 +43,7 @@ The browser and native runtimes share one TypeScript core. The native build comp
 
 | Compiled into the native core (shared) | Browser-only |
 | --- | --- |
-| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layeredPlan.ts`, `src/layeredExecution.ts`, `src/layeredPacing.ts`, `src/layeredShaders.ts`, `src/quality.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
+| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layeredPlan.ts`, `src/layeredExecution.ts`, `src/layeredPacing.ts`, `src/layeredShaders.ts`, `src/deprecation.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
 
 Consequences:
 
@@ -60,7 +60,8 @@ Consequences:
 | `src/main.ts` | Main npm entry (`oidn-webgpu`), `loadDenoiser`, deprecated wrappers and re-exports |
 | `src/advanced.ts` | `oidn-webgpu/advanced` low-level exports |
 | `src/UNet.ts` | `Denoiser` (deprecated alias `UNet`), `DenoiserOptions`, `denoise`, deprecated `tileExecute`, `prepareForImage`, runtime info, profiling |
-| `src/denoiserConfig.ts` | Option normalization (deprecated aliases, experimental fields) and the tiling policy |
+| `src/denoiserConfig.ts` | Option normalization (deprecated aliases, experimental fields, per-call `priority`) and the tiling policy |
+| `src/deprecation.ts` | Deprecation warning texts, once-per-page logging and the injectable sink tests use |
 | `src/denoiseSession.ts` | Per-denoiser state shared by runs: backends, tile planners, strip routes, device-loss monitor |
 | `src/denoiseRun.ts` | One `denoise` run: input preparation, route selection (none, tiles, strips), scheduling, abort and settlement |
 | `src/defaultGPUTilePlanner.ts`, `src/layered*.ts` | Automatic GPU routing: row-strip layouts, budget, pacing and shaders, and automatic larger tiles |
@@ -80,11 +81,12 @@ Consequences:
 
 ### Browser tiling internals
 
-User-facing tiling behavior is in [Tiling and scheduling](web.md#tiling-and-scheduling). Implementation details that it leaves out (`src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layered*.ts`):
+User-facing tiling behavior is in [Sharing the GPU](web.md#sharing-the-gpu). Implementation details that it leaves out (`src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layered*.ts`):
 
-- **Row strips** compute the full-resolution layers in row bands and the downsampled layers over the whole image. The estimated library peak (weights, workspace, output) must fit 448 MiB. Device limits (`maxBufferSize`, `maxStorageBufferBindingSize`, `maxComputeWorkgroupsPerDimension`) and buffer-offset alignment also bound the layout. The library tries shorter strips when a layout exceeds a limit or allocation fails; if none fits, that size uses rectangular tiles for the rest of the denoiser's lifetime. On an Apple M4 Max, strips took 6–10% longer than one whole-image tile.
-- **Adaptive rectangular tiles** (`'auto'` and `'tiles'`) start at 432 pixels. The smoothed P75 GPU time of completed tiled runs moves the edge toward `targetSubmitMs` in 16-pixel steps between 256 and 512. Cold first tiles, cancelled runs and single-tile runs are ignored, and each layout is kept for at least two runs. Tiles are balanced, add `tileOverlap` only on shared edges, and use at most two input tile sizes.
-- **Automatic larger tiles** (`'auto'` only): after skipping the first frame after workspace creation, two completed, unprofiled frames choose larger tiles, using up to 256 MiB of library buffers within the device limits.
+- **Row strips** compute the full-resolution layers in row bands and the downsampled layers over the whole image. The estimated library peak (weights, workspace, output) must fit 448 MiB. The saved half- and quarter-resolution features dominate the workspace and scale with the width, so when the full width does not fit, the image is split into the fewest columns (at most `LAYERED_MAX_COLUMNS`, 4) whose shared input window fits. Windows follow the rectangular-tile alignment and overlap rules (`planColumnWindows` in `src/tileScheduler.ts`), and the columns replay one window's jobs in order in the same arena, so output stays bit-identical to the whole image. Device limits (`maxBufferSize`, `maxStorageBufferBindingSize`, `maxComputeWorkgroupsPerDimension`) and buffer-offset alignment also bound the layout. The library tries shorter strips when a layout exceeds a limit or allocation fails; if none fits, that size uses rectangular tiles for the rest of the denoiser's lifetime. On an Apple M4 Max, strips took 6–10% longer than one whole-image tile.
+- **Adaptive rectangular tiles** start at 432 pixels. The smoothed P75 GPU time of completed tiled runs moves the edge toward `targetSubmitMs` in 16-pixel steps between 256 and 512. Cold first tiles, cancelled runs and single-tile runs are ignored, and each layout is kept for at least two runs. Tiles are balanced, add the overlap (half the receptive field, rounded up to 16 pixels) only on shared edges, and use at most two input tile sizes.
+- **Fixed tiles for checks:** the internal fourth `Denoiser` constructor argument, `{ tileSize }`, forces rectangular tiles of that edge on `'responsive'` calls, without strips, growth or adaptation. `scripts/tileGpuCheck.mjs`, the benchmarks and the unit tests use it; it is not public API.
+- **Automatic larger tiles** (GPU buffers on the WGSL engine, not alpha runs): after skipping the first frame after workspace creation, two completed, unprofiled frames choose larger tiles, using up to 256 MiB of library buffers within the device limits.
 - **`prepareForImage` staging:** prepared strips are allocated ahead only when they and the resident strips together fit the 448 MiB budget; otherwise it only compiles, and the next `denoise` of that size allocates after releasing the previous strips. Strip preparations of one denoiser are serialized, and only the latest prepared size stays staged. A run that takes rectangular tiles releases staged strip buffers but keeps their compiled shaders. The resident strip workspace and `output.data` of the current size stay valid until the next `denoise` of the prepared size takes over.
 
 ## Commands
@@ -363,7 +365,7 @@ Windows builds use PowerShell to keep Git Bash's `link.exe` out of the MSVC link
 | --- | --- | --- |
 | `README.md` | Everyone; npm package page | Runtimes, weights table, doc index |
 | `docs/web.md` | Browser API users | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseRun.ts`, `src/tileScheduler.ts`, `package.json` `exports` |
-| `docs/migration-0.7.md` | Browser users upgrading from 0.6 | Deprecated forms in `src/main.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`; `CHANGELOG.md` `[0.7.0]` |
+| `docs/migration-0.7.md` | Browser users upgrading from 0.6 | Deprecated forms in `src/main.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`; `src/deprecation.ts`; `CHANGELOG.md` `[Unreleased]` |
 | `native/README.md` | Rust, C and C++ users; also shipped as the package README | `native/src/denoiser.rs`, `native/src/gpu_capi/`, `native/include/`, `scripts/native-build.mjs` |
 | `native/examples/gpu-integration.md` | C API hosts adapting an existing renderer; shipped with native examples | `native/include/oidn_webgpu_gpu.h`, platform headers and native host examples |
 | `native/examples/gpu-integration.md#windows-cuda-adapter` | CUDA renderer developers | `native/include/oidn_webgpu_cuda.hpp`, `native/cuda/`, `native/examples/cuda_dx12_gpu.cu` |

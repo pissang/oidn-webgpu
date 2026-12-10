@@ -150,18 +150,14 @@ async function main() {
 
         for (let cycle = 0; cycle < cycles; cycle++) {
           device.pushErrorScope('validation');
-          const unet = await module.initUNetFromBuffer(
-            model.slice(0),
-            { device },
-            {
-              aux: false,
-              hdr: true,
-              engine,
-              precision: requiredFeatures.length ? 'fp16' : 'fp32',
-              maxTileSize: 128,
-              dynamicTile: false
-            }
-          );
+          // Fixed 128 px tiles exercise several tile shapes; the fourth
+          // constructor argument is the library's internal tile edge seam.
+          const unet = new module.Denoiser(module.parseTZA(model.slice(0)), device, {
+            hdr: true,
+            precision: requiredFeatures.length ? 'fp16' : 'fp32',
+            experimental: { engine }
+          }, { tileSize: 128 });
+          await unet.prepare();
           for (const shape of shapes) {
             const values = new Float32Array(shape.width * shape.height * 4);
             values.fill(0.25 + cycle * 0.001);

@@ -1,9 +1,11 @@
 import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
-  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_PARAM_ALLOWANCE, layeredMinimumArena, planLayeredImage, splitLayeredDispatches,
-  type LayeredPlan
+  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_MAX_COLUMNS, LAYERED_MIN_PREFERRED_BAND, LAYERED_PARAM_ALLOWANCE,
+  layeredMinimumArena, planLayeredImage,
+  splitLayeredDispatches, type LayeredPlan
 } from './layeredPlan.js';
+import { planColumnWindows, tileOverlap } from './tileScheduler.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
   BufferUsage,
@@ -17,7 +19,6 @@ import {
   type OIDNGPUQuerySet
 } from './gpuTypes.js';
 import type { ValidatedUNetModel } from './modelSpec.js';
-import type { Quality } from './quality.js';
 import {
   createInputPackShader,
   NativeUNetCore,
@@ -75,6 +76,13 @@ interface CompiledLayered {
  * belongs to the first band; releasing it leaves the bands to allocate at
  * activation.
  */
+/** Column windows of a strip layout and the network plan of one window. */
+interface LayeredWindows {
+  image: ReturnType<typeof planModelExecution>;
+  windows: ReturnType<typeof planColumnWindows>['windows'];
+  overlap: number;
+}
+
 export type PreparedLayered = { workspace?: LayeredExecution; bands: readonly CompiledLayered[] };
 
 /** Hooks of the denoise run that owns a CPU execution. */
@@ -98,14 +106,10 @@ export class NativeUNetExecutor extends NativeUNetCore {
   /** The latest CPU run; an aborted run can leave its readback map in flight. */
   private _cpuRun?: Promise<void>;
 
-  /**
-   * @param options `quality` is accepted for parity with the native tiers;
-   * every tier currently uses the `high` kernels.
-   */
   constructor(
     device: GPUDevice,
     model: ValidatedUNetModel,
-    options?: NativeUNetOptions & { quality?: Quality }
+    options?: NativeUNetOptions
   ) {
     super(asOIDNDevice(device), model, options, true);
   }
@@ -263,23 +267,45 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const { limits } = device;
     const miss = this._layeredMiss;
     if (miss?.width === width && miss.height === height && miss.band === bandOverride) return undefined;
-    const image = planModelExecution(
-      this._model, Math.ceil(width / 16) * 16, Math.ceil(height / 16) * 16, this._convPoolOptions()
-    );
-    const minimum = layeredMinimumArena(image, limits.minStorageBufferOffsetAlignment);
     const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
     const outputBytes = Math.max(80, width * height * 16);
-    if (minimum === undefined || minimum > limits.maxBufferSize ||
-        outputBytes > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
-        minimum + weightBytes + outputBytes + LAYERED_PARAM_ALLOWANCE > LAYERED_BUDGET) {
+    const candidates = outputBytes > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)
+      ? [] : this._layeredWindows(width, height, weightBytes + outputBytes);
+    if (!candidates.length) {
       this._layeredMiss = { width, height, band: bandOverride };
       return undefined;
     }
-    return this._compileLayered(image, width, height, weightBytes, hdr, transfer, isCurrent, tileShapes, conversionBytes, bandOverride);
+    return this._compileLayered(candidates, width, height, weightBytes, hdr, transfer, isCurrent, tileShapes, conversionBytes, bandOverride);
+  }
+
+  /**
+   * Column counts, fewest first, whose window can hold its saved features
+   * within the strip budget. More slices recompute their seams.
+   */
+  private _layeredWindows(width: number, height: number, fixedBytes: number) {
+    const { limits } = this._device as unknown as GPUDevice;
+    const overlap = tileOverlap(this._model.spec.receptiveField);
+    const candidates: LayeredWindows[] = [];
+    let narrowest = Infinity;
+    for (let count = 1; count <= LAYERED_MAX_COLUMNS; count++) {
+      const columns = planColumnWindows(width, count, overlap);
+      // Alignment can widen a window over fewer columns; a later count may still be narrower.
+      if (columns.inputWidth >= narrowest) continue;
+      narrowest = columns.inputWidth;
+      const image = planModelExecution(
+        this._model, columns.inputWidth, Math.ceil(height / 16) * 16, this._convPoolOptions()
+      );
+      const minimum = layeredMinimumArena(image, limits.minStorageBufferOffsetAlignment);
+      if (minimum === undefined) break;
+      if (minimum <= limits.maxBufferSize && minimum + fixedBytes + LAYERED_PARAM_ALLOWANCE <= LAYERED_BUDGET) {
+        candidates.push({ image, windows: columns.windows, overlap: columns.overlap });
+      }
+    }
+    return candidates;
   }
 
   private async _compileLayered(
-    image: ReturnType<typeof planModelExecution>,
+    candidates: readonly LayeredWindows[],
     width: number,
     height: number,
     weightBytes: number,
@@ -297,50 +323,69 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const large = this._model.spec.family === 'oidn-unet-large';
     const forceMiddleRows = large && width * height >= 1920 * 1080;
     const availableBands = large && width === 1920 && height === 1080 ? LAYERED_BANDS.slice(1) : LAYERED_BANDS;
-    for (const band of bandOverride === undefined ? availableBands : [bandOverride]) {
-      if (!isCurrent() || this._disposed) return undefined;
-      const layout = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment);
-      if (!layout) return undefined;
-      const plan = splitLayeredDispatches(layout, forceMiddleRows);
-      const peak = weightBytes + plan.arenaBytes + plan.outputBytes +
-        Math.max(LAYERED_PARAM_ALLOWANCE, stride * plan.jobs.length);
-      if (peak > LAYERED_BUDGET || plan.arenaBytes > limits.maxBufferSize ||
-          plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
-          stride * plan.jobs.length > limits.maxBufferSize) continue;
+    // Columns are tried fewest first with long bands, then with short bands; a
+    // count whose layouts all exceed a limit falls through to more columns.
+    // Each pass contributes the bands of its first fitting count, so a failed
+    // allocation can still fall back to short bands, as without columns. The
+    // short pass starts at the count the long pass chose: fewer columns need
+    // a larger arena than the one that just failed.
+    const passes = bandOverride === undefined
+      ? [availableBands.filter((band) => band >= LAYERED_MIN_PREFERRED_BAND),
+          availableBands.filter((band) => band < LAYERED_MIN_PREFERRED_BAND)]
+      : [[bandOverride]];
+    let firstCandidate = 0;
+    for (const passBands of passes) for (const [index, { image, windows, overlap }] of candidates.entries()) {
+      if (index < firstCandidate) continue;
+      const passStart = bands.length;
+      for (const band of passBands) {
+        if (!isCurrent() || this._disposed) return undefined;
+        const layout = planLayeredImage(image, width, height, band, limits.minStorageBufferOffsetAlignment, windows, overlap);
+        if (!layout) return undefined;
+        const plan = splitLayeredDispatches(layout, forceMiddleRows);
+        const peak = weightBytes + plan.arenaBytes + plan.outputBytes +
+          Math.max(LAYERED_PARAM_ALLOWANCE, stride * plan.jobs.length);
+        if (peak > LAYERED_BUDGET || plan.arenaBytes > limits.maxBufferSize ||
+            plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
+            stride * plan.jobs.length > limits.maxBufferSize) continue;
 
-      const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, (node, shape) => {
-        const spec = this._nodePipelineSpec(node, node.id === image.spec.output);
-        const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
-          ? node.conv.id : node.id;
-        const packed = this._packedConvs.get(convId);
-        return {
-          spec, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, 0),
-          weights: packed?.weights as GPUBuffer | undefined,
-          bias: packed?.bias as GPUBuffer | undefined
-        };
-      }, (node, layout) => this._nodePipelineSpec(node, node.id === image.spec.output, undefined, layout));
-      if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
-      const specs = new Map(jobs.flatMap(({ pipeline, alpha }) => alpha ? [pipeline, alpha] : [pipeline])
-        .map((pipeline) => [pipeline.key, pipeline]));
-      const pipelines = new Map(await Promise.all([...specs.values()].map(async ({ key, code }) =>
-        [key, await this._pipelineAsync(key, code) as GPUComputePipeline] as const
-      )));
-      if (!isCurrent() || this._disposed) return undefined;
-      const compiled = { plan, width, height, jobs, pipelines };
-      // The resident workspace stays allocated until activation, so it counts
-      // toward the peak; otherwise allocation waits for activation to release it.
-      const resident = this._layered?.bytes ?? 0;
-      if (!bands.length && peak + resident + this._tileWorkspaceBytes(tileShapes) + conversionBytes() <= LAYERED_BUDGET) {
-        const workspace = await this._allocateLayered(compiled);
-        if (!isCurrent() || this._disposed) {
-          workspace?.dispose();
-          return undefined;
+        const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, (node, shape) => {
+          const spec = this._nodePipelineSpec(node, node.id === image.spec.output);
+          const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
+            ? node.conv.id : node.id;
+          const packed = this._packedConvs.get(convId);
+          return {
+            spec, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, 0),
+            weights: packed?.weights as GPUBuffer | undefined,
+            bias: packed?.bias as GPUBuffer | undefined
+          };
+        }, (node, layout) => this._nodePipelineSpec(node, node.id === image.spec.output, undefined, layout));
+        if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
+        const specs = new Map(jobs.flatMap(({ pipeline, alpha }) => alpha ? [pipeline, alpha] : [pipeline])
+          .map((pipeline) => [pipeline.key, pipeline]));
+        const pipelines = new Map(await Promise.all([...specs.values()].map(async ({ key, code }) =>
+          [key, await this._pipelineAsync(key, code) as GPUComputePipeline] as const
+        )));
+        if (!isCurrent() || this._disposed) return undefined;
+        const compiled = { plan, width, height, jobs, pipelines };
+        // The resident workspace stays allocated until activation, so it counts
+        // toward the peak; otherwise allocation waits for activation to release it.
+        const resident = this._layered?.bytes ?? 0;
+        if (!bands.length && peak + resident + this._tileWorkspaceBytes(tileShapes) + conversionBytes() <= LAYERED_BUDGET) {
+          const workspace = await this._allocateLayered(compiled);
+          if (!isCurrent() || this._disposed) {
+            workspace?.dispose();
+            return undefined;
+          }
+          if (workspace) return { workspace, bands: [compiled] };
         }
-        if (workspace) return { workspace, bands: [compiled] };
+        // The preferred band may fit after releasing P1. Compile the fallback
+        // bands now as well so activation never has to compile a shader.
+        bands.push(compiled);
       }
-      // The preferred band may fit after releasing P1. Compile the fallback
-      // bands now as well so activation never has to compile a shader.
-      bands.push(compiled);
+      if (bands.length > passStart) {
+        firstCandidate = index;
+        break;
+      }
     }
     if (bands.length) return { bands };
     this._layeredMiss = { width, height, band: bandOverride };

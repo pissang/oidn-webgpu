@@ -4,44 +4,43 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
-### Changed
-
-- `denoiseAlpha: true` runs on GPU buffers use row strips like RGB runs, instead of rectangular tiles. RGB and alpha runs of one image size share the strip workspace, which compiles both conversions, so switching between them compiles nothing.
-- The deprecated `maxTileSize`, `dynamicTile: false` and `wholeImage: false`, and the `tileOverlap` option, no longer disable row strips, so code written for 0.6 gets the default row-strip speed-up. `maxTileSize` and `dynamicTile: false` still size rectangular tiles when strips do not apply, and `tileOverlap` applies to rectangular tiles only. `wholeImage: false` now means `tiling: 'auto'`, as in 0.6, instead of `tiling: 'tiles'`. Row strips can use up to the 448 MiB library buffer budget; use `tiling: 'tiles'` or `tiling: { tileSize }` to opt out. See [Migrate from 0.6 to 0.7](docs/migration-0.7.md#deprecated-forms).
-
-## [0.7.0] - 2026-12-10
-
-0.7.0 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and simpler options. The names follow the native `Denoiser` and `DenoiserOptions`. Every earlier form keeps working and is deprecated; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).
+0.7.1 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2. 0.7.1 supersedes 0.7.0, which is deprecated. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).
 
 ### Added
 
-- `loadDenoiser(source, options)` loads weights from a URL string, a `URL`, an `ArrayBuffer` or a `Uint8Array` and resolves to a `Denoiser`. `options` is `DenoiserOptions`, which includes `device`; `aux` defaults to what the weights expect, and an explicit mismatch still throws. A non-OK HTTP status rejects.
-- `denoiser.denoise({ color, albedo, normal }, options)` returns a promise of `{ output, stats, profile }`. It takes an `AbortSignal` (`signal`); aborting rejects with a `DOMException` named `AbortError`, and input validation errors reject instead of throwing. `stats` holds the statistics of that run and `profile: true` returns per-layer GPU timings. See [Run: `denoise`](docs/web.md#run-denoise).
-- Spatial partitioning with `tiling: 'auto' | 'none' | 'tiles' | { tileSize }` as a `DenoiserOptions` default and per `denoise` and `prepareForImage` call. `'none'` processes the whole image as one tile when it fits the device's buffer and dispatch limits and otherwise falls back to `'auto'` instead of failing. `'tiles'` uses rectangular tiles that adapt between 256 and 512 pixels; `{ tileSize: N }` uses fixed, deterministic tiles of edge N without row strips. `stats.tiling` and `getRuntimeInfo().lastExecution.tiling` report `'none'`, `'tiles'` or `'strips'`.
-- `DenoiserOptions.targetSubmitMs` (default 16) sets the GPU time per submission for rectangular tiles and row strips.
+- `loadDenoiser(source, options)` loads weights from a URL string, a `URL`, an `ArrayBuffer` or a `Uint8Array` and resolves to a `Denoiser`. `options` is `DenoiserOptions`, which includes `device`. `aux` is inferred from the weights. A non-OK HTTP status rejects.
+- `denoiser.denoise({ color, albedo, normal }, options)` returns a promise of `{ output, stats, profile }`. It takes an `AbortSignal` (`signal`); aborting rejects with a `DOMException` named `AbortError`, and input validation errors reject instead of throwing. `profile: true` returns per-layer GPU timings. See [Run: `denoise`](docs/web.md#run-denoise).
+  - `priority: 'responsive' | 'throughput'` (default `'responsive'`), also on `prepareForImage`. `'responsive'` splits the image into the whole image, row strips or rectangular tiles so each submission takes about `targetSubmitMs`. `'throughput'` submits the whole image at once when it fits the device's buffer and dispatch limits and otherwise falls back to `'responsive'`. See [Sharing the GPU](docs/web.md#sharing-the-gpu).
+  - `inputScale` multiplies HDR color before the transfer function and divides the output by it, as in OIDN. It defaults to the average log luminance scale for CPU input and 1 for GPU input, and applies on every route.
+  - `progress({ output, region, data, index, count })` reports each part; `data` holds the pixels of `region` for CPU input.
+  - `stats` is `{ route, parts, durationMs, submitMs }`: the route that ran (`'whole'`, `'strips'` or `'tiles'`), the number of parts, the wall time and the time per submission from encoding to queue completion, which includes CPU encoding and queue waits.
+- `DenoiserOptions.targetSubmitMs` (default 16) sets the GPU time per submission of `'responsive'` calls.
 - `DenoiserOptions.experimental` groups `engine`, `kernel`, `gemm` and `subgroupMatrix`, which are not covered by semver.
+- `getRuntimeInfo()` reports `aux`, `hdr` and `targetSubmitMs`, and `debug` groups the kernel configuration, the WebNN support report and the tile controller. `lastExecution` adds `route`, `parts` and `submitMs` to the 0.6 grid fields.
 - The `oidn-webgpu/advanced` entry point exports the low-level APIs: `parseTZA`, model descriptors and validation, graph and tile planning, `NativeUNetExecutor` and `WebNNUNetExecutor`. The package now has an `exports` map; existing `lib/*`, `dist/*` and `src/*` deep imports keep resolving, and `require('oidn-webgpu')` loads the UMD bundle.
-- `getRuntimeInfo()` reports `aux`, `hdr`, the default `tiling` and `targetSubmitMs`.
-- Browser `quality` accepts `'high'` (default), `'balanced'`, and `'fast'`, corresponding to native `Quality::High`, `Quality::Balanced`, and `Quality::Fast`. Browser `'balanced'` and `'fast'` currently use the `'high'` policy.
 
 ### Changed
 
-- Default FP16 browser tiling runs an image that needs more than one tile as full-width row strips from its first frame. Strips process the downsampled layers over the whole image and recompute almost no tile overlap. They use a fixed 448 MiB library buffer budget and are subject to device limits; other images use rectangular tiles that grow from warmed GPU timings. The object form of `dynamicTile` keeps this automatic routing, and `prepareForImage` prepares the strips. See [Tiling and scheduling](docs/web.md#tiling-and-scheduling) and [Default tiling performance](#default-tiling-performance).
-- GPU buffer inputs are documented to need `STORAGE | COPY_SRC` usage in every case, because the library picks single-tile, row-strip or tiled execution at run time.
+- Default FP16 browser runs process an image larger than one tile as row strips from its first frame, for RGB and `denoiseAlpha` runs alike. Strips process the downsampled layers over the whole image and recompute almost no tile overlap. They use a fixed 448 MiB library buffer budget and are subject to device limits; an image too wide for full-width strips is split into up to four columns of strips, so 3840 × 2160 runs as strips with every built-in weight. Other images use rectangular tiles that grow from warmed GPU timings. `prepareForImage` prepares the strips. See [Sharing the GPU](docs/web.md#sharing-the-gpu) and [Default tiling performance](#default-tiling-performance).
+- GPU buffer inputs need `STORAGE | COPY_SRC` usage in every case, because the library picks the route at run time.
+- Each deprecated option or call logs one `console.warn` per page that names its replacement and links the migration guide.
 
 ### Deprecated
 
-These forms keep working without warnings. Replacements:
+These forms keep working and log a warning. Replacements:
 
-- `tileExecute({ ..., done, error })` and its returned abort function: use `await denoise(inputs, { signal, ... })`. `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`.
-- `wholeImage`: use `tiling`. `true` is `'none'` and `false` is `'tiles'`; `tiling` takes precedence. `wholeImage: true` now falls back to automatic tiling when the image exceeds the device limits instead of failing.
+- `tileExecute({ ..., done, error })` and its returned abort function: use `await denoise(inputs, { signal, ... })`. `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`. `tileExecute` keeps its 0.6 contract, including the positional `progress(output, tileData, tile, index, count)`.
+- `wholeImage`: use `priority`. `true` is `'throughput'` and `false` is the default `'responsive'`; `priority` wins when both are given. `wholeImage: true` falls back to the `'responsive'` route when the image exceeds the device limits instead of failing.
 - `initUNetFromURL` and `initUNetFromBuffer`: use `loadDenoiser(source, { device, ...options })`. Both wrappers accept `(source, options)` and the 0.6 form `(source, { device }, options)`; a third argument selects the 0.6 form. `initUNetFromURL` keeps not checking the HTTP status.
-- The `UNet` class name: use `Denoiser`. `UNet` is the same class, so `instanceof` works with either name.
-- The `UNetOptions`, `UNetExecutionStats` and `UNetEngineSetting` types: use `DenoiserOptions`, `DenoiseStats` and `EngineSetting`.
+- An explicit `aux`: remove it. A value that does not match the weights still throws.
 - Top-level `engine`, `kernel`, `gemm` and `subgroupMatrix`: use `experimental: { ... }`, which wins when both are given.
-- `maxTileSize` and `dynamicTile`: replace `maxTileSize: N` with `dynamicTile: false` by `tiling: { tileSize: N }`, and `maxTileSize` used to opt out of row strips by `tiling: 'tiles'` (adaptive tiles cap at 512 pixels). Remove `dynamicTile: true`. Use `targetSubmitMs` instead of `dynamicTile.targetTileTimeMs`. Both options keep their behavior when `tiling` is not given; an explicit `tiling`, as the default or per call, takes precedence. The object fields of `dynamicTile` keep tuning adaptive tiles, and `targetTileTimeMs` applies when `targetSubmitMs` is not set.
 - `profileNextExecution()` and `getLastExecutionProfile()`: use `denoise(inputs, { profile: true })` and read `profile` from the result.
-- Low-level exports from `oidn-webgpu` (`parseTZA`, `planTileGrid`, `detectUNetModelSpec`, `validateUNetModel`, `OIDN_UNET_*_SPEC`, `optimizeModelGraph`, `planModelExecution`, `NativeUNetExecutor`, `resolveNativeUNetPrecision`, `selectSubgroupMatrixConfig`, `WebNNUNetExecutor` and their types): import them from `oidn-webgpu/advanced`.
+- `maxTileSize`, `dynamicTile` and `tileOverlap` on `tileExecute` and `prepareForImage` have no effect; remove them. `targetSubmitMs` replaces `dynamicTile.targetTileTimeMs`.
+- `getRuntimeInfo().kernel`, `.webnn` and `.dynamicTile`: read them under `debug` (`debug.tileController` for `dynamicTile`). `lastExecution.tileCount` and `.tileTimeMs`: use `parts` and `submitMs`. Reading these fields logs no warning.
+- These names log no warning because they are type-only or import-only:
+  - The `UNet` class name: use `Denoiser`. `UNet` is the same class, so `instanceof` works with either name.
+  - The `UNetOptions`, `UNetExecutionStats` and `UNetEngineSetting` types: use `DenoiserOptions`, `DenoiseExecutionInfo` and `EngineSetting`.
+  - Low-level exports from `oidn-webgpu` (`parseTZA`, `planTileGrid`, `detectUNetModelSpec`, `validateUNetModel`, `OIDN_UNET_*_SPEC`, `optimizeModelGraph`, `planModelExecution`, `NativeUNetExecutor`, `resolveNativeUNetPrecision`, `selectSubgroupMatrixConfig`, `WebNNUNetExecutor` and their types): import them from `oidn-webgpu/advanced`.
 
 ### Fixed
 
@@ -52,7 +51,7 @@ These forms keep working without warnings. Replacements:
 
 ### Default tiling performance
 
-Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.0 with default options (FP16, automatic tiling) after the layout settles. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
+Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.1 with default options (FP16, `'responsive'` routing) after the layout settles. The 0.7.1 column was measured on an earlier build that picks the same strip layouts at these sizes. Measurements use Chrome 158 on an Apple M4 Max with GPU-resident HDR color, albedo and normal buffers; both versions ran in the same session, alternating in ABBA/BAAB order with 84 samples each.
 
 | Resolution | Small | Standard | Large |
 | --- | ---: | ---: | ---: |
@@ -61,7 +60,7 @@ Cells show median end-to-end latency in milliseconds for 0.6.2 → 0.7.0 with de
 | 1920 × 1080 | 52.50 → 25.40 | 106.30 → 56.50 | 481.05 → 162.50 |
 | 2560 × 1440 | 84.60 → 48.05 | 183.20 → 101.10 | 1044.35 → 320.05 |
 
-Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses row strips and includes their shader compilation, about 140–170 ms on an NVIDIA RTX 4060 Laptop GPU with D3D12; call `prepareForImage` during loading to compile them earlier. Over the first eight cold frames, total latency fell by 3–46% relative to 0.6.2 on that GPU, and for Large at 1920 × 1080 on the M4 Max the first frame fell from 309 to 216 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to whole-image processing in all measured cases.
+Small and Standard ran about 1.6–2.1× as fast, and Large 2.0–3.3×. The first frame of a new denoiser and image size already uses row strips and includes their shader compilation, about 140–170 ms on an NVIDIA RTX 4060 Laptop GPU with D3D12; call `prepareForImage` during loading to compile them earlier. Over the first eight cold frames, total latency fell by 3–46% relative to 0.6.2 on that GPU, and for Large at 1920 × 1080 on the M4 Max the first frame fell from 309 to 216 ms. On an NVIDIA RTX 4060 Laptop GPU (Chrome 158, D3D12), settled median latency fell by a median of 49% across all seven built-in weights from 640 × 360 to 2560 × 1440, with no slower case. Default output is bit-identical to whole-image processing in all measured cases. At 3840 × 2160 on the M4 Max with GPU-buffer input, which 0.6.2 ran as rectangular tiles, column strips took 105 ms with Small, 209 ms with Standard and 635 ms with Large, against 198, 370 and 1099 ms for 512-pixel tiles, with identical output.
 
 ## [0.6.2] - 2026-12-02
 
@@ -264,8 +263,7 @@ oidn-web 0.4.0 replaces the TensorFlow.js inference stack with a purpose-built, 
 - When supplying an existing `GPUDevice`, request `shader-f16` before creating the device if FP16 inference is desired.
 - Set `dynamicTile: false` to restore fixed-size tiling.
 
-[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/v0.7.0...HEAD
-[0.7.0]: https://github.com/pissang/oidn-webgpu/compare/v0.6.2...v0.7.0
+[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/v0.6.2...HEAD
 [0.6.2]: https://github.com/pissang/oidn-webgpu/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/pissang/oidn-webgpu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/pissang/oidn-webgpu/compare/v0.5.0...v0.6.0

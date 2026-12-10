@@ -1,32 +1,37 @@
 import type { DefaultGPUTilePlanner } from './defaultGPUTilePlanner.js';
 import { tileInputShapes } from './defaultGPUTilePlanner.js';
-import type { ResolvedTiling } from './denoiserConfig.js';
+import type { ResolvedRoute } from './denoiserConfig.js';
 import type { DenoiseSession } from './denoiseSession.js';
 import type { LayeredExecution } from './layeredExecution.js';
 import type { NativeUNetExecutionProfile } from './nativeUNet.js';
-import { Tile, avgLogLum } from './process.js';
+import { avgLogLum } from './process.js';
 import { OIDN_TILE_ALIGNMENT, planTileGrid, type TilePlan } from './tileScheduler.js';
 import type { GPUTileInputs } from './tileProcessor.js';
 import type {
+  DenoiseExecutionInfo,
   DenoiseImage,
   DenoiseInputs,
   DenoiseOutput,
+  DenoiseProgress,
   DenoiseProgressCallback,
+  DenoiseRoute,
   DenoiseStats,
   GPUImageData,
   HDRImageData,
+  Priority,
   Scheduling,
-  Tiling
+  SubmitTimes
 } from './UNet.js';
 
 /** Upper bound on waiting for a display frame between tiles. */
 const ANIMATION_FRAME_FALLBACK_MS = 100;
 
+/** Inputs and normalized options of one run. */
 export interface RunParams<T extends DenoiseImage> extends DenoiseInputs<T> {
+  priority: Priority;
+  /** HDR color scale; undefined selects the automatic scale. */
+  inputScale?: number;
   denoiseAlpha?: boolean;
-  tiling?: Tiling;
-  wholeImage?: boolean;
-  tileOverlap?: number;
   scheduling?: Scheduling;
   progress?: DenoiseProgressCallback<T>;
   error?: (reason: unknown) => void | Promise<void>;
@@ -53,7 +58,7 @@ export function isGPUImageData(
 const now = () =>
   typeof performance === 'undefined' ? Date.now() : performance.now();
 
-function summarizeTimes(times: readonly number[]): DenoiseStats['tileTimeMs'] {
+function summarizeTimes(times: readonly number[]): SubmitTimes {
   const sorted = [...times].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
   return {
@@ -87,7 +92,7 @@ export class DenoiseRun<T extends DenoiseImage> {
   private readonly _width: number;
   private readonly _height: number;
   private readonly _imageSize: string;
-  private readonly _resolvedTiling: ResolvedTiling;
+  private readonly _route: ResolvedRoute;
   private readonly _fallbackPlan: TilePlan;
   private _plan: TilePlan;
   private _defaultPlanner?: DefaultGPUTilePlanner;
@@ -110,7 +115,7 @@ export class DenoiseRun<T extends DenoiseImage> {
     private readonly _done: RunComplete<T>
   ) {
     const session = _session;
-    const { color, albedo, normal, tileOverlap, tiling: requestedTiling, wholeImage } = _params;
+    const { color, albedo, normal } = _params;
     this._scheduling = _params.scheduling ?? 'event-loop';
     if (session.aux && (!albedo || !normal)) {
       throw new Error('Normal map and albedo map are both required');
@@ -125,22 +130,15 @@ export class DenoiseRun<T extends DenoiseImage> {
     const width = this._width = color.width;
     const height = this._height = color.height;
     this._imageSize = `${width}x${height}`;
-    const resolvedTiling = this._resolvedTiling = session.resolveTiling(width, height, requestedTiling, wholeImage);
-    const tileController = resolvedTiling.controller;
-    const adaptiveTileSize = resolvedTiling.fixedTileSize ?? tileController.tileSize;
+    const route = this._route = session.resolveRoute(width, height, _params.priority);
     // The planner aligns the maximum down, so round up to keep one tile.
-    const requestedTileSize = resolvedTiling.mode === 'none'
+    const requestedTileSize = route.whole
       ? roundUp(Math.max(width, height), OIDN_TILE_ALIGNMENT)
-      : adaptiveTileSize;
-    this._fallbackPlan = planTileGrid(
-      width,
-      height,
-      requestedTileSize,
-      session.resolveTileOverlap(tileOverlap)
-    );
+      : route.controller.tileSize;
+    this._fallbackPlan = planTileGrid(width, height, requestedTileSize, session.defaultTileOverlap);
     this._plan = this._fallbackPlan;
     let defaultPlanner: DefaultGPUTilePlanner | undefined;
-    if (resolvedTiling.strips && resolvedTiling.mode === 'auto') {
+    if (route.automatic && !route.whole) {
       const limits = session.device.limits;
       const bufferLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
       if ([color, albedo, normal].every((image) =>
@@ -164,8 +162,11 @@ export class DenoiseRun<T extends DenoiseImage> {
       );
       if (hdr) {
         const channels = session.aux ? 9 : 3;
-        this._inputScale = avgLogLum({ data: rawData.subarray(0, width * height * channels), channels });
+        this._inputScale = _params.inputScale ??
+          avgLogLum({ data: rawData.subarray(0, width * height * channels), channels });
       }
+    } else if (hdr && _params.inputScale !== undefined) {
+      this._inputScale = _params.inputScale;
     }
     this._outputImageData = isGPUImageData(color)
       ? undefined
@@ -176,7 +177,6 @@ export class DenoiseRun<T extends DenoiseImage> {
     session.profileNextImage = false;
   }
 
-  /** Starts the run; returns its abort function. */
   /** Starts the run and returns `abort`. */
   start(): () => void {
     this._unregisterDeviceLoss = this._session.deviceLoss.register(this._settleError);
@@ -299,7 +299,11 @@ export class DenoiseRun<T extends DenoiseImage> {
     return !gpuError;
   }
 
-  private async _complete(output: DenoiseOutput<T>, stats: DenoiseStats) {
+  /** Records the execution details and settles with the stats. */
+  private async _complete(output: DenoiseOutput<T>, info: DenoiseExecutionInfo) {
+    this._session.lastExecution = info;
+    const { route, parts, durationMs, submitMs } = info;
+    const stats: DenoiseStats = { route, parts, durationMs, submitMs };
     await this._done(output, stats, this._imageProfile);
     if (this._state === 'active') this._state = 'settled';
   }
@@ -332,7 +336,7 @@ export class DenoiseRun<T extends DenoiseImage> {
     const executor = session.native;
     const defaultPlanner = this._defaultPlanner;
     if (defaultPlanner && executor) {
-      const { minTileSize, targetTileTimeMs } = this._resolvedTiling.controller;
+      const { minTileSize, targetTileTimeMs } = this._route.controller;
       const limits = session.device.limits;
       const route = session.layeredRoutes.get(this._imageSize);
       let layered = session.layeredInUse || route === 'tiles'
@@ -355,8 +359,8 @@ export class DenoiseRun<T extends DenoiseImage> {
       const retired = session.layeredInUse ? undefined : executor.retireLayered?.();
       if (retired) await this._prepare(retired);
       if (!this._active) return;
-      // A custom overlap, a deprecated tile size or an alpha run keeps the fallback tiles.
-      if (!this._resolvedTiling.largerTiles || this._params.tileOverlap !== undefined || this._params.denoiseAlpha) {
+      // An alpha run keeps the fallback tiles.
+      if (this._params.denoiseAlpha) {
         this._defaultPlanner = session.defaultGPUTilePlanner = undefined;
         await this._executeTile(0);
         return;
@@ -443,19 +447,14 @@ export class DenoiseRun<T extends DenoiseImage> {
       height
     };
     if (progress) {
-      await progress(
-        output as DenoiseOutput<T>,
-        // Is undefined if using webgpu buffer
-        outputTileData as DenoiseOutput<T> | undefined,
-        new Tile(
-          tile.output.x,
-          tile.output.y,
-          tile.output.width,
-          tile.output.height
-        ),
-        tileIndex,
-        plan.tiles.length
-      );
+      await progress({
+        output: output as DenoiseOutput<T>,
+        region: { ...tile.output },
+        // Undefined for GPU input.
+        data: outputTileData as DenoiseProgress<T>['data'],
+        index: tileIndex,
+        count: plan.tiles.length
+      });
     }
     if (!this._active) return;
 
@@ -479,19 +478,7 @@ export class DenoiseRun<T extends DenoiseImage> {
     const session = this._session;
     const plan = this._plan;
     const tileTimesMs = this._tileTimesMs;
-    const stats: DenoiseStats = session.lastExecution = {
-      width: this._width,
-      height: this._height,
-      tiling: plan.tiles.length === 1 ? 'none' : 'tiles',
-      tileCount: plan.tiles.length,
-      tileColumns: plan.columns,
-      tileRows: plan.rows,
-      tileOverlap: plan.overlap,
-      inputPixelCount: plan.inputPixelCount,
-      inputShapeCount: plan.inputShapeCount,
-      durationMs: now() - this._executionStartTime,
-      tileTimeMs: summarizeTimes(tileTimesMs)
-    };
+    const info = this._executionInfo(plan.tiles.length === 1 ? 'whole' : 'tiles', plan);
     // Adapt only from complete executions. Cancelled work is commonly
     // contending with interactive rendering and is not representative.
     let coldWorkspace = false;
@@ -505,9 +492,9 @@ export class DenoiseRun<T extends DenoiseImage> {
     } else {
       session.defaultGPUWorkspace = undefined;
     }
-    const tileController = this._resolvedTiling.controller;
+    const tileController = this._route.controller;
     if (!coldWorkspace && !this._profileImage && plan === this._fallbackPlan && plan.tiles.length > 1 &&
-        this._resolvedTiling.fixedTileSize === undefined && tileController.enabled) {
+        tileController.enabled) {
       tileController.observe(tileTimesMs);
     }
     // GPU inference is complete; device loss can no longer affect this
@@ -520,7 +507,23 @@ export class DenoiseRun<T extends DenoiseImage> {
         totalMs: layers.reduce((sum, layer) => sum + layer.durationMs, 0), layers
       };
     }
-    await this._complete(output, stats);
+    await this._complete(output, info);
+  }
+
+  private _executionInfo(
+    route: DenoiseRoute,
+    grid: Pick<TilePlan, 'columns' | 'rows' | 'overlap' | 'inputPixelCount' | 'inputShapeCount'>
+  ): DenoiseExecutionInfo {
+    const parts = grid.columns * grid.rows;
+    const submitMs = summarizeTimes(this._tileTimesMs);
+    return {
+      route, parts, durationMs: now() - this._executionStartTime, submitMs,
+      width: this._width, height: this._height,
+      columns: grid.columns, rows: grid.rows, overlap: grid.overlap,
+      inputPixelCount: grid.inputPixelCount, inputShapeCount: grid.inputShapeCount,
+      tileCount: parts, tileTimeMs: submitMs,
+      tileColumns: grid.columns, tileRows: grid.rows, tileOverlap: grid.overlap
+    };
   }
 
   // Row strips
@@ -536,15 +539,16 @@ export class DenoiseRun<T extends DenoiseImage> {
     session.layeredInUse = true;
     const output = { data: layered.output, width, height } as DenoiseOutput<T>;
     let profile: ReturnType<LayeredExecution['createProfile']> | undefined;
-    let stats: DenoiseStats;
+    let info: DenoiseExecutionInfo;
     try {
+      layered.setInputScale(this._hdr ? this._inputScale : 1);
       if (this._profileImage) profile = layered.createProfile();
       const jobs = layered.plan.jobs;
       const stripeCount = jobs.filter(({ kind }) => kind === 'output').length;
       let stripe = 0;
       for (let first = 0; first < jobs.length;) {
         if (!this._active) return;
-        const batch = layered.nextBatch(first, this._resolvedTiling.controller.targetTileTimeMs);
+        const batch = layered.nextBatch(first, this._route.controller.targetTileTimeMs);
         const start = now();
         this._scoped(() => layered.submit(
           inputBuffers, first, batch.end, first === 0 && !!progress, !!this._params.denoiseAlpha, profile));
@@ -554,7 +558,12 @@ export class DenoiseRun<T extends DenoiseImage> {
           if (!this._active) return;
           if (job.kind !== 'output') continue;
           const { start, end } = job.rows;
-          await progress(output, undefined, new Tile(0, start, width, end - start), stripe++, stripeCount);
+          const { outputX, outputWidth } = layered.plan.columns[job.column];
+          await progress({
+            output, region: { x: outputX, y: start, width: outputWidth, height: end - start },
+            data: undefined as DenoiseProgress<T>['data'],
+            index: stripe++, count: stripeCount
+          });
         }
         const duration = await gpuDone - start;
         if (!await this._submissionsSucceeded()) return;
@@ -574,18 +583,17 @@ export class DenoiseRun<T extends DenoiseImage> {
       if (!this._active) return;
       if (profile) this._imageProfile = session.lastImageProfile = await profile.read();
       if (!this._active) return;
-      stats = session.lastExecution = {
-        width, height, tiling: 'strips', tileCount: stripeCount, tileColumns: 1, tileRows: stripeCount, tileOverlap: 0,
-        inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1,
-        durationMs: now() - this._executionStartTime,
-        tileTimeMs: summarizeTimes(this._tileTimesMs)
-      };
+      const columns = layered.plan.columns.length;
+      info = this._executionInfo('strips', {
+        columns, rows: stripeCount / columns, overlap: layered.plan.overlap,
+        inputPixelCount: layered.plan.inputPixelCount, inputShapeCount: 1
+      });
       this._unregisterDeviceLoss();
     } finally {
       profile?.dispose();
       session.layeredInUse = false;
     }
-    await this._complete(output, stats!);
+    await this._complete(output, info!);
   }
 }
 

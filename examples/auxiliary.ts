@@ -46,8 +46,8 @@ loadDenoiser('../weights/rt_ldr_alb_nrm.tza').then((denoiser) => {
       .denoise(
         { color: colorData, albedo: albedoData, normal: normData },
         {
-          progress(_, tileData, tile) {
-            denoisedCtx.putImageData(tileData!, tile.x, tile.y);
+          progress({ data, region }) {
+            denoisedCtx.putImageData(data, region.x, region.y);
           }
         }
       )

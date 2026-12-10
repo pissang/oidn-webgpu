@@ -33,8 +33,8 @@ function denoise(rawImage: HTMLImageElement, denoiser: Denoiser) {
       { color: rawData },
       {
         signal: denoising.signal,
-        progress(_, tileData, tile) {
-          denoisedCtx.putImageData(tileData!, tile.x, tile.y);
+        progress({ data, region }) {
+          denoisedCtx.putImageData(data, region.x, region.y);
         }
       }
     )
