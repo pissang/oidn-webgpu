@@ -29,6 +29,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 These forms keep working and log a warning. Replacements:
 
+- The 0.7.0 positional `denoise` progress callback `progress(output, tileData, tile, index, count)`: a callback that declares two or more parameters still receives these arguments and logs a warning; one with fewer parameters receives the progress event. The 0.7.0 `stats` fields (`tiling`, `tileCount`, `tileTimeMs` and the grid) stay readable with a warning but are not enumerated.
 - `tileExecute({ ..., done, error })` and its returned abort function: use `await denoise(inputs, { signal, ... })`. `done(output)` becomes the resolved `output`, `error(reason)` a rejection, and the abort function an `AbortController`. `tileExecute` keeps its 0.6 contract, including the positional `progress(output, tileData, tile, index, count)`.
 - `wholeImage`: use `priority`. `true` is `'throughput'` and `false` is the default `'responsive'`; `priority` wins when both are given. `wholeImage: true` falls back to the `'responsive'` route when the image exceeds the device limits instead of failing.
 - `initUNetFromURL` and `initUNetFromBuffer`: use `loadDenoiser(source, { device, ...options })`. Both wrappers accept `(source, options)` and the 0.6 form `(source, { device }, options)`; a third argument selects the 0.6 form. `initUNetFromURL` keeps not checking the HTTP status.
@@ -44,7 +45,7 @@ These forms keep working and log a warning. Replacements:
 
 ### Removed
 
-- The 0.7.0 options `tiling`, `quality` and `DenoiseOptions.tileOverlap`, and the `Tiling` and `Quality` types. Passed at run time, they log a warning and have no effect, except that `tiling: 'none'` selects `priority: 'throughput'`. They no longer throw for unsupported values.
+- The 0.7.0 options `tiling`, `quality` and `DenoiseOptions.tileOverlap` have no effect and log a warning, except that `tiling: 'none'` selects `priority: 'throughput'`. They no longer throw for unsupported values. The options and the `Tiling` and `Quality` types remain in the type definitions, marked deprecated.
 
 ### Fixed
 

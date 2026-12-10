@@ -82,9 +82,8 @@ const asDenoiser: Denoiser = null as unknown as UNet;
 const legacyOptions: UNetOptions = options;
 const engineSetting: EngineSetting = 'wgsl';
 const legacyEngine: UNetEngineSetting = engineSetting;
-// @ts-expect-error tiling was removed in 0.7.1.
+// 0.7.0 options stay declared as deprecated.
 void loadDenoiser(tza, { device, tiling: 'none' });
-// @ts-expect-error quality was removed in 0.7.1.
 void loadDenoiser(tza, { device, quality: 'high' });
 // @ts-expect-error priority is per call.
 void loadDenoiser(tza, { device, priority: 'throughput' });
@@ -142,10 +141,19 @@ async function denoiseWithFloatGuides() {
   const notPixels: Float32Array = gpu.output.data;
   // @ts-expect-error Unknown priority.
   void denoiser.denoise({ color: byteImage }, { priority: 'fast' });
-  // @ts-expect-error tiling was removed in 0.7.1.
-  void denoiser.denoise({ color: byteImage }, { tiling: 'none' });
-  // @ts-expect-error tileOverlap is only accepted by the deprecated tileExecute.
-  void denoiser.denoise({ color: byteImage }, { tileOverlap: 16 });
+  // 0.7.0 options and positional progress callbacks stay declared as deprecated.
+  void denoiser.denoise({ color: byteImage }, { tiling: 'none', tileOverlap: 16 });
+  void denoiser.prepareForImage(64, 64, { tiling: { tileSize: 256 } });
+  const positional = (output: { width: number }, _tileData: unknown, tile: { x: number }, index: number, count: number) => {
+    void [output.width, tile.x, index, count];
+  };
+  void denoiser.denoise({ color: byteImage }, { progress: positional });
+  void denoiser.denoise({ color: byteImage }, { progress: (event) => void event.region.x });
+  void denoiser.denoise({ color: byteImage }).then(({ stats }) => {
+    const legacyTiling: 'none' | 'tiles' | 'strips' = stats.tiling;
+    const route: 'whole' | 'strips' | 'tiles' = stats.route;
+    void [legacyTiling, route];
+  });
   void denoiser.prepareForImage(64, 64, { priority: 'throughput' });
   void denoiser.prepareForImage(64, 64, { wholeImage: true, tileOverlap: 16 });
   // @ts-expect-error denoise takes an AbortSignal, not a callback.

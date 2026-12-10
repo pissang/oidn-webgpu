@@ -4,6 +4,7 @@ import type { ResolvedRoute } from './denoiserConfig.js';
 import type { DenoiseSession } from './denoiseSession.js';
 import type { LayeredExecution } from './layeredExecution.js';
 import type { NativeUNetExecutionProfile } from './nativeUNet.js';
+import { warnDeprecated } from './deprecation.js';
 import { avgLogLum } from './process.js';
 import { OIDN_TILE_ALIGNMENT, planTileGrid, type TilePlan } from './tileScheduler.js';
 import type { GPUTileInputs } from './tileProcessor.js';
@@ -16,6 +17,7 @@ import type {
   DenoiseProgressCallback,
   DenoiseRoute,
   DenoiseStats,
+  DeprecatedDenoiseStats,
   GPUImageData,
   HDRImageData,
   Priority,
@@ -39,11 +41,31 @@ export interface RunParams<T extends DenoiseImage> extends DenoiseInputs<T> {
 
 export type RunComplete<T extends DenoiseImage> = (
   output: DenoiseOutput<T>,
-  stats: DenoiseStats,
+  stats: DenoiseStats & DeprecatedDenoiseStats,
   profile: NativeUNetExecutionProfile | undefined
 ) => void | Promise<void>;
 
 type RunState = 'active' | 'aborted' | 'settled';
+
+/** The stats of a call; the 0.7.0 fields stay readable but are not enumerable. */
+function callStats(info: DenoiseExecutionInfo): DenoiseStats & DeprecatedDenoiseStats {
+  const { route, parts, durationMs, submitMs } = info;
+  const stats = { route, parts, durationMs, submitMs };
+  const legacy: DeprecatedDenoiseStats = {
+    tiling: route === 'whole' ? 'none' : route, tileCount: parts, tileTimeMs: submitMs,
+    width: info.width, height: info.height, tileColumns: info.tileColumns, tileRows: info.tileRows,
+    tileOverlap: info.tileOverlap, inputPixelCount: info.inputPixelCount, inputShapeCount: info.inputShapeCount
+  };
+  for (const [key, value] of Object.entries(legacy)) {
+    Object.defineProperty(stats, key, {
+      get: () => {
+        warnDeprecated('legacyStats');
+        return value;
+      }
+    });
+  }
+  return stats as DenoiseStats & DeprecatedDenoiseStats;
+}
 
 function roundUp(a: number, b: number) {
   return Math.ceil(a / b) * b;
@@ -302,9 +324,7 @@ export class DenoiseRun<T extends DenoiseImage> {
   /** Records the execution details and settles with the stats. */
   private async _complete(output: DenoiseOutput<T>, info: DenoiseExecutionInfo) {
     this._session.lastExecution = info;
-    const { route, parts, durationMs, submitMs } = info;
-    const stats: DenoiseStats = { route, parts, durationMs, submitMs };
-    await this._done(output, stats, this._imageProfile);
+    await this._done(output, callStats(info), this._imageProfile);
     if (this._state === 'active') this._state = 'settled';
   }
 

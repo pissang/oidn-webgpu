@@ -19,6 +19,10 @@ const DEPRECATIONS = {
   gemm: 'The top-level `gemm` option is deprecated. Use `experimental.gemm`.',
   subgroupMatrix: 'The top-level `subgroupMatrix` option is deprecated. Use `experimental.subgroupMatrix`.',
   aux: '`aux` is deprecated; it is inferred from the weights. Remove it.',
+  positionalProgress: 'A `progress` callback that declares two or more parameters receives the 0.7.0 positional ' +
+    'arguments, which are deprecated. Declare one parameter to receive `{ output, region, data, index, count }`.',
+  legacyStats: 'The 0.7.0 `stats` fields `tiling`, `tileCount`, `tileTimeMs` and the grid fields are deprecated. ' +
+    'Read `route`, `parts` and `submitMs`, and the grid from `getRuntimeInfo().lastExecution`.',
   profileNextExecution: '`profileNextExecution` is deprecated. Pass `profile: true` to `denoise`; the profile is in its result.',
   getLastExecutionProfile: '`getLastExecutionProfile` is deprecated. Pass `profile: true` to `denoise`; the profile is in its result.'
 } as const;

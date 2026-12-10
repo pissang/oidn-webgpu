@@ -129,7 +129,7 @@ The grid of the last run is in [`getRuntimeInfo().lastExecution`](#inspect-and-p
 
 ### Progress
 
-`progress` receives one object per part:
+`progress` receives one object per part. A callback that declares two or more parameters receives the deprecated 0.7.0 positional arguments instead; see the [migration guide](migration-0.7.md#options-from-070).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
