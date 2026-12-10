@@ -4,7 +4,7 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
-## [0.2.3] - 2026-12-09
+## [0.2.3] - 2026-12-10
 
 ### Fixed
 

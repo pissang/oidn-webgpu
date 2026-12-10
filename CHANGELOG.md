@@ -4,7 +4,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-09
+## [0.7.0] - 2026-12-10
 
 0.7.0 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and simpler options. The names follow the native `Denoiser` and `DenoiserOptions`. Every earlier form keeps working and is deprecated; see [Deprecated](#deprecated) for the migration.
 
