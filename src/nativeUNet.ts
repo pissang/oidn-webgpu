@@ -72,6 +72,12 @@ interface CompiledLayered {
 
 export type PreparedLayered = { workspace: LayeredExecution } | { bands: CompiledLayered[] };
 
+/** Hooks of the denoise run that owns a CPU execution. */
+export interface CPURunControl {
+  /** Runs the synchronous submission inside the run's error scopes. */
+  scoped<R>(submit: () => R): R;
+}
+
 /**
  * Native, model-driven OIDN U-Net executor for browser WebGPU devices. The
  * device must also provide the asynchronous WebGPU operations.
@@ -518,15 +524,17 @@ export class NativeUNetExecutor extends NativeUNetCore {
     })();
   }
 
-  /** Executes interleaved CPU image data through the native GPU runtime. */
   /**
    * Runs one CPU image. Runs are serialized: the shared readback buffer of
    * a shape cannot be copied into or mapped while a previous map is pending.
+   * A queued run submits only after that wait, so `control.scoped` wraps
+   * the submission itself.
    */
   async executeCPU(
     interleavedInput: Float32Array,
     width: number,
-    height: number
+    height: number,
+    control?: CPURunControl
   ): Promise<Float32Array> {
     const previous = this._cpuRun;
     let release!: () => void;
@@ -534,18 +542,21 @@ export class NativeUNetExecutor extends NativeUNetCore {
     this._cpuRun = current;
     try {
       if (previous) await previous;
-      return await this._runCPU(interleavedInput, width, height);
+      const scoped = control?.scoped ?? ((submit: () => OIDNGPUMappableBuffer) => submit());
+      const readback = scoped(() => this._submitCPU(interleavedInput, width, height));
+      return await this._readCPU(readback, width * height);
     } finally {
       if (this._cpuRun === current) this._cpuRun = undefined;
       release();
     }
   }
 
-  private async _runCPU(
+  /** Uploads, executes and copies one CPU image; returns its readback buffer. */
+  private _submitCPU(
     interleavedInput: Float32Array,
     width: number,
     height: number
-  ): Promise<Float32Array> {
+  ): OIDNGPUMappableBuffer {
     const expectedLength = width * height * this._model.inputChannels;
     if (interleavedInput.length !== expectedLength) {
       throw new Error(
@@ -604,17 +615,19 @@ export class NativeUNetExecutor extends NativeUNetCore {
       pixelCount * 16
     );
     this._device.queue.submit([encoder.finish()]);
-    await (execution.cpuReadbackBuffer as OIDNGPUMappableBuffer).mapAsync(MapMode.READ);
-    const rgba = new Float32Array(
-      execution.cpuReadbackBuffer!.getMappedRange()
-    );
+    return execution.cpuReadbackBuffer as OIDNGPUMappableBuffer;
+  }
+
+  private async _readCPU(readback: OIDNGPUMappableBuffer, pixelCount: number): Promise<Float32Array> {
+    await readback.mapAsync(MapMode.READ);
+    const rgba = new Float32Array(readback.getMappedRange());
     const rgb = new Float32Array(pixelCount * 3);
     for (let pixel = 0; pixel < pixelCount; pixel++) {
       rgb[pixel * 3] = rgba[pixel * 4];
       rgb[pixel * 3 + 1] = rgba[pixel * 4 + 1];
       rgb[pixel * 3 + 2] = rgba[pixel * 4 + 2];
     }
-    execution.cpuReadbackBuffer!.unmap();
+    readback.unmap();
     return rgb;
   }
 }

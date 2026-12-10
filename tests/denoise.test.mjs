@@ -10,6 +10,7 @@ import {
   fakeDevice as harnessDevice,
   fakeNativeExecutor,
   lastExecution,
+  scopedErrorDevice,
   smallTileOptions
 } from './denoiserHarness.mjs';
 
@@ -388,4 +389,33 @@ test('GPU validation errors raised while a run submits reject it', async () => {
     // Later runs without GPU errors resolve.
     assert.equal((await unet.denoise({ color: new ImageData(32, 16) })).stats.tileCount, 2);
   }
+});
+
+test('a queued CPU run reports the GPU errors of its own deferred submission', async () => {
+  const device = scopedErrorDevice();
+  const validation = { message: 'binding exceeds maxStorageBufferBindingSize' };
+  const readback = deferred();
+  let calls = 0;
+  // The first run keeps its readback map in flight; the next run submits after it.
+  const unet = createDenoiser({
+    device,
+    executeTile: async (...args) => {
+      const control = args[10];
+      const scoped = control?.scoped ?? ((submit) => submit());
+      if (calls++ === 0) return readback.promise;
+      await readback.promise;
+      scoped(() => device.raise(validation));
+    },
+    options: smallTileOptions()
+  });
+  const controller = new AbortController();
+  const first = unet.denoise({ color: new ImageData(16, 16) }, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  const second = unet.denoise({ color: new ImageData(16, 16) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  readback.resolve();
+  await assert.rejects(second, (reason) => reason === validation);
+  assert.deepEqual(device.uncaptured, []);
+  assert.equal(device.openScopes(), 0);
 });

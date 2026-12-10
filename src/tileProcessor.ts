@@ -6,7 +6,7 @@ import {
   type HDRTransfer
 } from './process.js';
 import type { PlannedTile } from './tileScheduler.js';
-import type { NativeUNetExecutor } from './nativeUNet.js';
+import type { CPURunControl, NativeUNetExecutor } from './nativeUNet.js';
 import type { WebNNUNetExecutor } from './webnnUNet.js';
 import type { HDRImageData } from './UNet.js';
 
@@ -31,7 +31,8 @@ export type TileExecutor = (
   height: number,
   isHDR: boolean,
   denoiseAlpha: boolean | undefined,
-  inputScale: number
+  inputScale: number,
+  control?: CPURunControl
 ) => Promise<GPUBuffer | undefined>;
 
 /** Input conversion, per-tile execution and output conversion for one denoiser. */
@@ -190,7 +191,8 @@ export class TileProcessor {
     height,
     isHDR,
     denoiseAlpha,
-    inputScale
+    inputScale,
+    control
   ) => {
     const channels = this._aux ? 9 : 3;
     const srcTile = new Tile(
@@ -266,11 +268,9 @@ export class TileProcessor {
     }
 
     const tileData = this._processCPUTile(inputData, channels, srcTile, width, height, isHDR, inputScale);
-    let denoisedData = await (this._webnn ?? this._native!).executeCPU(
-      tileData,
-      srcTileWidth,
-      srcTileHeight
-    );
+    let denoisedData = await (this._webnn
+      ? this._webnn.executeCPU(tileData, srcTileWidth, srcTileHeight)
+      : this._native!.executeCPU(tileData, srcTileWidth, srcTileHeight, control));
     if (isHDR) {
       denoisedData = hdrTransferFuncInverseCPU({
         data: denoisedData,

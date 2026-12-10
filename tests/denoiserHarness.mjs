@@ -55,6 +55,26 @@ export function fakeDevice({ queueDone = async () => {}, lost, features, limits 
   };
 }
 
+/**
+ * A device whose error scopes capture what `raise` reports, like WebGPU:
+ * the innermost scope of the error's filter captures it; otherwise it is
+ * uncaptured.
+ */
+export function scopedErrorDevice(options) {
+  const device = fakeDevice(options);
+  const scopes = [];
+  device.uncaptured = [];
+  device.pushErrorScope = (filter) => scopes.push({ filter, error: null });
+  device.popErrorScope = async () => scopes.pop().error;
+  device.raise = (error, filter = 'validation') => {
+    const scope = scopes.findLast((candidate) => candidate.filter === filter);
+    if (!scope) device.uncaptured.push(error);
+    else scope.error ??= error;
+  };
+  device.openScopes = () => scopes.length;
+  return device;
+}
+
 /** The native executor fields getRuntimeInfo and automatic routing read. */
 export function fakeNativeExecutor(fields = {}) {
   return {

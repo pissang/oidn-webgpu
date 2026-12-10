@@ -494,7 +494,8 @@ test('tile footprints cover every kernel setting', async () => {
   }
 });
 
-test('a CPU readback waits for the previous map of the same execution', async () => {
+// A CPU executor whose readback maps resolve only through `maps`.
+async function cpuReadbackExecutor() {
   const bytes = readFileSync(new URL('../weights/rt_ldr.tza', import.meta.url));
   const model = validateUNetModel(parseTZA(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
   const device = fakeDevice();
@@ -527,8 +528,15 @@ test('a CPU readback waits for the previous map of the same execution', async ()
   };
   const executor = new NativeUNetExecutor(device, model, { precision: 'fp16' });
   await executor.prepare();
-  const input = new Float32Array(16 * 16 * 3);
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  return { device, executor, maps };
+}
+
+const cpuInput = new Float32Array(16 * 16 * 3);
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('a CPU readback waits for the previous map of the same execution', async () => {
+  const { executor, maps } = await cpuReadbackExecutor();
+  const input = cpuInput;
   // An aborted run keeps its readback in flight while the next run starts.
   const first = executor.executeCPU(input, 16, 16);
   await tick();
@@ -541,5 +549,35 @@ test('a CPU readback waits for the previous map of the same execution', async ()
   assert.equal(maps.length, 1);
   maps.shift()();
   assert.equal((await second).length, 16 * 16 * 3);
+  executor.dispose();
+});
+
+test('a queued CPU run submits inside the error scopes of its own control', async () => {
+  const { device, executor, maps } = await cpuReadbackExecutor();
+  const submit = device.queue.submit;
+  let scope;
+  const submissions = [];
+  device.queue.submit = (commands) => {
+    submissions.push(scope);
+    submit(commands);
+  };
+  const control = (name) => ({
+    isActive: () => true,
+    scoped(run) {
+      scope = name;
+      try { return run(); } finally { scope = undefined; }
+    }
+  });
+  const first = executor.executeCPU(cpuInput, 16, 16, control('first'));
+  await tick();
+  const second = executor.executeCPU(cpuInput, 16, 16, control('second'));
+  await tick();
+  maps.shift()();
+  await first;
+  await tick();
+  maps.shift()();
+  await second;
+  assert.ok(submissions.length >= 2);
+  assert.deepEqual([...new Set(submissions)], ['first', 'second']);
   executor.dispose();
 });

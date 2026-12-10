@@ -78,6 +78,8 @@ export class DenoiseRun<T extends DenoiseImage> {
   private _unregisterDeviceLoss: () => boolean = () => false;
   /** Pending error scopes of this run's submissions. */
   private readonly _gpuErrors: Promise<GPUError | null>[] = [];
+  /** Lets a queued CPU execution scope its deferred submission to this run. */
+  private readonly _cpuControl = { scoped: <R>(submit: () => R) => this._scoped(submit) };
 
   private readonly _width: number;
   private readonly _height: number;
@@ -399,7 +401,8 @@ export class DenoiseRun<T extends DenoiseImage> {
       height,
       this._hdr,
       this._params.denoiseAlpha,
-      this._inputScale
+      this._inputScale,
+      this._cpuControl
     ));
     if (!this._active) return;
     // Fence this tile before progress can submit work that consumes its
