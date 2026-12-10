@@ -2,7 +2,7 @@
 
 > Open Image Denoise (OIDN) on WebGPU: GPU denoising of path-traced images in browsers (npm package `oidn-webgpu`) and natively through wgpu (experimental Rust and C APIs). One TypeScript core plans the same WGSL kernels for every runtime.
 
-- Browser entry points: `loadDenoiser(urlOrBytes, { device?, hdr?, ...options })`, then `await denoiser.denoise({ color, albedo?, normal? }, { signal?, progress?, profile? })`, which resolves to `{ output, stats, profile? }`. `aux` is inferred from the weights. Low-level tools (`parseTZA`, model specs, executors, `planTileGrid`) are in `oidn-webgpu/advanced`. `initUNetFromURL` / `initUNetFromBuffer`, the `UNet` class name and `tileExecute` are deprecated but still work.
+- Browser minimal API: `loadDenoiser(urlOrBytes, { device?, hdr? })` → `Denoiser`; optional `await denoiser.prepareForImage(width, height)`; `await denoiser.denoise({ color, albedo?, normal? }, { signal?, progress?, tiling?, profile? })` → `{ output, stats, profile? }`; `denoiser.dispose()`. `aux` is inferred from the weights. GPUBuffer inputs need `STORAGE | COPY_SRC`; GPU `output.data` is owned by the denoiser and reused by the next call. Low-level tools are in `oidn-webgpu/advanced`. 0.6 forms (`initUNetFromURL`, `UNet`, `tileExecute`, `wholeImage`, `maxTileSize`, `dynamicTile`) are deprecated but still work; see the migration guide.
 - Weights (`.tza`) are not bundled. Choose them by inputs: `rt_ldr*` or `rt_hdr*`; `_alb_nrm` / `_calb_cnrm` add albedo + normal; `_small` / `_large` trade speed for quality.
 - Normals: browser inputs are [0, 1]-encoded (`n * 0.5 + 0.5`); native inputs are signed [-1, 1], like OIDN.
 - Native APIs are experimental; the native guide records tested GPU configurations and output validation. Rust hosts must use wgpu `=30.0.1`. Registry crates bundle platform cores; the manual native release workflow publishes GitHub Release assets and the crate after all checks.
@@ -10,7 +10,8 @@
 ## Docs
 
 - [README](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/README.md): overview, runtimes, browser quick start, weights table
-- [Browser guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/web.md): options, input formats, `denoise` contract, GPU pipelines, tiling, precision, profiling, low-level exports, deprecated APIs and their replacements
+- [Browser guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/web.md): minimal API, options, input formats and GPU buffer contract, `denoise` error/abort contract, warm-up, tiling, precision, profiling, experimental options, low-level exports
+- [Migrate from 0.6 to 0.7](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/migration-0.7.md): before/after code, every deprecated browser form and its replacement, behavior changes
 - [Native guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/native/README.md): native APIs, availability by release, packages and builds. Sections by heading anchor (github.com pages resolve them; in the raw file, find the matching heading):
   - `#choose-an-api`: which API fits which renderer, and which release contains it
   - `#get-the-library`: CMake targets, Windows deployment, building from source
@@ -20,14 +21,15 @@
   - `#image-contract`: RGBA32F layout, which images, value ranges, sanitizing; shared by every API
   - `#precompiled-packages`, `#validate-a-build`, `#build-configuration`
 - [GPU C integration walkthrough](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/native/examples/gpu-integration.md): the GPU C API step by step in plain C (`#1-create-the-library-context` to `#5-shut-down`), `#c17-wrapper` details, `#vulkan-preflight`, and the `#windows-cuda-adapter` guide
-- [Development guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/development.md): architecture, native build dependencies, local test iteration and validation scope, commands, benchmarks, native Metal profiling, CI
+- [Development guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/development.md): architecture, browser tiling internals, native build dependencies, local test iteration and validation scope, commands, benchmarks, native Metal profiling, CI
 - [Native release guide](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/docs/native-release.md): versioned core assets, independently buildable crates, manual publication, Trusted Publishing and retries
 - [AGENTS.md](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/AGENTS.md): repository map and rules for changing the code
 
 ## API sources
 
 - [src/main.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/main.ts): public exports, `loadDenoiser` and the deprecated `initUNetFromURL` / `initUNetFromBuffer`
-- [src/UNet.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/UNet.ts): `Denoiser`, `DenoiserOptions`, `denoise`, `prepareForImage`, runtime info
+- [src/UNet.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/UNet.ts): `Denoiser`, `DenoiserOptions`, `DenoiseOptions`, `denoise`, `prepareForImage`, runtime info
+- [src/denoiserConfig.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/denoiserConfig.ts): option defaults, deprecated-alias resolution and the tiling policy
 - [src/advanced.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/advanced.ts): `oidn-webgpu/advanced` low-level exports
 - [native/src/denoiser.rs](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/native/src/denoiser.rs): Rust `Model`, `Denoiser`, `PreparedDenoise`, `Error`
 - [native/include/oidn_webgpu.h](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/native/include/oidn_webgpu.h): C filter API and its contracts
