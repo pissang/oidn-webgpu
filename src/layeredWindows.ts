@@ -14,12 +14,12 @@ export interface LayeredWindows {
 // alternatives if the full workspace or a binding exceeds a device limit.
 export function layeredWindows(
   model: UNetModelGraph, options: GraphOptimizationOptions, width: number, height: number,
-  alignment: number, maxColumns: number, arenaLimit: number, minColumns = 1
+  alignment: number, maxColumns: number, arenaLimit: number
 ) {
   const overlap = tileOverlap(model.spec.receptiveField);
   const candidates: LayeredWindows[] = [];
   let narrowest = Infinity;
-  for (let count = minColumns; count <= maxColumns; count++) {
+  for (let count = 1; count <= maxColumns; count++) {
     const columns = planColumnWindows(width, count, overlap);
     // Alignment can widen a window over fewer columns; a later count may still be narrower.
     if (columns.inputWidth >= narrowest) continue;

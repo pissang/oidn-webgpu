@@ -39,8 +39,6 @@ function outputPieces(plan: LayeredPlan, grid: TilePlan, heightPixels: number) {
   });
 }
 
-const MIN_COLUMNS = 2;
-
 export class RecordingUNet extends NativeUNetCore {
   /** Distinct tile shapes retain separate activation slots in the recorded program. */
   private _tileBytes(grid: TilePlan) {
@@ -57,14 +55,14 @@ export class RecordingUNet extends NativeUNetCore {
   }
 
   planStrips(width: number, height: number, grid: TilePlan, limits: StripLimits) {
-    if (grid.columns < MIN_COLUMNS || grid.rows < 2 || this.precision !== 'fp16' || this.kernelSetting === 'direct') return;
+    if (grid.tiles.length < 2 || this.precision !== 'fp16' || this.kernelSetting === 'direct') return;
     const bytes = this._tileBytes(grid);
     const alignment = limits.minStorageBufferOffsetAlignment;
     const maxGroups = this._device.limits.maxComputeWorkgroupsPerDimension;
     const candidates = layeredWindows(this._model, this._convPoolOptions(), width, height,
-      alignment, grid.columns, Math.min(bytes, limits.maxBufferSize), MIN_COLUMNS);
+      alignment, grid.columns, Math.min(bytes, limits.maxBufferSize));
     for (const { image, windows, overlap } of candidates) {
-      if (image.inputShape.width >= width || image.inputShape.width > maxGroups * WORKGROUP_SIZE) continue;
+      if (image.inputShape.width > maxGroups * WORKGROUP_SIZE) continue;
       // A narrow window can repeat more context than the original tiles.
       if (image.inputShape.width * image.inputShape.height * windows.length >= grid.inputPixelCount) continue;
       for (const band of LAYERED_BANDS) {

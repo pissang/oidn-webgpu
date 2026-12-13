@@ -39,7 +39,7 @@ fn workspace(program: &Program) -> u64 {
         .sum()
 }
 
-fn check_strips(program: &Program, edge: u32) {
+fn check_strips(program: &Program, edge: u32, full_width: bool) {
     let mut columns = BTreeSet::new();
     let mut covered = vec![0_u8; (program.width * program.height) as usize];
     let mut arenas = BTreeSet::new();
@@ -59,7 +59,11 @@ fn check_strips(program: &Program, edge: u32) {
             match buffer.label.as_str() {
                 "oidn/native/input/params" => {
                     columns.insert(word(4));
-                    assert!(word(2) < program.width);
+                    if full_width {
+                        assert_eq!(word(2), program.width.next_multiple_of(16));
+                    } else {
+                        assert!(word(2) < program.width);
+                    }
                     assert!(word(3) < program.height);
                 }
                 "oidn/native/output/params" => {
@@ -78,7 +82,7 @@ fn check_strips(program: &Program, edge: u32) {
             }
         }
     }
-    assert!(columns.len() >= 2);
+    assert_eq!(columns.len() == 1, full_width);
     assert_eq!(columns.first(), Some(&0));
     assert_eq!(arenas.len(), 1);
     assert!(covered.iter().all(|&writes| writes == 1));
@@ -86,19 +90,33 @@ fn check_strips(program: &Program, edge: u32) {
 
 #[test]
 fn native_strips_share_one_arena_and_keep_the_tile_budget() {
-    for (name, size, kernel) in [
-        ("rt_hdr_alb_nrm", [1920, 1080], Kernel::SubgroupMatrix),
-        ("rt_hdr_alb_nrm", [3840, 2160], Kernel::ImplicitGemm),
-        ("rt_hdr_alb_nrm_small", [3841, 2161], Kernel::ImplicitGemm),
+    for (name, size, kernel, full_width) in [
+        ("rt_hdr_alb_nrm", [1920, 1080], Kernel::SubgroupMatrix, true),
+        (
+            "rt_hdr_alb_nrm_small",
+            [1920, 1080],
+            Kernel::SubgroupMatrix,
+            true,
+        ),
+        ("rt_hdr_alb_nrm", [431, 959], Kernel::ImplicitGemm, true),
+        ("rt_hdr_alb_nrm", [959, 431], Kernel::ImplicitGemm, true),
+        ("rt_hdr_alb_nrm", [3840, 2160], Kernel::ImplicitGemm, false),
+        (
+            "rt_hdr_alb_nrm_small",
+            [3841, 2161],
+            Kernel::ImplicitGemm,
+            false,
+        ),
         (
             "rt_hdr_calb_cnrm_large",
             [3840, 2160],
             Kernel::SubgroupMatrix,
+            false,
         ),
     ] {
         let strips = plan(name, size, 439, kernel, 2, 256 * MIB);
         let tiled = plan(name, size, 439, kernel, 1, 256 * MIB);
-        check_strips(&strips, 432);
+        check_strips(&strips, 432, full_width);
         assert!(workspace(&strips) <= workspace(&tiled));
         assert_eq!(
             strips.metadata.as_ref().unwrap().tile_count,
