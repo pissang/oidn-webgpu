@@ -485,6 +485,7 @@ export class KernelSelection {
             `${config.dialect}/${config.componentType}-${config.resultType}-${config.size}-sg${config.subgroupSize}/` +
             `n${fragments}${this.subgroupMatrixDoubleBuffer ? '-db' : ''}/${node.conv.activation}/${sourceBlocks.join('+')}/out${outputBlocks}/up${upsampledSource}`,
           kernel: 'subgroup-matrix',
+          rowTile: rows ? { kind: 'matrix', width: SUBGROUP_MATRIX_TILE_WIDTH, height: SUBGROUP_MATRIX_TILE_HEIGHT } : undefined,
           code: createSubgroupMatrixSubpixelShader(
             this.precision,
             outputPrecision,
@@ -602,6 +603,9 @@ export class KernelSelection {
         `${config.dialect}/${config.componentType}-${config.resultType}-${config.size}-sg${config.subgroupSize}/` +
         `n${fragments}${this.subgroupMatrixDoubleBuffer ? '-db' : ''}/${key}`,
       kernel: 'subgroup-matrix',
+      rowTile: layout?.rows ? {
+        kind: pool ? 'matrix-pool' : 'matrix', width: SUBGROUP_MATRIX_TILE_WIDTH, height: SUBGROUP_MATRIX_TILE_HEIGHT
+      } : undefined,
       code: createSubgroupMatrixConvShader(
         this.precision,
         outputPrecision,

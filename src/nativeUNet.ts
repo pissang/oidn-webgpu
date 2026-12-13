@@ -2,10 +2,10 @@ import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
   LAYERED_BANDS, LAYERED_BUDGET, LAYERED_MAX_COLUMNS, LAYERED_MIN_PREFERRED_BAND, LAYERED_PARAM_ALLOWANCE,
-  layeredMinimumArena, planLayeredImage,
+  planLayeredImage,
   splitLayeredDispatches, type LayeredPlan
 } from './layeredPlan.js';
-import { planColumnWindows, tileOverlap } from './tileScheduler.js';
+import { layeredWindows, type LayeredWindows } from './layeredWindows.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
   BufferUsage,
@@ -76,13 +76,6 @@ interface CompiledLayered {
  * belongs to the first band; releasing it leaves the bands to allocate at
  * activation.
  */
-/** Column windows of a strip layout and the network plan of one window. */
-interface LayeredWindows {
-  image: ReturnType<typeof planModelExecution>;
-  windows: ReturnType<typeof planColumnWindows>['windows'];
-  overlap: number;
-}
-
 export type PreparedLayered = { workspace?: LayeredExecution; bands: readonly CompiledLayered[] };
 
 /** Hooks of the denoise run that owns a CPU execution. */
@@ -270,38 +263,14 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
     const outputBytes = Math.max(80, width * height * 16);
     const candidates = outputBytes > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)
-      ? [] : this._layeredWindows(width, height, weightBytes + outputBytes);
+      ? [] : layeredWindows(this._model, this._convPoolOptions(), width, height,
+        limits.minStorageBufferOffsetAlignment, LAYERED_MAX_COLUMNS,
+        Math.min(limits.maxBufferSize, LAYERED_BUDGET - weightBytes - outputBytes - LAYERED_PARAM_ALLOWANCE));
     if (!candidates.length) {
       this._layeredMiss = { width, height, band: bandOverride };
       return undefined;
     }
     return this._compileLayered(candidates, width, height, weightBytes, hdr, transfer, isCurrent, tileShapes, conversionBytes, bandOverride);
-  }
-
-  /**
-   * Column counts, fewest first, whose window can hold its saved features
-   * within the strip budget. More slices recompute their seams.
-   */
-  private _layeredWindows(width: number, height: number, fixedBytes: number) {
-    const { limits } = this._device as unknown as GPUDevice;
-    const overlap = tileOverlap(this._model.spec.receptiveField);
-    const candidates: LayeredWindows[] = [];
-    let narrowest = Infinity;
-    for (let count = 1; count <= LAYERED_MAX_COLUMNS; count++) {
-      const columns = planColumnWindows(width, count, overlap);
-      // Alignment can widen a window over fewer columns; a later count may still be narrower.
-      if (columns.inputWidth >= narrowest) continue;
-      narrowest = columns.inputWidth;
-      const image = planModelExecution(
-        this._model, columns.inputWidth, Math.ceil(height / 16) * 16, this._convPoolOptions()
-      );
-      const minimum = layeredMinimumArena(image, limits.minStorageBufferOffsetAlignment);
-      if (minimum === undefined) break;
-      if (minimum <= limits.maxBufferSize && minimum + fixedBytes + LAYERED_PARAM_ALLOWANCE <= LAYERED_BUDGET) {
-        candidates.push({ image, windows: columns.windows, overlap: columns.overlap });
-      }
-    }
-    return candidates;
   }
 
   private async _compileLayered(
@@ -348,17 +317,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
             plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
             stride * plan.jobs.length > limits.maxBufferSize) continue;
 
-        const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, (node, shape) => {
-          const spec = this._nodePipelineSpec(node, node.id === image.spec.output);
-          const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
-            ? node.conv.id : node.id;
-          const packed = this._packedConvs.get(convId);
-          return {
-            spec, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, 0),
-            weights: packed?.weights as GPUBuffer | undefined,
-            bias: packed?.bias as GPUBuffer | undefined
-          };
-        }, (node, layout) => this._nodePipelineSpec(node, node.id === image.spec.output, undefined, layout));
+        const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, this._layeredNetwork(plan));
         if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
         const specs = new Map(jobs.flatMap(({ pipeline, alpha }) => alpha ? [pipeline, alpha] : [pipeline])
           .map((pipeline) => [pipeline.key, pipeline]));

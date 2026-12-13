@@ -34,7 +34,7 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
  * transfer), the U-Net and output processing (color alpha preserved).
  *   weights: OIDN TZA file.
  *   config:  little-endian u32 words (config_size bytes):
- *     0 version (1), 1 image width, 2 image height,
+ *     0 version (2, also accepts 1), 1 image width, 2 image height,
  *     3 precision (0 auto, 1 fp32, 2 fp16),
  *     4 kernel (0 auto, 1 implicit-gemm, 2 direct, 3 subgroup-matrix),
  *     5 features (1 shader-f16, 2 subgroups,
@@ -49,6 +49,9 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
  *        2 on), accumulation (0 f32, 1 f16), sub-pixel decoders (0 on, 1 off),
  *     then 4 denoising words: hdr (0/1), transfer (0 PU, 1 log),
  *        maximum tile edge (0 = whole image), input scale (f32 bits, 0 = 1).
+ *     Version 2 adds maxBufferSize, maxStorageBufferBindingSize and
+ *     minStorageBufferOffsetAlignment in bytes (saturate to UINT32_MAX).
+ *     Version 1 keeps rectangular tiling.
  *   program/program_size: receives the program, valid until oidnw_core_reset.
  *
  * Program: little-endian u32 words; strings and byte blobs are a u32 length
@@ -91,8 +94,8 @@ void oidnw_core_record_denoise(const uint8_t *weights, size_t weights_size,
   const uint8_t *config, size_t config_size,
   const uint8_t **program, size_t *program_size);
 
-/* Records only the U-Net for one input size (same config without the 4
- * denoising words): inputs are RGBA f32 tensors in the network's transfer
+/* Records only the U-Net for one input size (same config without the
+ * denoising words and buffer limits): inputs are RGBA f32 tensors in the network's transfer
  * space and the output buffer is internal (output external = 0). */
 void oidnw_core_record_network(const uint8_t *weights, size_t weights_size,
   const uint8_t *config, size_t config_size,

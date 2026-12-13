@@ -305,6 +305,7 @@ pub struct DenoiseInfo {
     /// Activation/weight storage; image buffers and output remain f32.
     pub precision: crate::Precision,
     pub kernels: Vec<KernelPath>,
+    /// Logical output tiles, including those processed together in strips.
     pub tile_count: u32,
     /// Per-instance GPU buffers, excluding host images and shared weights.
     /// Small transient parameter-upload buffers and driver overhead are excluded.
@@ -397,7 +398,7 @@ impl Denoiser {
             return Err(Error::InvalidArgument("width and height must be in 1..=16384".into()));
         }
         let bytes = u64::from(width) * u64::from(height) * 16;
-        check_buffer_limits(&self.device, "external image", bytes, true)?;
+        check_buffer_limits(&self.device.limits(), "external image", bytes, true)?;
         Ok(bytes)
     }
     fn plan_for_size(&self, [width, height]: [u32; 2]) -> Result<crate::Program> {
@@ -414,13 +415,18 @@ impl Denoiser {
             ..NetworkConfig::new(width, height)
         };
         let program = crate::plan(device, &self.adapter, &self.model.weights, &config).map_err(Error::Model)?;
+        let limits = device.limits();
         for buffer in &program.buffers {
-            check_buffer_limits(
-                device,
-                &buffer.label,
-                buffer.size,
-                buffer.usage & wgpu::BufferUsages::STORAGE.bits() != 0,
-            )?;
+            check_buffer_limits(&limits, &buffer.label, buffer.size, false)?;
+        }
+        // A strip arena may exceed the storage binding limit. Each layer
+        // binds only its own aligned slice of that allocation.
+        for &[_, id, offset, size] in program.bind_groups.iter().flat_map(|group| &group.entries) {
+            let buffer = &program.buffers[id as usize];
+            if buffer.usage & wgpu::BufferUsages::STORAGE.bits() != 0 {
+                let bytes = if size == 0 { buffer.size - u64::from(offset) } else { u64::from(size) };
+                check_buffer_limits(&limits, &buffer.label, bytes, true)?;
+            }
         }
         Ok(program)
     }
@@ -558,19 +564,11 @@ fn select_kernel(features: wgpu::Features, kernel: Kernel) -> Result<Kernel> {
         selected => Ok(selected),
     }
 }
-fn check_buffer_limits(device: &wgpu::Device, resource: &str, required: u64, storage: bool) -> Result<()> {
-    let limits = device.limits();
+fn check_buffer_limits(limits: &wgpu::Limits, resource: &str, required: u64, storage: bool) -> Result<()> {
     for (limit, available) in [
         (Limit::ProgramBufferSize, u32::MAX as u64),
         (Limit::BufferSize, limits.max_buffer_size),
-        (
-            Limit::StorageBindingSize,
-            if storage {
-                limits.max_storage_buffer_binding_size
-            } else {
-                u64::MAX
-            },
-        ),
+        (Limit::StorageBindingSize, if storage { limits.max_storage_buffer_binding_size } else { u64::MAX }),
     ] {
         if required > available {
             return Err(Error::LimitExceeded {
@@ -1108,7 +1106,7 @@ mod tests {
             other.network.buffers[other.network.metadata.as_ref().unwrap().frame.unwrap()]
         );
         let limits_error = check_buffer_limits(
-            &device,
+            &device.limits(),
             "test image",
             device.limits().max_storage_buffer_binding_size + 1,
             true,

@@ -12,6 +12,8 @@ pub mod capi;
 #[doc(hidden)]
 pub mod gpu_capi;
 mod denoiser;
+#[cfg(test)]
+mod strip_tests;
 pub use denoiser::*;
 /// The exact wgpu crate used by the GPU API. Hosts may use this re-export to
 /// avoid incompatible Device and Buffer types from another wgpu dependency.
@@ -428,13 +430,7 @@ fn capability_words(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Vec<u32> 
 
 /// Planner config words (see `src/native/program.ts`).
 fn config_words(device: &wgpu::Device, adapter: &wgpu::Adapter, config: &NetworkConfig) -> Vec<u32> {
-    let mut words = vec![
-        1,
-        config.width,
-        config.height,
-        config.precision as u32,
-        config.kernel as u32,
-    ];
+    let mut words = vec![2, config.width, config.height, config.precision as u32, config.kernel as u32];
     words.extend(capability_words(device, adapter));
     words.push(match config.double_buffer {
         None => 0,
@@ -444,10 +440,14 @@ fn config_words(device: &wgpu::Device, adapter: &wgpu::Adapter, config: &Network
     words.push(config.f16_accumulation as u32);
     words.push(!config.sub_pixel as u32);
     if let Some(denoise) = &config.denoise {
-        words.push(denoise.hdr as u32);
-        words.push(denoise.log_transfer as u32);
-        words.push(denoise.max_tile_size);
-        words.push(denoise.input_scale.to_bits());
+        words.extend([
+            denoise.hdr as u32, denoise.log_transfer as u32,
+            denoise.max_tile_size, denoise.input_scale.to_bits(),
+        ]);
+        let limits = device.limits();
+        words.push(limits.max_buffer_size.min(u32::MAX as u64) as u32);
+        words.push(limits.max_storage_buffer_binding_size.min(u32::MAX as u64) as u32);
+        words.push(limits.min_storage_buffer_offset_alignment);
     }
     words
 }

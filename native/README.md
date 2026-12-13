@@ -189,7 +189,7 @@ let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
 | --- | --- | --- | --- |
 | `hdr` | `bool` | `true` | `false` for LDR weights |
 | `transfer` | `Transfer` | `Transfer::Pu` | `Transfer::Log` for RTLightmap HDR weights |
-| `max_tile_size` | `u32` | `0` | `0` = whole image; otherwise 16..=16384, rounded down to a multiple of 16. Reduces workspace memory only |
+| `max_tile_size` | `u32` | `0` | `0` = whole image. Otherwise 16..=16384, rounded down to a multiple of 16. See [tiling](#image-contract). |
 | `kernel` | `Kernel` | `Kernel::Auto` | AUTO selects matrix or implicit GEMM as above; `ImplicitGemm` and `Direct` select those paths explicitly |
 | `quality` | `Quality` | `Quality::High` | `High`/`Balanced` use f32 matrix accumulation; `Quality::Fast` explicitly selects f16 accumulation when supported, with lower precision |
 
@@ -371,7 +371,7 @@ A quarantined context can hold submissions whose outcome is unknown, so normal d
 | `transfer` | enum | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |
 | `quality` | enum | `OIDNW_QUALITY_HIGH` | `HIGH`/`BALANCED` use f32 matrix accumulation; `FAST` explicitly enables f16 accumulation |
 | `kernel` | enum | `OIDNW_KERNEL_AUTO` | `AUTO` uses subgroup matrix when enabled on the device, otherwise implicit GEMM. `IMPLICIT_GEMM`, `DIRECT` and `SUBGROUP_MATRIX` select a path; `SUBGROUP_MATRIX` returns `UNAVAILABLE` if not enabled |
-| `max_tile_size` | u32 | `0` | `0` = whole image; otherwise 16..=16384, rounded down to a multiple of 16. Reduces workspace memory only |
+| `max_tile_size` | u32 | `0` | `0` = whole image. Otherwise 16..=16384, rounded down to a multiple of 16. See [tiling](#image-contract). |
 | `flags` | bitmask | `OIDNW_FILTER_RUNTIME_CHECKS` | `0` disables shader runtime checks, which can be faster |
 | `binding_cache_capacity` | u32 | `8` | 1..=64 cached image binding sets per workspace |
 
@@ -386,7 +386,7 @@ Per-submit `input_scale` (default `1`, finite and positive) multiplies HDR color
 | `next` | pointer | Initialize to NULL; non-NULL extensions are rejected |
 | `precision` | enum | `OIDNW_PRECISION_FP16` or `OIDNW_PRECISION_FP32`; image buffers remain RGBA32F |
 | `kernels` | bitmask | Actual `OIDNW_GPU_KERNEL_PATH_*` paths; one workspace can use multiple paths |
-| `tile_count` | u32 | Number of output tiles |
+| `tile_count` | u32 | Number of logical output tiles |
 | `workspace_bytes` | u64 | Per-workspace GPU buffers, excluding host images, weights, transient uploads and driver overhead |
 | `shared_weight_bytes` | u64 | Immutable GPU weights; count once per Model/device |
 | `runtime_checks` | u32 | Nonzero when shader runtime checks are enabled |
@@ -579,7 +579,8 @@ All APIs use the same image conventions as OIDN.
 
 - **Layout:** tightly packed linear RGBA32F; no textures or row strides. GPU APIs bind exactly `width * height * 16` bytes at an offset aligned to the device's storage-buffer offset alignment. The output must be a different buffer from every input (the CPU filter allows aliasing).
 - **Which images:** exactly the images the model reads (`input_count`): 1 = color, 2 = color + albedo, 3 = color + albedo + normal. Unused GPU bindings are `{NULL, 0}`.
-- **Dimensions:** 1..=16384 per side, within the device's buffer limits. Tiling reduces only the intermediate workspace.
+- **Dimensions** range from 1 to 16384 pixels per side, subject to the device's buffer limits. Input and output buffers must hold full images even with tiling.
+- **Tiling** uses `max_tile_size` as the maximum output tile edge in pixels. Smaller tiles can reduce workspace memory but repeat work at tile edges. FP16 matrix and implicit GEMM runs can reduce this overhead by processing row strips in multiple columns within the same memory budget. `tile_count` still counts output tiles.
 - **Color:** linear RGB; LDR in [0, 1], HDR nonnegative. Pass the averaged color, not a sample sum. Output keeps the color's alpha.
 - **Albedo:** linear RGB in [0, 1]. Alpha is ignored.
 - **Normal:** world- or view-space shading normals with signed components in [-1, 1]; unit length is not required. Remap normals stored in [0, 1] first ([OIDN conventions](https://www.openimagedenoise.org/documentation.html#normals)). The browser package takes the [0, 1] form instead. Alpha is ignored.

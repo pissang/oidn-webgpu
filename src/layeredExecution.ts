@@ -1,20 +1,11 @@
-import type { ExecutableModelNode, ModelValueShape } from './graphOptimizer.js';
-import { layeredWork, layerInputs, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
+import { LAYERED_UNIFORM_BYTES, layeredWork, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
 import { LayeredPacing } from './layeredPacing.js';
-import { layoutKey, type KernelLayout } from './kernels/layout.js';
-import { ARENA_LAYOUT, rowGroups, rowLayout, spansEntireLayer } from './layeredShaders.js';
+import type { LayeredNetwork } from './layeredNetwork.js';
 import type { NativePipelineSpec, NativeUNetExecutionProfile } from './nativeUNetCore.js';
 import { createLayeredOutputShader, createPackedInputShader, type HDRTransfer } from './process.js';
 import type { OIDNResourceTracker } from './resourceTracker.js';
 
 type Dispatch = [number, number, number];
-
-interface NodePipeline {
-  spec: NativePipelineSpec;
-  dispatch: Dispatch;
-  weights?: GPUBuffer;
-  bias?: GPUBuffer;
-}
 
 interface JobSpec {
   job: LayeredJob;
@@ -26,10 +17,9 @@ interface JobSpec {
   params: number[];
   /** Conversion jobs: the word of `params` that holds the input scale. */
   scaleWord?: number;
-  node?: NodePipeline;
+  node?: ReturnType<LayeredNetwork>['node'];
 }
 
-const blocks = (shape: ModelValueShape) => Math.ceil(shape.channels / 4);
 const groups2D = (width: number, height: number): Dispatch => [Math.ceil(width / 8), Math.ceil(height / 8), 1];
 
 /** WebGPU's largest query set; a long strip layout spreads its passes over several. */
@@ -130,8 +120,7 @@ export class LayeredExecution {
     height: number,
     hdr: boolean,
     transfer: HDRTransfer,
-    kernel: (node: ExecutableModelNode, shape: ModelValueShape) => NodePipeline,
-    layoutKernel: (node: ExecutableModelNode, layout: KernelLayout) => NativePipelineSpec
+    network: LayeredNetwork
   ) {
     const sourceCount = plan.image.inputShape.channels / 3;
     // Both conversion variants compile with the workspace, so RGB and alpha
@@ -140,17 +129,6 @@ export class LayeredExecution {
     const packAlpha = { key: `${pack.key}/alpha`, code: createPackedInputShader('fp16', sourceCount, hdr, transfer, true) };
     const output = { key: `rows/output/${hdr}/${transfer}`, code: createLayeredOutputShader(hdr, transfer) };
     const outputAlpha = { key: `${output.key}/alpha`, code: createLayeredOutputShader(hdr, transfer, true) };
-    const nodeCache = new Map<string, NodePipeline>();
-    const layoutCache = new Map<string, NativePipelineSpec>();
-    const layoutSpec = (node: ExecutableModelNode, base: NodePipeline, layout: KernelLayout) => {
-      const key = `${layoutKey(layout)}${base.spec.key}`;
-      let spec = layoutCache.get(key);
-      if (!spec) {
-        spec = layoutKernel(node, layout);
-        layoutCache.set(key, spec);
-      }
-      return spec;
-    };
     const specs: JobSpec[] = [];
     for (const job of plan.jobs) {
       const { rows: { start, end } } = job;
@@ -167,36 +145,13 @@ export class LayeredExecution {
           scaleWord: 5 });
         continue;
       }
-      const { node, outputShape } = job.node!;
-      let base = nodeCache.get(node.id);
-      if (!base) {
-        base = kernel(node, outputShape);
-        nodeCache.set(node.id, base);
-      }
-      const [first, second] = layerInputs(node).map((id) => plan.image.valueShapes.get(id)!);
-      let baseParams: number[];
-      if (second) {
-        baseParams = [outputShape.width, outputShape.height, blocks(outputShape), blocks(first) + blocks(second),
-          first.width, first.height, second.width, second.height];
-      } else {
-        baseParams = [first.width, first.height, outputShape.width, outputShape.height];
-        if (node.op !== 'maxPool2d' && !base.spec.quad) baseParams.push(blocks(first));
-        if (!base.spec.quad) baseParams.push(blocks(outputShape));
-      }
-      if (spansEntireLayer(job, outputShape.height)) {
-        specs.push({ job, pipeline: layoutSpec(node, base, ARENA_LAYOUT), groups: base.dispatch, params: baseParams, node: base });
-        continue;
-      }
-      const rows = layoutSpec(node, base, rowLayout(job));
-      specs.push({ job, pipeline: rows, groups: rowGroups(rows.rowTile!, base.dispatch, job, outputShape),
-        params: [start, end, job.inputs[0].origin, job.inputs[1]?.origin ?? 0, job.output!.origin,
-          job.inputs[0].ring, job.inputs[1]?.ring ?? 0, job.output!.ring, ...baseParams], node: base });
+      specs.push(network(job));
     }
     return specs;
   }
 
   static uniformStride(limits: GPUSupportedLimits) {
-    return Math.ceil(64 / limits.minUniformBufferOffsetAlignment) * limits.minUniformBufferOffsetAlignment;
+    return Math.ceil(LAYERED_UNIFORM_BYTES / limits.minUniformBufferOffsetAlignment) * limits.minUniformBufferOffsetAlignment;
   }
 
   constructor(
@@ -232,7 +187,7 @@ export class LayeredExecution {
         const { job } = spec;
         const buffers = job.inputs.map(({ surface }) => this._binding(surface));
         if (spec.node?.weights && spec.node.bias) {
-          buffers.push({ buffer: spec.node.weights }, { buffer: spec.node.bias });
+          buffers.push({ buffer: spec.node.weights as GPUBuffer }, { buffer: spec.node.bias as GPUBuffer });
         }
         if (job.output) buffers.push(this._binding(job.output.surface));
         buffers.push({ buffer: this._params, offset: index * stride,

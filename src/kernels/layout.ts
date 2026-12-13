@@ -25,7 +25,7 @@ export interface KernelLayout {
 
 /** Dispatch geometry the row-strip planner needs for a row kernel. */
 export interface RowTile {
-  kind: 'gemm' | 'subpixel' | 'quad' | 'quad-pool' | 'quad-decoder' | 'pool' | 'rgb';
+  kind: 'matrix' | 'matrix-pool' | 'gemm' | 'subpixel' | 'quad' | 'quad-pool' | 'quad-decoder' | 'pool' | 'rgb';
   width: number;
   height: number;
 }

@@ -43,7 +43,7 @@ The browser and native runtimes share one TypeScript core. The native build comp
 
 | Compiled into the native core (shared) | Browser-only |
 | --- | --- |
-| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layeredPlan.ts`, `src/layeredExecution.ts`, `src/layeredPacing.ts`, `src/layeredShaders.ts`, `src/deprecation.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
+| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/layeredPlan.ts`, `src/layeredWindows.ts`, `src/layeredNetwork.ts`, `src/layeredShaders.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layeredExecution.ts`, `src/layeredPacing.ts`, `src/deprecation.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
 
 Consequences:
 
@@ -71,6 +71,7 @@ Consequences:
 | `src/kernelSelection.ts` | Precision and kernel resolution, kernel per node, pipeline specs and dispatch sizes |
 | `src/kernels/` | WGSL generators per kernel family (`conv`, `gemm`, `decoder`, `quad`, `subgroupMatrix`, `inputPack`), row-strip layouts and weight packing |
 | `src/modelSpec.ts` | `OIDN_UNET_SMALL_SPEC`, `OIDN_UNET_LARGE_SPEC`, detection and validation |
+| `src/native/strips.ts` | Multi-column FP16 strip recording within the activation budget of the requested tile grid |
 | `src/native/program.ts` | Native core entry; config and program wire formats |
 | `native/src/denoiser.rs` | `Model`, `Denoiser`, `PreparedDenoise`, `Error` |
 | `native/src/capi.rs` | `oidnw_*` C functions; must match `native/include/oidn_webgpu.h` |
@@ -175,7 +176,7 @@ Browser scripts drive headless Chrome through `playwright-core`. All of them hon
 | `benchmarks/oidn-sdk/oidn_bench.c` | Official OIDN GPU timing for comparison; usage in the file header. |
 | `oidn-webgpu-bench --weights W --width N --height N` | Native network timing and output dumps (`cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-bench -- ...`). |
 | `node benchmarks/mac-performance.mjs --oidn-library /path/to/libOpenImageDenoise.dylib` | Pinned 0.5.0/current Chrome, Chrome subgroup matrix, `oidn-webgpu (native wgpu)` and official OIDN Metal; Small/Base/Large at 720p, 1080p and 2560x1440. Builds both revisions and native benchmark automatically. |
-| `cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-denoise-bench -- --weights W --width N --height N` | Native full-image GPU-buffer latency, including preprocessing and output conversion. Runtime checks off by default; `--runtime-checks` enables them. `--output PATH` saves packed RGBA32F output after timing. |
+| `cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-denoise-bench -- --weights W --width N --height N` | Native GPU-buffer latency including preprocessing and output conversion. Use `--tile 432` for a maximum output tile edge of 432 pixels. The default is one whole image. Runtime checks are off by default. `--runtime-checks` enables them. `--output PATH` saves packed RGBA32F output after timing. |
 | `node scripts/*GpuCheck.mjs` | Correctness checks in Chrome: kernels against CPU references, input/output sanitizing (`sanitizeGpuCheck.mjs`), and byte-for-byte comparisons of tiled and whole-image output (`tileGpuCheck.mjs`). |
 
 Each script's header comment lists its options.

@@ -1,19 +1,19 @@
 import { BufferUsage } from '../gpuTypes.js';
 import { detectUNetModelSpec, validateUNetModel } from '../modelSpec.js';
 import {
-  NativeUNetCore,
   type NativeUNetKernelSetting,
   type NativeUNetPrecisionSetting
 } from '../nativeUNetCore.js';
 import { parseTZA } from '../tza.js';
 import { RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
+import { RecordingUNet } from './strips.js';
 import { recordDenoiseExecution } from './denoise.js';
 
 /**
  * Records the native U-Net for one input size as a replayable program.
  *
  * Config (little-endian u32 words):
- *   0 version (1), 1 width, 2 height,
+ *   0 version (2, also accepts 1), 1 width, 2 height,
  *   3 precision (0 auto, 1 fp32, 2 fp16),
  *   4 kernel (0 auto, 1 implicit-gemm, 2 direct, 3 subgroup-matrix),
  *   5 features (1 shader-f16, 2 subgroups, 4 chromium-experimental-subgroup-matrix,
@@ -72,7 +72,9 @@ export function recordNetwork(tza: Uint8Array, config: Uint8Array): Uint8Array {
  * config with width and height of the image, followed after the
  * subgroup-matrix options by:
  *   hdr (0/1), HDR transfer (0 PU, 1 log), maximum tile edge (0 = whole image),
- *   input scale (f32 bits; 0 = 1).
+ *   input scale (f32 bits; 0 = 1). Version 2 adds maxBufferSize,
+ *   maxStorageBufferBindingSize and minStorageBufferOffsetAlignment in
+ *   bytes (limits saturated to u32). Version 1 uses rectangular tiles.
  * Inputs are color, then albedo and normal for auxiliary models, as RGBA f32
  * images; the external output is an RGBA f32 image (color alpha preserved).
  */
@@ -82,20 +84,28 @@ export function recordDenoise(tza: Uint8Array, config: Uint8Array): Uint8Array {
   const height = words[2];
   const scaleBits = new Uint32Array([words[next + 3]]);
   const inputScale = words[next + 3] === 0 ? 1 : new Float32Array(scaleBits.buffer)[0];
+  if (words[0] === 2 && (!words[next + 4] || !words[next + 5] || !words[next + 6])) {
+    throw new Error('Native denoise config requires buffer limits and storage alignment');
+  }
   const recorded = recordDenoiseExecution(device, executor, model, {
     width,
     height,
     hdr: words[next] === 1,
     transfer: words[next + 1] === 1 ? 'log' : 'pu',
     maxTileSize: words[next + 2],
-    inputScale
+    inputScale,
+    limits: words[0] === 2 ? {
+      maxBufferSize: words[next + 4],
+      maxStorageBufferBindingSize: words[next + 5],
+      minStorageBufferOffsetAlignment: words[next + 6]
+    } : undefined
   });
   return serializeProgram(device, recorded.inputs, recorded.output, true, width, height, 4, executor, recorded.tiles, recorded.frame);
 }
 
 function createNativeExecutor(tza: Uint8Array, config: Uint8Array) {
   const words = new Uint32Array(config.buffer, config.byteOffset, config.byteLength / 4);
-  if (words[0] !== 1) throw new Error(`Unsupported native config version ${words[0]}`);
+  if (words[0] !== 1 && words[0] !== 2) throw new Error(`Unsupported native config version ${words[0]}`);
   const precisions: NativeUNetPrecisionSetting[] = ['auto', 'fp32', 'fp16'];
   const kernels: NativeUNetKernelSetting[] = ['auto', 'implicit-gemm', 'direct', 'subgroup-matrix'];
   const features: string[] = [];
@@ -136,7 +146,7 @@ function createNativeExecutor(tza: Uint8Array, config: Uint8Array) {
   );
   const model = validateUNetModel(tensors, detectUNetModelSpec(tensors));
   const doubleBuffer = words[options] === 0 ? undefined : words[options] === 2;
-  const executor = new NativeUNetCore(device, model, {
+  const executor = new RecordingUNet(device, model, {
     precision: precisions[words[3]],
     kernel: kernels[words[4]],
     gemm: { unrollRows: true },
@@ -213,7 +223,7 @@ function serializeProgram(
   width: number,
   height: number,
   outputChannels: number,
-  executor: NativeUNetCore,
+  executor: RecordingUNet,
   tiles: number,
   frame: RecordedBuffer | undefined
 ) {

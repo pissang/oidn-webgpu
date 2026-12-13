@@ -1,14 +1,17 @@
 import {
   BufferUsage,
   type OIDNGPUBindGroupEntry,
+  type OIDNGPUComputePipeline,
   type OIDNGPUBuffer,
   type OIDNGPUDevice
 } from '../gpuTypes.js';
+import { WORKGROUP_SIZE as WORKGROUP } from '../kernels/common.js';
 import { hdrForwardWGSL, hdrInverseWGSL, type HDRTransfer } from '../hdrTransfer.js';
 import { sanitizeWGSL } from '../sanitize.js';
 import type { ValidatedUNetModel } from '../modelSpec.js';
-import type { NativeUNetCore, NativeUNetPrecision } from '../nativeUNetCore.js';
+import type { NativeUNetPrecision } from '../nativeUNetCore.js';
 import { OIDN_TILE_ALIGNMENT, planTileGrid, tileOverlap } from '../tileScheduler.js';
+import type { RecordingUNet, StripLimits } from './strips.js';
 import type { RecordedBuffer, RecordingDevice } from './recordingDevice.js';
 
 export interface NativeDenoiseOptions {
@@ -19,9 +22,8 @@ export interface NativeDenoiseOptions {
   /** Maximum output tile edge; 0 denoises the whole image as one tile. */
   maxTileSize: number;
   inputScale: number;
+  limits?: StripLimits;
 }
-
-const WORKGROUP = 8;
 
 function alignUp(value: number, alignment: number) {
   return Math.ceil(value / alignment) * alignment;
@@ -147,15 +149,81 @@ function storageBuffer(device: OIDNGPUDevice, label: string, size: number) {
   });
 }
 
-/**
- * Records the commands of one denoising of a `width` x `height` image: for
- * every planned tile the input pass, the network and the output pass. The
- * tiles follow `planTileGrid` with the model's receptive field as overlap,
- * like `UNet.tileExecute`.
- */
+export type Binding = OIDNGPUBindGroupEntry['resource'];
+
+export function dispatch(
+  device: RecordingDevice, pipeline: OIDNGPUComputePipeline,
+  resources: Binding[], groups: [number, number, number]
+) {
+  const bindings = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: resources.map((resource, binding) => ({ binding, resource }))
+  });
+  const encoder = device.createCommandEncoder({});
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindings);
+  pass.dispatchWorkgroups(groups[0], groups[1], groups[2]);
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+}
+
+function imagePasses(
+  device: RecordingDevice, options: NativeDenoiseOptions, precision: NativeUNetPrecision,
+  inputs: RecordedBuffer[], output: RecordedBuffer, frame: RecordedBuffer
+) {
+  const sourceCount = inputs.length;
+  const inputPipeline = device.createComputePipeline({
+    label: 'oidn/native/input',
+    layout: 'auto',
+    compute: {
+      module: device.createShaderModule({
+        label: 'oidn/native/input',
+        code: inputShader(sourceCount, options.hdr, options.transfer, precision)
+      }),
+      entryPoint: 'main'
+    }
+  });
+  const outputPipeline = device.createComputePipeline({
+    label: 'oidn/native/output',
+    layout: 'auto',
+    compute: {
+      module: device.createShaderModule({
+        label: 'oidn/native/output',
+        code: outputShader(options.hdr, options.transfer)
+      }),
+      entryPoint: 'main'
+    }
+  });
+  const extra = options.hdr ? [{ buffer: frame }] : [];
+  const groups = (w: number, h: number): [number, number, number] =>
+    [Math.ceil(w / WORKGROUP), Math.ceil(h / WORKGROUP), 1];
+  return {
+    pack(packed: Binding, x: number, y: number, width: number, height: number) {
+      const params = uniformBuffer(device, 'oidn/native/input/params', new Int32Array([
+        options.width, options.height, width, height, x, y, 0, 0
+      ]));
+      dispatch(device, inputPipeline, [
+        ...inputs.map(buffer => ({ buffer })), packed, { buffer: params }, ...extra
+      ], groups(width, height));
+    },
+    write(source: Binding, stride: number, sourceX: number, sourceY: number,
+          x: number, y: number, width: number, height: number) {
+      const params = uniformBuffer(device, 'oidn/native/output/params', new Int32Array([
+        options.width, stride, x, y, width, height, x - sourceX, y - sourceY, 0, 0, 0, 0
+      ]));
+      dispatch(device, outputPipeline, [
+        source, { buffer: inputs[0] }, { buffer: output }, { buffer: params }, ...extra
+      ], groups(width, height));
+    }
+  };
+}
+
+export type ImagePasses = ReturnType<typeof imagePasses>;
+
 export function recordDenoiseExecution(
   device: RecordingDevice,
-  executor: NativeUNetCore,
+  executor: RecordingUNet,
   model: ValidatedUNetModel,
   options: NativeDenoiseOptions
 ) {
@@ -177,32 +245,24 @@ export function recordDenoiseExecution(
     overlap
   );
 
-  const inputPipeline = device.createComputePipeline({
-    label: 'oidn/native/input',
-    layout: 'auto',
-    compute: {
-      module: device.createShaderModule({
-        label: 'oidn/native/input',
-        code: inputShader(sourceCount, options.hdr, options.transfer, executor.precision)
-      }),
-      entryPoint: 'main'
-    }
-  });
-  const outputPipeline = device.createComputePipeline({
-    label: 'oidn/native/output',
-    layout: 'auto',
-    compute: {
-      module: device.createShaderModule({
-        label: 'oidn/native/output',
-        code: outputShader(options.hdr, options.transfer)
-      }),
-      entryPoint: 'main'
-    }
-  });
   const scaleWord = new Int32Array(new Float32Array([options.inputScale]).buffer)[0];
 
   const frame = uniformBuffer(device, 'oidn/native/frame', new Int32Array([scaleWord, 0, 0, 0])) as RecordedBuffer;
 
+  const passes = imagePasses(device, options, executor.precision, inputs, output, frame);
+  const strips = options.limits && executor.planStrips(width, height, plan, options.limits);
+  if (strips) {
+    device.operations = [];
+    executor.recordStrips(device, strips, passes);
+  } else {
+    recordTiles(device, executor, plan, passes);
+  }
+  return { inputs, output, tiles: plan.tiles.length, frame };
+}
+
+function recordTiles(
+  device: RecordingDevice, executor: RecordingUNet, plan: ReturnType<typeof planTileGrid>, passes: ImagePasses
+) {
   // Network inputs are per tile shape; tiles run in order on one queue.
   const tileInputs = new Map<string, OIDNGPUBuffer>();
   for (const tile of plan.tiles) {
@@ -212,64 +272,10 @@ export function recordDenoiseExecution(
   }
   device.operations = [];
 
-  plan.tiles.forEach((tile, index) => {
-    const packed = tileInputs.get(`${tile.input.width}x${tile.input.height}`)!;
-    const inputParams = uniformBuffer(device, `oidn/native/input/${index}`, new Int32Array([
-      width, height, tile.input.width, tile.input.height, tile.input.x, tile.input.y, 0, 0
-    ]));
-    const entries: OIDNGPUBindGroupEntry[] = [];
-    for (let source = 0; source < sourceCount; source++) {
-      entries.push({ binding: source, resource: { buffer: inputs[source] } });
-    }
-    entries.push({ binding: sourceCount, resource: { buffer: packed } });
-    entries.push({ binding: sourceCount + 1, resource: { buffer: inputParams } });
-    if (options.hdr) entries.push({ binding: sourceCount + 2, resource: { buffer: frame } });
-    const inputBindings = device.createBindGroup({
-      label: `oidn/native/input/${index}`,
-      layout: inputPipeline.getBindGroupLayout(0),
-      entries
-    });
-    const inputEncoder = device.createCommandEncoder({ label: `oidn/native/input/${index}` });
-    const inputPass = inputEncoder.beginComputePass();
-    inputPass.setPipeline(inputPipeline);
-    inputPass.setBindGroup(0, inputBindings);
-    inputPass.dispatchWorkgroups(
-      Math.ceil(tile.input.width / WORKGROUP),
-      Math.ceil(tile.input.height / WORKGROUP)
-    );
-    inputPass.end();
-    device.queue.submit([inputEncoder.finish()]);
-
-    const networkOutput = executor.executePacked(tile.input.width, tile.input.height);
-
-    const outputParams = uniformBuffer(device, `oidn/native/output/${index}`, new Int32Array([
-      width, tile.input.width,
-      tile.output.x, tile.output.y,
-      tile.output.width, tile.output.height,
-      tile.output.x - tile.input.x, tile.output.y - tile.input.y,
-      0, 0, 0, 0
-    ]));
-    const outputBindings = device.createBindGroup({
-      label: `oidn/native/output/${index}`,
-      layout: outputPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: networkOutput } },
-        { binding: 1, resource: { buffer: inputs[0] } },
-        { binding: 2, resource: { buffer: output } },
-        { binding: 3, resource: { buffer: outputParams } },
-        ...(options.hdr ? [{ binding: 4, resource: { buffer: frame } }] : [])
-      ]
-    });
-    const outputEncoder = device.createCommandEncoder({ label: `oidn/native/output/${index}` });
-    const outputPass = outputEncoder.beginComputePass();
-    outputPass.setPipeline(outputPipeline);
-    outputPass.setBindGroup(0, outputBindings);
-    outputPass.dispatchWorkgroups(
-      Math.ceil(tile.output.width / WORKGROUP),
-      Math.ceil(tile.output.height / WORKGROUP)
-    );
-    outputPass.end();
-    device.queue.submit([outputEncoder.finish()]);
-  });
-  return { inputs, output, tiles: plan.tiles.length, frame };
+  for (const { input, output } of plan.tiles) {
+    const packed = tileInputs.get(`${input.width}x${input.height}`)!;
+    passes.pack({ buffer: packed }, input.x, input.y, input.width, input.height);
+    const buffer = executor.executePacked(input.width, input.height);
+    passes.write({ buffer }, input.width, input.x, input.y, output.x, output.y, output.width, output.height);
+  }
 }
