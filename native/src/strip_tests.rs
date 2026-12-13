@@ -9,7 +9,19 @@ fn plan(
     edge: u32,
     kernel: Kernel,
     version: u32,
+    limits: [u32; 2],
+) -> Program {
+    plan_with_storage(name, size, edge, kernel, version, limits, 32768)
+}
+
+fn plan_with_storage(
+    name: &str,
+    size: [u32; 2],
+    edge: u32,
+    kernel: Kernel,
+    version: u32,
     [max_buffer, max_binding]: [u32; 2],
+    workgroup_storage: u32,
 ) -> Program {
     let weights = std::fs::read(format!(
         "{}/../weights/{name}.tza",
@@ -17,7 +29,7 @@ fn plan(
     ))
     .unwrap();
     let mut config = vec![version, size[0], size[1], 0, kernel as u32];
-    config.extend([11, 32768, 256, 256, 256, 65535, 32, 32]);
+    config.extend([11, workgroup_storage, 256, 256, 256, 65535, 32, 32]);
     config.extend([1, 1, 0, 8, 8, 8]); // one f16/f32 cooperative matrix
     config.extend([0, 0, 0, 1, 0, edge, 0]);
     if version == 2 {
@@ -142,6 +154,46 @@ fn strip_workspace_budget_excludes_images_and_weights() {
         let strips = plan(name, size, 432, Kernel::SubgroupMatrix, 2, limits);
         check_strips(&strips, 432, columns, limits);
     }
+}
+
+#[test]
+fn missing_rgb_row_kernel_falls_back_to_the_rectangular_program() {
+    // GEMM fits in 8 KiB, but Large's final RGB convolution needs more.
+    let render = |version| {
+        plan_with_storage(
+            "rt_hdr_calb_cnrm_large",
+            [960, 540],
+            432,
+            Kernel::ImplicitGemm,
+            version,
+            [256 * MIB, 128 * MIB],
+            8192,
+        )
+    };
+    let tiled = render(1);
+    let fallback = render(2);
+    assert_eq!(fallback.metadata.as_ref().unwrap().tile_count, 6);
+    assert_eq!(workspace(&fallback), workspace(&tiled));
+    assert_eq!(fallback.shaders, tiled.shaders);
+}
+
+#[test]
+fn strips_that_would_need_more_than_four_columns_use_tiles() {
+    let program = plan(
+        "rt_hdr_calb_cnrm_large",
+        [3840, 2160],
+        432,
+        Kernel::SubgroupMatrix,
+        2,
+        [160 * MIB, 128 * MIB],
+    );
+    assert_eq!(program.metadata.unwrap().tile_count, 45);
+    assert!(
+        !program
+            .buffers
+            .iter()
+            .any(|b| b.label == "oidn/rows/activations")
+    );
 }
 
 #[test]

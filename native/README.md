@@ -580,7 +580,7 @@ All APIs use the same image conventions as OIDN.
 - **Layout:** tightly packed linear RGBA32F; no textures or row strides. GPU APIs bind exactly `width * height * 16` bytes at an offset aligned to the device's storage-buffer offset alignment. The output must be a different buffer from every input (the CPU filter allows aliasing).
 - **Which images:** exactly the images the model reads (`input_count`): 1 = color, 2 = color + albedo, 3 = color + albedo + normal. Unused GPU bindings are `{NULL, 0}`.
 - **Dimensions** range from 1 to 16384 pixels per side, subject to the device's buffer limits. Input and output buffers must hold full images even with tiling.
-- **Tiling** with a nonzero `max_tile_size` limits the output tile edge in pixels. Tiled FP16 matrix and implicit GEMM runs prefer full-width row strips to reduce repeated work at tile edges. They can split strips into columns or fall back to rectangular tiles.
+- **Tiling** with a nonzero `max_tile_size` limits the output tile edge in pixels. Tiled FP16 matrix and implicit GEMM runs prefer full-width row strips to reduce repeated work at tile edges. The denoiser tries up to four columns of strips before falling back to rectangular tiles if no supported layout fits.
 - **Row strips** use up to 448 MiB per workspace, subject to device limits. Budget separately for input and output images and shared model weights. Smaller output tiles may still use the same workspace. Check `workspace_bytes` when sizing concurrent runs.
 - **Color:** linear RGB; LDR in [0, 1], HDR nonnegative. Pass the averaged color, not a sample sum. Output keeps the color's alpha.
 - **Albedo:** linear RGB in [0, 1]. Alpha is ignored.

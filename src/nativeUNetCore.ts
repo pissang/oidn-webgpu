@@ -284,10 +284,7 @@ export class NativeUNetCore {
     return pipeline;
   }
 
-  /**
-   * The kernel of a node. A layout selects arena bindings or row-strip
-   * addressing; kernels without row support throw for a row layout.
-   */
+  /** A layout selects arena bindings or row-strip addressing. */
   protected _nodePipelineSpec(
     node: ExecutableModelNode,
     isFinal: boolean,

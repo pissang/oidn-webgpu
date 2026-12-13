@@ -1,9 +1,10 @@
 import { BufferUsage } from '../gpuTypes.js';
 import { WORKGROUP_SIZE } from '../kernels/common.js';
 import { createUniformBuffer } from '../kernels/weights.js';
+import type { LayeredDispatch } from '../layeredNetwork.js';
 import {
-  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_MIN_PREFERRED_BAND, LAYERED_PARAM_ALLOWANCE, LAYERED_UNIFORM_BYTES,
-  planLayeredImage, type LayeredPlan
+  LAYERED_BANDS, LAYERED_BUDGET, LAYERED_MAX_COLUMNS, LAYERED_MIN_PREFERRED_BAND,
+  LAYERED_PARAM_ALLOWANCE, LAYERED_UNIFORM_BYTES, planLayeredImage, type LayeredPlan
 } from '../layeredPlan.js';
 import { layeredWindows } from '../layeredWindows.js';
 import { NativeUNetCore } from '../nativeUNetCore.js';
@@ -39,6 +40,21 @@ function outputPieces(plan: LayeredPlan, grid: TilePlan, heightPixels: number) {
 }
 
 export class RecordingUNet extends NativeUNetCore {
+  private _stripNetwork(plan: LayeredPlan, maxGroups: number) {
+    const describe = this._layeredNetwork(plan);
+    const network: (LayeredDispatch | undefined)[] = [];
+    for (const job of plan.jobs) {
+      if (job.kind !== 'network') {
+        network.push(undefined);
+        continue;
+      }
+      const spec = describe(job);
+      if (!spec.pipeline || Math.max(spec.groups[0], spec.groups[1], spec.groups[2]) > maxGroups) return;
+      network.push(spec);
+    }
+    return network;
+  }
+
   planStrips(width: number, height: number, grid: TilePlan, limits: StripLimits) {
     if (grid.tiles.length < 2 || this.precision !== 'fp16' || this.kernelSetting === 'direct') return;
     // Native workspaces exclude caller-owned images and shared model weights.
@@ -46,7 +62,7 @@ export class RecordingUNet extends NativeUNetCore {
     const alignment = limits.minStorageBufferOffsetAlignment;
     const maxGroups = this._device.limits.maxComputeWorkgroupsPerDimension;
     const candidates = layeredWindows(this._model, this._convPoolOptions(), width, height,
-      alignment, grid.columns, arenaLimit);
+      alignment, Math.min(grid.columns, LAYERED_MAX_COLUMNS), arenaLimit);
     for (const { image, windows, overlap } of candidates) {
       if (image.inputShape.width > maxGroups * WORKGROUP_SIZE) continue;
       // A narrow window can repeat more context than the original tiles.
@@ -60,10 +76,8 @@ export class RecordingUNet extends NativeUNetCore {
         // Reserve one uniform for the frame and one per dispatch, including each output piece.
         const uniforms = pieces.reduce((sum, rects) => sum + Math.max(1, rects.length), 1);
         if (plan.arenaBytes + uniforms * LAYERED_UNIFORM_BYTES > LAYERED_BUDGET) continue;
-        const describe = this._layeredNetwork(plan);
-        const network = plan.jobs.map(job => job.kind === 'network' ? describe(job) : undefined);
-        if (network.some(spec => spec && Math.max(spec.groups[0], spec.groups[1], spec.groups[2]) > maxGroups)) continue;
-        return { plan, pieces, network };
+        const network = this._stripNetwork(plan, maxGroups);
+        if (network) return { plan, pieces, network };
       }
     }
   }

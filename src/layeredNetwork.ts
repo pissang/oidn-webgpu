@@ -56,10 +56,12 @@ export function layeredNetwork(
       return { job, pipeline: layoutSpec(node, base, ARENA_LAYOUT), groups: base.dispatch, params: baseParams, node: base };
     }
     const rows = layoutSpec(node, base, rowLayout(job));
-    return { job, pipeline: rows, groups: rowGroups(rows.rowTile!, base.dispatch, job, outputShape),
+    if (!rows.rowTile) return { unsupported: base.spec.key };
+    return { job, pipeline: rows, groups: rowGroups(rows.rowTile, base.dispatch, job, outputShape),
       params: [start, end, job.inputs[0].origin, job.inputs[1]?.origin ?? 0, job.output!.origin,
         job.inputs[0].ring, job.inputs[1]?.ring ?? 0, job.output!.ring, ...baseParams], node: base };
   };
 }
 
 export type LayeredNetwork = ReturnType<typeof layeredNetwork>;
+export type LayeredDispatch = Exclude<ReturnType<LayeredNetwork>, { unsupported: string }>;

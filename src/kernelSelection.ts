@@ -280,10 +280,7 @@ export class KernelSelection {
     return this._quadConvLayers.has(id);
   }
 
-  /**
-   * The kernel of a node. A layout selects arena bindings or row-strip
-   * addressing; kernels without row support throw for a row layout.
-   */
+  /** For a row layout, rowTile indicates whether the selected kernel supports it. */
   pipelineSpec(
     node: ExecutableModelNode,
     isFinal: boolean,
@@ -291,7 +288,6 @@ export class KernelSelection {
     layout?: KernelLayout
   ): NativePipelineSpec {
     const spec = this._kernelSpec(node, isFinal, fragments, layout);
-    if (layout?.rows && !spec.rowTile) throw new Error(`Unsupported layered kernel ${spec.key}`);
     return layout ? { ...spec, key: layoutKey(layout) + spec.key } : spec;
   }
 

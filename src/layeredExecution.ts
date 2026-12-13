@@ -1,6 +1,6 @@
 import { LAYERED_UNIFORM_BYTES, layeredWork, type LayeredJob, type LayeredPlan } from './layeredPlan.js';
 import { LayeredPacing } from './layeredPacing.js';
-import type { LayeredNetwork } from './layeredNetwork.js';
+import type { LayeredNetwork, NodePipeline } from './layeredNetwork.js';
 import type { NativePipelineSpec, NativeUNetExecutionProfile } from './nativeUNetCore.js';
 import { createLayeredOutputShader, createPackedInputShader, type HDRTransfer } from './process.js';
 import type { OIDNResourceTracker } from './resourceTracker.js';
@@ -17,7 +17,7 @@ interface JobSpec {
   params: number[];
   /** Conversion jobs: the word of `params` that holds the input scale. */
   scaleWord?: number;
-  node?: ReturnType<LayeredNetwork>['node'];
+  node?: NodePipeline;
 }
 
 const groups2D = (width: number, height: number): Dispatch => [Math.ceil(width / 8), Math.ceil(height / 8), 1];
@@ -145,7 +145,9 @@ export class LayeredExecution {
           scaleWord: 5 });
         continue;
       }
-      specs.push(network(job));
+      const spec = network(job);
+      if (!spec.pipeline) throw new Error(`Unsupported layered kernel ${spec.unsupported}`);
+      specs.push(spec);
     }
     return specs;
   }
