@@ -6,7 +6,7 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ### Changed
 
-- Tiled FP16 denoising with cooperative matrices or implicit GEMM now prefers full-width row strips to reduce repeated work at tile boundaries. The default `max_tile_size = 0` still processes the whole image.
+- Tiled FP16 denoising with cooperative matrices or implicit GEMM now prefers full-width row strips to reduce repeated work at tile boundaries. Strips can use more memory than rectangular tiles, up to 448 MiB per workspace excluding images and shared weights. The default `max_tile_size = 0` still processes the whole image.
 - The standalone planner accepts config version 2 with device buffer limits and storage alignment. Version 1 remains supported with rectangular tiles.
 
 ## [0.2.3] - 2026-12-10

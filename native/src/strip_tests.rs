@@ -9,7 +9,7 @@ fn plan(
     edge: u32,
     kernel: Kernel,
     version: u32,
-    max_buffer: u32,
+    [max_buffer, max_binding]: [u32; 2],
 ) -> Program {
     let weights = std::fs::read(format!(
         "{}/../weights/{name}.tza",
@@ -21,7 +21,7 @@ fn plan(
     config.extend([1, 1, 0, 8, 8, 8]); // one f16/f32 cooperative matrix
     config.extend([0, 0, 0, 1, 0, edge, 0]);
     if version == 2 {
-        config.extend([max_buffer, 128 * MIB, 256]);
+        config.extend([max_buffer, max_binding, 256]);
     }
     Program::parse(&record(&weights, &config, true).unwrap()).unwrap()
 }
@@ -39,7 +39,7 @@ fn workspace(program: &Program) -> u64 {
         .sum()
 }
 
-fn check_strips(program: &Program, edge: u32, full_width: bool) {
+fn check_strips(program: &Program, edge: u32, expected_columns: usize, limits: [u32; 2]) {
     let mut columns = BTreeSet::new();
     let mut covered = vec![0_u8; (program.width * program.height) as usize];
     let mut arenas = BTreeSet::new();
@@ -49,7 +49,8 @@ fn check_strips(program: &Program, edge: u32, full_width: bool) {
             if buffer.label == "oidn/rows/activations" {
                 arenas.insert(id);
                 assert_eq!(offset % 256, 0);
-                assert!((1..=128 * MIB).contains(&size));
+                assert!((1..=limits[1]).contains(&size));
+                assert!(buffer.size <= u64::from(limits[0]));
                 assert!(u64::from(offset) + u64::from(size) <= buffer.size);
             }
             let word = |index: usize| {
@@ -59,7 +60,7 @@ fn check_strips(program: &Program, edge: u32, full_width: bool) {
             match buffer.label.as_str() {
                 "oidn/native/input/params" => {
                     columns.insert(word(4));
-                    if full_width {
+                    if expected_columns == 1 {
                         assert_eq!(word(2), program.width.next_multiple_of(16));
                     } else {
                         assert!(word(2) < program.width);
@@ -82,48 +83,64 @@ fn check_strips(program: &Program, edge: u32, full_width: bool) {
             }
         }
     }
-    assert_eq!(columns.len() == 1, full_width);
+    assert_eq!(columns.len(), expected_columns);
     assert_eq!(columns.first(), Some(&0));
     assert_eq!(arenas.len(), 1);
+    assert!(workspace(program) <= u64::from(448 * MIB));
     assert!(covered.iter().all(|&writes| writes == 1));
 }
 
 #[test]
-fn native_strips_share_one_arena_and_keep_the_tile_budget() {
-    for (name, size, kernel, full_width) in [
-        ("rt_hdr_alb_nrm", [1920, 1080], Kernel::SubgroupMatrix, true),
+fn native_strips_respect_device_limits_and_preserve_output_tiles() {
+    let limits = [256 * MIB, 128 * MIB];
+    for (name, size, kernel, columns) in [
+        ("rt_hdr_alb_nrm", [1920, 1080], Kernel::SubgroupMatrix, 1),
         (
             "rt_hdr_alb_nrm_small",
             [1920, 1080],
             Kernel::SubgroupMatrix,
-            true,
+            1,
         ),
-        ("rt_hdr_alb_nrm", [431, 959], Kernel::ImplicitGemm, true),
-        ("rt_hdr_alb_nrm", [959, 431], Kernel::ImplicitGemm, true),
-        ("rt_hdr_alb_nrm", [3840, 2160], Kernel::ImplicitGemm, false),
+        ("rt_hdr_alb_nrm", [431, 959], Kernel::ImplicitGemm, 1),
+        ("rt_hdr_alb_nrm", [959, 431], Kernel::ImplicitGemm, 1),
+        ("rt_hdr_alb_nrm", [3840, 2160], Kernel::ImplicitGemm, 3),
         (
             "rt_hdr_alb_nrm_small",
             [3841, 2161],
             Kernel::ImplicitGemm,
-            false,
+            2,
         ),
         (
             "rt_hdr_calb_cnrm_large",
             [3840, 2160],
             Kernel::SubgroupMatrix,
-            false,
+            4,
         ),
     ] {
-        let strips = plan(name, size, 439, kernel, 2, 256 * MIB);
-        let tiled = plan(name, size, 439, kernel, 1, 256 * MIB);
-        check_strips(&strips, 432, full_width);
-        assert!(workspace(&strips) <= workspace(&tiled));
+        let strips = plan(name, size, 439, kernel, 2, limits);
+        let tiled = plan(name, size, 439, kernel, 1, limits);
+        check_strips(&strips, 432, columns, limits);
         assert_eq!(
             strips.metadata.as_ref().unwrap().tile_count,
             tiled.metadata.as_ref().unwrap().tile_count
         );
         assert!(strips.shaders.iter().any(|s| s.contains("firstRow")));
         assert!(!tiled.shaders.iter().any(|s| s.contains("firstRow")));
+    }
+}
+
+#[test]
+fn strip_workspace_budget_excludes_images_and_weights() {
+    let limits = [1024 * MIB, 512 * MIB];
+    for (name, size, columns) in [
+        ("rt_hdr_calb_cnrm_large", [1920, 1080], 1),
+        ("rt_hdr_alb_nrm_small", [3840, 2160], 1),
+        ("rt_hdr_alb_nrm", [3840, 2160], 2),
+        ("rt_hdr_calb_cnrm_large", [3840, 2160], 2),
+        ("rt_hdr_calb_cnrm_large", [4096, 2304], 3),
+    ] {
+        let strips = plan(name, size, 432, Kernel::SubgroupMatrix, 2, limits);
+        check_strips(&strips, 432, columns, limits);
     }
 }
 
@@ -135,7 +152,14 @@ fn whole_image_direct_and_infeasible_strips_keep_rectangular_execution() {
         (432, Kernel::ImplicitGemm, 128),
     ] {
         // Two tall columns need more saved features than the device can hold.
-        let program = plan("rt_hdr_alb_nrm", [864, 4320], edge, kernel, 2, limit * MIB);
+        let program = plan(
+            "rt_hdr_alb_nrm",
+            [864, 4320],
+            edge,
+            kernel,
+            2,
+            [limit * MIB, 128 * MIB],
+        );
         assert_eq!(
             program.metadata.unwrap().tile_count,
             if edge == 0 { 1 } else { 20 }

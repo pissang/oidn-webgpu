@@ -102,9 +102,9 @@ typedef struct oidnw_filter_desc {
   /* oidnw_kernel (default auto). */
   uint32_t kernel;
   /* Maximum output tile edge in pixels, rounded down to a multiple of 16;
-   * 0 (default) denoises the whole image as one tile. Tiles overlap by
-   * half the model's receptive field and each writes only its own output
-   * rectangle, like the browser runtime. */
+   * 0 (default) denoises the whole image as one tile. Tiled FP16 runs can
+   * process several tiles together in row strips using up to 448 MiB per
+   * workspace, excluding images and shared weights. */
   uint32_t max_tile_size;
   /* Positive finite scale applied to HDR color before the transfer (default 1). */
   float input_scale;
