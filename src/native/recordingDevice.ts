@@ -199,20 +199,25 @@ class RecordingEncoder implements OIDNGPUCommandEncoder {
   }
 }
 
+// Metal creates command buffers per compute pass. Batch adjacent dispatches
+// to avoid exhausting the queue, but bound each pass so a fine grid cannot
+// turn into one uninterrupted GPU workload.
+const MAX_COMMANDS_PER_SUBMIT = 256;
+
 class RecordingQueue implements OIDNGPUQueue {
   constructor(private _device: RecordingDevice) {}
 
   submit(commandBuffers: OIDNGPUCommandBuffer[]) {
-    // Replay opens a compute pass per submit, which can exhaust Metal's
-    // command buffers on fine grids. Keep adjacent dispatches together.
-    // Queue writes separate submits and explicit copies still end a pass.
     const operations = this._device.operations;
-    const previous = operations[operations.length - 1];
-    const commands: RecordedCommand[] = previous?.kind === 0 ? previous.commands : [];
-    if (previous?.kind !== 0) operations.push({ kind: 0, commands, buffer: -1, offset: 0 });
+    let batch = operations[operations.length - 1];
     for (const commandBuffer of commandBuffers) {
       for (const recorded of (commandBuffer as RecordedCommandBuffer).commands) {
-        commands.push(recorded);
+        // A queue write must remain between its preceding and following submits.
+        if (batch?.kind !== 0 || batch.commands.length >= MAX_COMMANDS_PER_SUBMIT) {
+          batch = { kind: 0, commands: [], buffer: -1, offset: 0 };
+          operations.push(batch);
+        }
+        batch.commands.push(recorded);
       }
     }
   }

@@ -104,17 +104,24 @@ fn arena_count(program: &Program) -> usize {
 }
 
 #[test]
-fn many_tiles_and_strips_replay_in_one_compute_pass() {
+fn many_tiles_and_strips_replay_in_bounded_batches() {
     for (limit, expected) in [(32, TILES), (48, STRIPS)] {
         let program = plan("rt_hdr_alb_nrm", [1920, 1080], Kernel::ImplicitGemm, memory(limit), DEFAULT_LIMITS);
         let (selected, parts) = route(&program);
         assert_eq!(selected, expected);
         assert!(parts > 1);
-        let [Operation::Submit(commands)] = program.operations.as_slice() else {
-            panic!("expected one submit, got {}", program.operations.len());
-        };
-        assert!(commands.len() >= 2 * parts as usize);
-        assert!(commands.iter().all(|command| matches!(command, Command::Dispatch { .. })));
+        assert!((2..parts as usize).contains(&program.operations.len()));
+        let mut total = 0;
+        let mut batch_size = None;
+        for (i, operation) in program.operations.iter().enumerate() {
+            let Operation::Submit(commands) = operation else { panic!("unexpected queue write") };
+            let capacity = *batch_size.get_or_insert(commands.len());
+            assert!((1..=capacity).contains(&commands.len()));
+            assert!(commands.len() == capacity || i + 1 == program.operations.len());
+            assert!(commands.iter().all(|command| matches!(command, Command::Dispatch { .. })));
+            total += commands.len();
+        }
+        assert!(total >= 2 * parts as usize);
     }
 }
 
