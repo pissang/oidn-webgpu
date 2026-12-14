@@ -226,7 +226,7 @@ GPU filter descriptions also select `kernel` (default AUTO) and `quality` (defau
 
 Before image buffers exist, optionally call `oidnw_gpu_filter_warm_up(filter, width, height, ...)` (C++: `oidnw::gpu::warm_up(filter, width, height)`). See [preparation costs](../README.md#filter-options).
 
-Initialize every descriptor with its default function and leave `next` NULL. Query immutable workspace memory and kernel information with `oidnw_gpu_prepared_get_info` (C++: `workspace.info()`), initializing the output to `{0}`. Queries may overlap submit on the same workspace while it remains alive.
+Initialize descriptors with their default functions. Leave `next` NULL unless you use a documented extension. See [filter options](../README.md#filter-options) for querying memory, kernels and the execution route.
 
 ## Windows CUDA adapter
 

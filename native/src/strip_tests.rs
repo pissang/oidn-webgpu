@@ -1,4 +1,4 @@
-use crate::{Kernel, Program, record};
+use crate::{Command, Kernel, Operation, Program, record};
 use std::collections::BTreeSet;
 
 const MIB: u32 = 1024 * 1024;
@@ -101,6 +101,21 @@ fn check_output(program: &Program) -> BTreeSet<u32> {
 
 fn arena_count(program: &Program) -> usize {
     program.buffers.iter().filter(|b| b.label == "oidn/rows/activations").count()
+}
+
+#[test]
+fn many_tiles_and_strips_replay_in_one_compute_pass() {
+    for (limit, expected) in [(32, TILES), (48, STRIPS)] {
+        let program = plan("rt_hdr_alb_nrm", [1920, 1080], Kernel::ImplicitGemm, memory(limit), DEFAULT_LIMITS);
+        let (selected, parts) = route(&program);
+        assert_eq!(selected, expected);
+        assert!(parts > 1);
+        let [Operation::Submit(commands)] = program.operations.as_slice() else {
+            panic!("expected one submit, got {}", program.operations.len());
+        };
+        assert!(commands.len() >= 2 * parts as usize);
+        assert!(commands.iter().all(|command| matches!(command, Command::Dispatch { .. })));
+    }
 }
 
 fn check_strips(program: &Program, columns_range: std::ops::RangeInclusive<usize>, limits: [u32; 2], budget: u64) {

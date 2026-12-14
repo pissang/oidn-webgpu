@@ -92,7 +92,7 @@ typedef enum oidnw_transfer {
 #define OIDNW_FEATURE_COOPERATIVE_MATRIX 4u
 
 typedef struct oidnw_filter_desc {
-  const void *next; /* NULL; non-NULL extensions are rejected. */
+  const void *next; /* NULL or an oidnw_memory_desc (API 3.1). */
   /* Nonzero for HDR color (default). */
   uint32_t hdr;
   /* oidnw_transfer, used when hdr is nonzero (default PU). */

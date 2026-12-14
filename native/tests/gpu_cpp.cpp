@@ -23,6 +23,7 @@ static void retain_orphan(oidnw::gpu::detached_device value, const oidnw::gpu::s
 extern "C" {
 uint32_t oidnw_api_version() { return library_version; }
 void oidnw_gpu_filter_desc_default(oidnw_gpu_filter_desc *p) { std::memset(p, 0, sizeof *p); p->hdr = 1; }
+void oidnw_memory_desc_default(oidnw_memory_desc *p) { *p = {nullptr, OIDNW_STRUCTURE_TYPE_MEMORY_DESC, 0}; }
 void oidnw_gpu_submit_desc_default(oidnw_gpu_submit_desc *p) { std::memset(p, 0, sizeof *p); p->input_scale = 1; }
 int32_t oidnw_gpu_model_create(const void *bytes, size_t, oidnw_gpu_model **out, char *, size_t) {
   *out = nullptr;
@@ -43,8 +44,14 @@ int32_t oidnw_gpu_prepare(oidnw_gpu_filter *f, uint32_t, uint32_t, const oidnw_g
   *out = new oidnw_gpu_prepared{f->device}; ++f->device->children; return OIDNW_OK;
 }
 int32_t oidnw_gpu_prepared_get_info(const oidnw_gpu_prepared *p, oidnw_gpu_prepared_info *out, char *, size_t) {
-  if (!p || out->next) return OIDNW_ERROR_INVALID_ARGUMENT;
-  *out = {}; out->precision = OIDNW_PRECISION_FP16; out->kernels = OIDNW_GPU_KERNEL_PATH_SUBGROUP_MATRIX;
+  if (!p) return OIDNW_ERROR_INVALID_ARGUMENT;
+  if (out->next) {
+    auto route = static_cast<oidnw_gpu_route_info *>(const_cast<void *>(out->next));
+    if (route->next || route->type != OIDNW_STRUCTURE_TYPE_ROUTE_INFO) return OIDNW_ERROR_INVALID_ARGUMENT;
+    route->route = OIDNW_ROUTE_WHOLE;
+    route->parts = 1;
+  }
+  out->precision = OIDNW_PRECISION_FP16; out->kernels = OIDNW_GPU_KERNEL_PATH_SUBGROUP_MATRIX;
   out->tile_count = 1; out->workspace_bytes = 4096; out->shared_weight_bytes = 8192; out->runtime_checks = 1;
   return OIDNW_OK;
 }
@@ -129,10 +136,16 @@ int main() {
     ensure(hardware.features == OIDNW_FEATURE_COOPERATIVE_MATRIX);
     auto weights = load_model("x", 1);
     ensure(weights.input_count() == 3);
-    auto source = make_filter(context, weights);
+    auto memory = memory_options(256);
+    ensure(!memory.next && memory.type == OIDNW_STRUCTURE_TYPE_MEMORY_DESC && memory.max_memory_mb == 256);
+    auto desc = filter_options();
+    desc.next = &memory;
+    auto source = make_filter(context, weights, desc);
     warm_up(source, 16, 16);
     auto prepared = prepare(source, 16, 16, images);
     const auto info = prepared.info();
+    const auto route = prepared.route();
+    ensure(!route.next && route.route == OIDNW_ROUTE_WHOLE && route.parts == info.tile_count);
     ensure(info.precision == OIDNW_PRECISION_FP16 && info.kernels == OIDNW_GPU_KERNEL_PATH_SUBGROUP_MATRIX);
     ensure(info.tile_count == 1 && info.workspace_bytes == 4096 && info.shared_weight_bytes == 8192 && info.runtime_checks);
     ++context.get()->children;

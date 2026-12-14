@@ -4,20 +4,32 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Breaking changes and migration
+
+- **Rust** — Add `max_memory_mb: 0` to low-level `DenoiseConfig` literals and use `..` in patterns that omit it. Code using `DenoiserOptions::default()` needs no change. The crate still requires `wgpu = "=30.0.1"`.
+- **Standalone planner** — If you read the optional `META` block, update your parser for metadata version 2. Read `route` and `parts` in place of the old tile count, even with a version 1 config. The [program format](include/oidn_webgpu_core.h) remains at version 2.
+- **C and C++** — Existing C ABI 3.0 clients can load the 3.1 library. The new headers require a 3.1 or later 3.x library. Change any CMake package version requirement from 0.2.x to 0.3.0. Rebuild the optional CUDA adapter and its callers together to use the updated `options` layout.
+
 ### Added
 
 - `max_memory_mb` (Rust `DenoiserOptions`, C `oidnw_memory_desc` extension, C++ `oidnw::gpu::memory_options`, CUDA adapter `options`) limits each workspace in MiB, excluding images and shared weights. See [Execution routes](README.md#execution-routes).
 - Rust `DenoiseInfo::route` and `parts`, and the C `oidnw_gpu_route_info` extension (C++ `workspace.route()`), report whether a workspace runs the whole image, row strips or rectangular tiles.
-- C ABI 3.1.0: `next` chains on filter descriptions and `oidnw_gpu_prepared_info` accept the extension structures above. Existing layouts are unchanged.
+- C ABI 3.1.0 accepts these extensions through `next` on filter descriptions and `oidnw_gpu_prepared_info` without changing existing C structure layouts.
 
 ### Changed
 
-- With the default options, images whose workspace exceeds the device limits no longer fail preparation. FP16 cooperative-matrix and implicit GEMM runs use full-width row strips, which repeat no work at horizontal seams and can span up to four columns within 448 MiB; other runs, or runs without a fitting strip layout, use the largest rectangular tiles that fit.
-- The standalone planner's config version 2 adds the workspace limit, device buffer limits and storage alignment. Version 1 remains supported with rectangular tiles. Program metadata is version 2 and reports the route and number of parts in place of the tile count.
+- When the whole workspace exceeds the memory or device limits, eligible FP16 runs try row strips before rectangular tiles. Full-sized input and output buffers must still fit the device limits.
+- Standalone planner config version 2 adds the workspace limit, device buffer limits and storage alignment. Version 1 retains its whole-image and fixed-tile behavior.
+
+### Fixed
+
+- Fixed a Metal device loss that could occur when denoising an image in many small tiles.
 
 ### Deprecated
 
-- `max_tile_size` (Rust, C, CUDA adapter) is superseded by `max_memory_mb`. A nonzero edge still runs rectangular tiles of that size when `max_memory_mb` is 0. It will be removed in C ABI 4.0.
+- `max_memory_mb` supersedes `max_tile_size` in Rust, C and the CUDA adapter. A nonzero edge still selects fixed rectangular tiles when `max_memory_mb` is 0. C ABI 4.0 will remove `max_tile_size`.
 - Rust `DenoiseInfo::tile_count` and C `oidnw_gpu_prepared_info.tile_count` equal `parts`.
 
 ## [0.2.3] - 2026-12-10
@@ -89,7 +101,8 @@ Native 0.2.0 adds a GPU C API for host-owned Metal, Vulkan and DX12 buffers, C++
 
 First release, published together with oidn-webgpu 0.6.0: experimental native denoising through Rust and C APIs on Metal, Vulkan or Direct3D 12, with precompiled C packages and a Rust crate for Windows x86_64 MSVC, Linux x86_64 GNU, macOS x86_64 and macOS ARM64. The [0.6.0 release notes](https://github.com/pissang/oidn-webgpu/blob/main/CHANGELOG.md#060---2026-10-25) list the native additions, fixes and performance measurements.
 
-[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.3...HEAD
+[Unreleased]: https://github.com/pissang/oidn-webgpu/compare/native-v0.3.0...HEAD
+[0.3.0]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.3...native-v0.3.0
 [0.2.3]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.2...native-v0.2.3
 [0.2.2]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.1...native-v0.2.2
 [0.2.1]: https://github.com/pissang/oidn-webgpu/compare/native-v0.2.0...native-v0.2.1

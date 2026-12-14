@@ -4,7 +4,7 @@ Native GPU denoising with the Open Image Denoise U-Net. It runs the same WGSL ke
 
 **Status:** experimental; APIs and results may change between versions. See [Tested configurations](#tested-configurations). CI builds and checks packages but does not run them on a GPU.
 
-**Version:** this guide describes Native 0.2.3 with C ABI 3.1.0 ([changelog](https://github.com/pissang/oidn-webgpu/blob/main/native/CHANGELOG.md)). See [Versioning](#versioning) for compatibility with Native 0.1.x.
+**Native 0.3.0** uses C ABI 3.1.0. See the [migration notes](https://github.com/pissang/oidn-webgpu/blob/main/native/CHANGELOG.md#030---2026-12-14) and [C ABI compatibility](#versioning).
 
 - [Choose an API](#choose-an-api)
 - [Get the library](#get-the-library)
@@ -12,6 +12,7 @@ Native GPU denoising with the Open Image Denoise U-Net. It runs the same WGSL ke
 - [GPU C API](#gpu-c-api): Metal, Vulkan and DX12 renderers
 - [CUDA on Windows](#cuda-on-windows)
 - [CPU C filter](#cpu-c-filter)
+- [Execution routes](#execution-routes)
 - [Versioning](#versioning)
 - [Core planner](#core-planner)
 - [Image contract](#image-contract)
@@ -96,7 +97,7 @@ For Rust renderers on wgpu: the denoiser records into your command encoder and r
 
 ```toml
 [dependencies]
-oidn-webgpu = { package = "oidn-webgpu-native", version = "0.2.3" }
+oidn-webgpu = { package = "oidn-webgpu-native", version = "0.3.0" }
 # Or a Git source:
 # oidn-webgpu = { package = "oidn-webgpu-native", git = "https://github.com/pissang/oidn-webgpu.git", rev = "<commit>" }
 ```
@@ -143,7 +144,7 @@ queue.submit([encoder.finish()]);
 | Rebind | `prepared.rebind(buffers)` | Swaps image buffers at the same size. Already encoded commands keep their old bindings |
 | Inspect | `prepared.info()` | `DenoiseInfo`: precision, `kernels` used, `route` (`Whole`, `Strips` or `Tiles`), `parts`, `workspace_bytes`, `shared_weight_bytes`, `planning_ms`, `prepare_ms`, `runtime_checks` |
 
-[`examples/host_buffers.rs`](examples/host_buffers.rs) is a complete program that renders inputs on the GPU, denoises in the same encoder and writes RGBA32F output:
+[`examples/host_buffers.rs`](examples/host_buffers.rs) renders inputs on the GPU, denoises in the same encoder and writes RGBA32F output. The last argument sets the workspace limit in MiB (formerly the tile edge in pixels).
 
 ```bash
 cargo run --release --manifest-path native/Cargo.toml --example host_buffers -- weights/rt_hdr_alb_nrm_small.tza output.f32 256 192 128
@@ -189,8 +190,8 @@ let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
 | --- | --- | --- | --- |
 | `hdr` | `bool` | `true` | `false` for LDR weights |
 | `transfer` | `Transfer` | `Transfer::Pu` | `Transfer::Log` for RTLightmap HDR weights |
-| `max_memory_mb` | `u32` | `0` | Workspace limit in MiB, excluding images and shared weights; `0` = device limits only. See [execution routes](#image-contract). |
-| `max_tile_size` | `u32` | `0` | Deprecated. Nonzero: fixed rectangular tiles of this output edge (16..=16384, rounded down to a multiple of 16); ignored when `max_memory_mb` is nonzero. |
+| `max_memory_mb` | `u32` | `0` | Workspace limit in MiB, excluding images and shared weights. `0` uses only device limits. See [execution routes](#execution-routes). |
+| `max_tile_size` | `u32` | `0` | Deprecated. `0` selects automatic routing. A value of 16..=16384 sets the maximum tile edge in pixels, rounded down to a multiple of 16. A nonzero `max_memory_mb` overrides this field. |
 | `kernel` | `Kernel` | `Kernel::Auto` | AUTO selects matrix or implicit GEMM as above; `ImplicitGemm` and `Direct` select those paths explicitly |
 | `quality` | `Quality` | `Quality::High` | `High`/`Balanced` use f32 matrix accumulation; `Quality::Fast` explicitly selects f16 accumulation when supported, with lower precision |
 
@@ -212,7 +213,7 @@ Kernel and quality selection are experimental and outside semver guarantees. Qua
 
 ## GPU C API
 
-Needs Native 0.2.0 or newer (C ABI 3.0.0).
+The GPU API requires Native 0.2.0 or later. Workspace limits and route queries require Native 0.3.0 (C ABI 3.1.0).
 
 The GPU C API denoises your renderer's GPU buffers. It never uploads or reads back image pixels. Your render pass signals a timeline value when the inputs are ready, the library waits for it on the GPU, and signals another value when the output is written. Applications use only the C ABI (or the header-only C++17 wrapper); no Rust or wgpu types are involved.
 
@@ -392,9 +393,9 @@ Per-submit `input_scale` (default `1`, finite and positive) multiplies HDR color
 | `shared_weight_bytes` | u64 | Immutable GPU weights; count once per Model/device |
 | `runtime_checks` | u32 | Nonzero when shader runtime checks are enabled |
 
-`oidnw_gpu_route_info` (API 3.1; `type = OIDNW_STRUCTURE_TYPE_ROUTE_INFO`, C++: `workspace.route()`) receives `route` (`OIDNW_ROUTE_WHOLE`, `STRIPS` or `TILES`) and `parts`: 1 for the whole image, otherwise the number of strips or tiles.
+Initialize `oidnw_gpu_prepared_info` to `{0}`. To query the [execution route](#execution-routes), set its `next` to a writable `oidnw_gpu_route_info` initialized to `{NULL, OIDNW_STRUCTURE_TYPE_ROUTE_INFO, 0, 0}`. In C++, call `workspace.route()`. The result contains `route` (`OIDNW_ROUTE_WHOLE`, `OIDNW_ROUTE_STRIPS` or `OIDNW_ROUTE_TILES`) and `parts` (1 for the whole image, otherwise the number of strips or tiles).
 
-Initialize the output to `{0}`. Information is immutable after prepare, so queries may overlap submit on the same workspace; each query needs separate output storage and the workspace must remain alive.
+Queries may overlap submission. Give each query separate output storage and keep the workspace alive until all queries finish.
 
 ### Metal
 
@@ -561,15 +562,25 @@ Check every `int32_t` status (`OIDNW_OK` = 0); [`examples/denoise.c`](examples/d
 | `input_scale` | float | `1.0` | Positive finite scale applied to HDR color before the transfer; zero is rejected |
 | `flags` | bitmask | `0` | `OIDNW_FILTER_RUNTIME_CHECKS` enables shader bounds checks (off by default); unknown bits return `OIDNW_ERROR_INVALID_ARGUMENT` |
 
-### Execution routes
+Use `OIDNW_BACKEND_VULKAN` for cooperative-matrix kernels on Windows and Linux. `oidnw_device_info` reports the adapter name, backend and enabled `OIDNW_FEATURE_*` bits.
 
-Chain an `oidnw_memory_desc` (API 3.1) to either filter description to limit each workspace. Without it the filter uses only the device limits.
+## Execution routes
+
+The denoiser tries these routes in order until the workspace fits both the device limits and any nonzero `max_memory_mb` limit.
+
+1. Process the whole image.
+2. For eligible FP16 cooperative-matrix and implicit GEMM kernels, process row strips in up to four columns. Strip workspaces have an additional 448 MiB ceiling.
+3. Use rectangular tiles. Preparation fails if no layout fits.
+
+Each concurrent workspace has its own limit. Budget separately for [full-sized images](#image-contract), shared weights, temporary uploads and driver overhead. A smaller limit can increase processing time. The deprecated [tile edge](#options) can still force rectangular tiles.
+
+In C, chain an `oidnw_memory_desc` to the CPU or GPU filter description before creating the filter.
 
 ```c
 oidnw_memory_desc memory;
 oidnw_memory_desc_default(&memory);
 memory.max_memory_mb = 256;
-desc.next = &memory; /* C++: auto memory = oidnw::gpu::memory_options(256); */
+desc.next = &memory;
 ```
 
 | Field | Type | Default | Meaning |
@@ -579,9 +590,7 @@ desc.next = &memory; /* C++: auto memory = oidnw::gpu::memory_options(256); */
 | `max_memory_mb` | u32 | `0` | Same as `DenoiserOptions::max_memory_mb` |
 
 - Every extension structure starts with `next` and `type`. Each type may appear once in a chain; unknown or repeated types return `OIDNW_ERROR_INVALID_ARGUMENT`.
-- The library reads the chain during filter creation only; the structures may be released afterwards.
-
-Use `OIDNW_BACKEND_VULKAN` for cooperative-matrix kernels on Windows and Linux. `oidnw_device_info` reports the adapter name, backend and enabled `OIDNW_FEATURE_*` bits. The [header](include/oidn_webgpu.h) documents every option and lifetime rule.
+- Keep the memory descriptor alive until filter creation returns. For C++, see the [wrapper example](examples/gpu-integration.md#c17-wrapper).
 
 ## Versioning
 
@@ -590,8 +599,8 @@ Use `OIDNW_BACKEND_VULKAN` for cooperative-matrix kernels on Windows and Linux. 
 - Before calling the API, dynamic loaders must check `OIDNW_API_VERSION_IS_COMPATIBLE(oidnw_api_version())`. Compatibility requires the library's major to equal the header's major and its minor to be at least the header's minor; patch is ignored. For example, a 3.0 consumer accepts a 3.1 library, while a 3.1 consumer rejects a 3.0 library. The C++ wrappers perform this check.
 - `OIDNW_API_VERSION_MAJOR`, `OIDNW_API_VERSION_MINOR` and `OIDNW_API_VERSION_PATCH` expose the header version components.
 - Minor versions may add functions, enum values, flag bits and extension structures linked through `next`. They cannot change existing structure layouts. Removals and changes to existing layouts require a major version bump.
-- ABI 3.1.0 adds the `oidnw_memory_desc` and `oidnw_gpu_route_info` extension structures and deprecates `max_tile_size` and `tile_count`; their layouts are unchanged.
-- ABI 3.0.0 replaces 1.0.0 (2.x was never released): `oidnw_filter_desc.size` is removed. Descriptors, `oidnw_gpu_limits` and `oidnw_gpu_prepared_info` start with `next`, which must be NULL. Rebuild 1.x consumers and use the [CPU filter options](#cpu-c-filter) described above.
+- ABI 3.1.0 adds `oidnw_memory_desc` and `oidnw_gpu_route_info` and preserves existing C layouts. Leave `next` NULL except for [documented extensions](#execution-routes).
+- To migrate from ABI 1.x, remove `oidnw_filter_desc.size`, use the [CPU filter defaults](#cpu-c-filter) and rebuild the application.
 
 ## Core planner
 
@@ -604,9 +613,7 @@ All APIs use the same image conventions as OIDN.
 - **Layout:** tightly packed linear RGBA32F; no textures or row strides. GPU APIs bind exactly `width * height * 16` bytes at an offset aligned to the device's storage-buffer offset alignment. The output must be a different buffer from every input (the CPU filter allows aliasing).
 - **Which images:** exactly the images the model reads (`input_count`): 1 = color, 2 = color + albedo, 3 = color + albedo + normal. Unused GPU bindings are `{NULL, 0}`.
 - **Dimensions** range from 1 to 16384 pixels per side, subject to the device's buffer limits. Input and output buffers must hold full images even with tiling.
-- **Routes:** preparation runs the whole image when its workspace fits `max_memory_mb` and the device limits. Otherwise FP16 matrix and implicit GEMM runs use row strips through up to four column windows, which repeat no work at horizontal seams; strips use at most 448 MiB or `max_memory_mb`, whichever is lower. Otherwise the denoiser uses the largest rectangular tiles that fit. Preparation fails with an error naming `max_memory_mb` when none fits. `info().route` and `parts` report the choice.
-- **Memory:** `max_memory_mb` and `workspace_bytes` exclude input and output images and shared model weights; budget for those separately when sizing concurrent runs.
-- **Deprecated tiling:** a nonzero `max_tile_size` with `max_memory_mb = 0` runs rectangular tiles of that output edge, as in Native 0.2.0.
+- See [execution routes](#execution-routes) for workspace limits and tiling.
 - **Color:** linear RGB; LDR in [0, 1], HDR nonnegative. Pass the averaged color, not a sample sum. Output keeps the color's alpha.
 - **Albedo:** linear RGB in [0, 1]. Alpha is ignored.
 - **Normal:** world- or view-space shading normals with signed components in [-1, 1]; unit length is not required. Remap normals stored in [0, 1] first ([OIDN conventions](https://www.openimagedenoise.org/documentation.html#normals)). The browser package takes the [0, 1] form instead. Alpha is ignored.
@@ -645,7 +652,7 @@ Windows GNU, Linux musl and other architectures are not provided, and Windows GN
 | `bin/oidn-webgpu-bench` | Network benchmark |
 | `manifest.json`, `SHA256SUMS` | Source commit, target, compiler versions, file hashes |
 
-Release package names contain the crate version and target triple, for example `oidn-webgpu-native-0.2.3-aarch64-apple-darwin.tar.gz`.
+Release package names contain the crate version and target triple, for example `oidn-webgpu-native-0.3.0-aarch64-apple-darwin.tar.gz`.
 
 To use a package's core from Rust, pin the Cargo `rev` to `source.commit` and set `OIDN_WEBGPU_CORE_ARCHIVE` to its core library. Cargo still compiles the Rust layer; precompiled `rlib`s are not provided.
 
@@ -701,7 +708,7 @@ Copy-Item "$package/lib/oidn_webgpu.dll" $work
 & "$work/validate_windows.exe" weights/rt_hdr_calb_cnrm_large.tza 257 259 2 3 0 0 5 21 "$work/output.f32"
 ```
 
-Arguments: weights, width, height, backend (`2` Vulkan, `3` DX12), kernel (`0` auto, `1` implicit GEMM, `2` direct, `3` subgroup matrix), runtime checks (`0`/`1`), maximum tile size (`0` = whole image), warm-ups, timed samples, output path and an optional input directory. Set `OIDNW_EXPECT_ADAPTER` to a name substring such as `RTX 4060` to fail if another GPU is selected.
+Pass weights, width, height, backend (`2` Vulkan, `3` DX12), kernel (`0` auto, `1` implicit GEMM, `2` direct, `3` subgroup matrix), runtime checks (`0`/`1`), maximum tile size (`0` = automatic), warm-ups, timed samples, output path and an optional input directory, in that order. Set `OIDNW_EXPECT_ADAPTER` to a name substring such as `RTX 4060` to fail if another GPU is selected.
 
 The packaged `examples/CMakeLists.txt` also builds `denoise`, `plan` and, on Windows, `validate_windows`, and installs them with their shared library:
 

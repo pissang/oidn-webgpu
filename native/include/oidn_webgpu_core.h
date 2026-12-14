@@ -49,7 +49,8 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
  *     then 3 subgroup-matrix options: double buffering (0 default, 1 off,
  *        2 on), accumulation (0 f32, 1 f16), sub-pixel decoders (0 on, 1 off),
  *     then 4 denoising words: hdr (0/1), transfer (0 PU, 1 log),
- *        maximum tile edge (0 = whole image), input scale (f32 bits, 0 = 1).
+ *        maximum tile edge (0 = whole image in v1, automatic in v2),
+ *        input scale (f32 bits, 0 = 1).
  *     Version 2 adds the workspace limit in MiB (0 = device limits only),
  *     maxBufferSize, maxStorageBufferBindingSize and
  *     minStorageBufferOffsetAlignment in bytes (saturate to UINT32_MAX). It

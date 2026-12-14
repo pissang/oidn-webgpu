@@ -27,7 +27,6 @@ struct image {
 struct images { image color, albedo, normal, output; };
 struct options {
   uint32_t width = 0, height = 0;
-  uint32_t max_memory_mb = 0; /* Workspace limit in MiB; 0 = device limits only. */
   uint32_t max_tile_size = 0; /* Deprecated: fixed rectangular tiles when max_memory_mb is 0. */
   uint32_t slots = 3;
   bool hdr = true;
@@ -35,6 +34,8 @@ struct options {
   bool fp32 = false, runtime_checks = true, debug = false, gpu_validation = false;
   std::string agility_sdk_path;
   uint32_t agility_sdk_version = 0;
+  /* Append fields to preserve positional aggregate initialization. */
+  uint32_t max_memory_mb = 0; /* Workspace limit in MiB. 0 = device limits only. */
 };
 struct statistics {
   uint64_t input_copy_bytes = 0, output_copy_bytes = 0;

@@ -10,7 +10,7 @@ extern "C" {
  * call using it. Models may be shared; other same-handle CPU calls are exclusive.
  * Different handles on a device serialize queue operations internally.
  * Descriptions are required and initialized with their *_default function.
- * next must be NULL; see oidn_webgpu.h for version compatibility.
+ * Leave next NULL unless the structure documents an extension.
  * prepared_get_info may overlap submit on the same workspace.
  * No background threads are created. Queue lock callbacks run on the caller. */
 typedef struct oidnw_gpu_device oidnw_gpu_device;
@@ -22,12 +22,12 @@ typedef struct oidnw_gpu_sync oidnw_gpu_sync;
 typedef void (*oidnw_gpu_queue_lock_fn)(void *user_data);
 
 typedef struct oidnw_gpu_filter_desc {
-  const void *next; /* NULL; non-NULL extensions are rejected. */
+  const void *next; /* NULL or an oidnw_memory_desc (API 3.1). */
   uint32_t hdr;
   uint32_t transfer;
   uint32_t quality; /* oidnw_quality, default HIGH; FAST is explicit opt-in. */
   uint32_t kernel; /* oidnw_kernel, default AUTO. */
-  uint32_t max_tile_size; /* Deprecated; see oidnw_filter_desc. next may chain oidnw_memory_desc. */
+  uint32_t max_tile_size; /* Deprecated. See oidnw_filter_desc. */
   uint32_t flags; /* OIDNW_FILTER_RUNTIME_CHECKS, enabled by default. */
   uint32_t binding_cache_capacity; /* 1..64, default 8 sets per workspace. */
 } oidnw_gpu_filter_desc;
@@ -92,7 +92,7 @@ typedef struct oidnw_gpu_route_info {
 } oidnw_gpu_route_info;
 
 typedef struct oidnw_gpu_prepared_info {
-  const void *next; /* NULL or a chained oidnw_gpu_route_info, which get_info fills. */
+  const void *next; /* NULL or a writable oidnw_gpu_route_info with type set. */
   uint32_t precision; /* oidnw_precision; host images remain RGBA32F. */
   uint32_t kernels; /* OIDNW_GPU_KERNEL_PATH_* bits actually used. */
   uint32_t tile_count; /* Deprecated: equals oidnw_gpu_route_info.parts. */

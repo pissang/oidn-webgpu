@@ -203,13 +203,18 @@ class RecordingQueue implements OIDNGPUQueue {
   constructor(private _device: RecordingDevice) {}
 
   submit(commandBuffers: OIDNGPUCommandBuffer[]) {
-    const commands: RecordedCommand[] = [];
+    // Replay opens a compute pass per submit, which can exhaust Metal's
+    // command buffers on fine grids. Keep adjacent dispatches together.
+    // Queue writes separate submits and explicit copies still end a pass.
+    const operations = this._device.operations;
+    const previous = operations[operations.length - 1];
+    const commands: RecordedCommand[] = previous?.kind === 0 ? previous.commands : [];
+    if (previous?.kind !== 0) operations.push({ kind: 0, commands, buffer: -1, offset: 0 });
     for (const commandBuffer of commandBuffers) {
       for (const recorded of (commandBuffer as RecordedCommandBuffer).commands) {
         commands.push(recorded);
       }
     }
-    this._device.operations.push({ kind: 0, commands, buffer: -1, offset: 0 });
   }
 
   writeBuffer(

@@ -387,7 +387,7 @@ impl Denoiser {
         }
         #[allow(deprecated)]
         let max_tile_size = options.max_tile_size;
-        if max_tile_size != 0 && !(16..=16384).contains(&max_tile_size) {
+        if options.max_memory_mb == 0 && max_tile_size != 0 && !(16..=16384).contains(&max_tile_size) {
             return Err(Error::InvalidArgument(
                 "max_tile_size must be 0 or in 16..=16384".into(),
             ));

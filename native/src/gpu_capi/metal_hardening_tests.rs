@@ -136,6 +136,13 @@ fn metal_matrix_defaults_info_scale_and_cpu_equivalence() {
             ));
             let mut options: FilterDesc = std::mem::zeroed();
             oidnw_gpu_filter_desc_default(&mut options);
+            let mut memory: OidnwMemoryDesc = std::mem::zeroed();
+            if kernel == OIDNW_KERNEL_IMPLICIT_GEMM {
+                oidnw_memory_desc_default(&mut memory);
+                memory.max_memory_mb = 64;
+                options.next = (&raw const memory).cast();
+                options.max_tile_size = 1; // Ignored even when outside the fixed-edge range.
+            }
             options.flags = if checks {
                 OIDNW_FILTER_RUNTIME_CHECKS
             } else {
@@ -233,9 +240,13 @@ fn metal_matrix_defaults_info_scale_and_cpu_equivalence() {
             let mut route: RouteInfo = std::mem::zeroed();
             route.ty = OIDNW_STRUCTURE_TYPE_ROUTE_INFO;
             let mut chained: PreparedInfo = std::mem::zeroed();
-            chained.next = (&raw const route).cast();
+            chained.next = (&raw mut route).cast();
             ok(oidnw_gpu_prepared_get_info(prepared, &mut chained, std::ptr::null_mut(), 0));
             assert_eq!(chained.next, (&raw const route).cast());
+            if memory.max_memory_mb != 0 {
+                assert_eq!((route.route, route.parts), (OIDNW_ROUTE_WHOLE, 1));
+                assert!(chained.workspace_bytes <= u64::from(memory.max_memory_mb) << 20);
+            }
             assert!((OIDNW_ROUTE_WHOLE..=OIDNW_ROUTE_TILES).contains(&route.route));
             assert_eq!((route.parts, chained.workspace_bytes), (info.tile_count, info.workspace_bytes));
             let mut cpu_desc: OidnwFilterDesc = std::mem::zeroed();
