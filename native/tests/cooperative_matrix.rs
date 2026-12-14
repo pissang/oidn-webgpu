@@ -70,7 +70,7 @@ fn large_unchecked_is_finite_and_matches_checked() {
             let config = NetworkConfig {
                 kernel: Kernel::SubgroupMatrix,
                 sub_pixel,
-                denoise: Some(DenoiseConfig { hdr: true, log_transfer: false, max_tile_size: 0, input_scale: 1.0 }),
+                denoise: Some(DenoiseConfig { hdr: true, log_transfer: false, max_tile_size: 0, input_scale: 1.0, max_memory_mb: 0 }),
                 ..NetworkConfig::new(width, height)
             };
             let checked = Network::new(&device, &adapter, &weights, &config, None).unwrap();

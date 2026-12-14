@@ -6,7 +6,7 @@ use std::{error::Error, time::Duration};
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 3 {
-        return Err("usage: host_buffers WEIGHTS.tza OUTPUT.f32 [width=256] [height=192] [max_tile_size=0]".into());
+        return Err("usage: host_buffers WEIGHTS.tza OUTPUT.f32 [width=256] [height=192] [max_memory_mb=0]".into());
     }
     let number = |index, default| -> Result<u32, Box<dyn Error>> {
         Ok(args
@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     }))?;
     let mut options = DenoiserOptions::default();
-    options.max_tile_size = number(5, 0)?;
+    options.max_memory_mb = number(5, 0)?;
     let mut denoiser = Denoiser::new(&device, &adapter, &model, options)?;
     denoiser.warm_up([width, height])?;
     let bytes = width as u64 * height as u64 * 16;

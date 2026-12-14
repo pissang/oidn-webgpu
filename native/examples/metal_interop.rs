@@ -380,7 +380,11 @@ mod metal {
         // Validation flags only; image allocations are private and never CPU mapped.
         unsafe { checks.contents().as_ptr().write_bytes(0xff, report_bytes) };
         let mut options = DenoiserOptions::default();
-        options.max_tile_size = tile;
+        // Fixed rectangular tiles exercise the multi-part schedule at small sizes.
+        #[allow(deprecated)]
+        {
+            options.max_tile_size = tile;
+        }
         let mut denoiser = Denoiser::new(&context.device, &context.adapter, &model, options)?;
         let mut prepared = denoiser.prepare([size, size], ring[0].bindings(None))?;
         let scales = [1.0, 2.0, 0.5];

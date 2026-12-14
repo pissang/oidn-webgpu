@@ -1,19 +1,24 @@
 import { BufferUsage } from '../gpuTypes.js';
 import { detectUNetModelSpec, validateUNetModel } from '../modelSpec.js';
 import {
-  NativeUNetCore,
   type NativeUNetKernelSetting,
   type NativeUNetPrecisionSetting
 } from '../nativeUNetCore.js';
 import { parseTZA } from '../tza.js';
 import { RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
+import { RecordingUNet } from './strips.js';
 import { recordDenoiseExecution } from './denoise.js';
+import type { NativeTiling } from './route.js';
+
+const MIB = 1024 * 1024;
+/** META route codes: 0 network only, 1 whole image, 2 row strips, 3 rectangular tiles. */
+const ROUTE_CODES = { whole: 1, strips: 2, tiles: 3 } as const;
 
 /**
  * Records the native U-Net for one input size as a replayable program.
  *
  * Config (little-endian u32 words):
- *   0 version (1), 1 width, 2 height,
+ *   0 version (2, also accepts 1), 1 width, 2 height,
  *   3 precision (0 auto, 1 fp32, 2 fp16),
  *   4 kernel (0 auto, 1 implicit-gemm, 2 direct, 3 subgroup-matrix),
  *   5 features (1 shader-f16, 2 subgroups, 4 chromium-experimental-subgroup-matrix,
@@ -63,7 +68,8 @@ export function recordNetwork(tza: Uint8Array, config: Uint8Array): Uint8Array {
   executor.execute(inputs, width, height);
   device.operations = [];
   const output = executor.execute(inputs, width, height) as RecordedBuffer;
-  return serializeProgram(device, inputs, output, false, width, height, model.outputChannels, executor, 0, undefined);
+  return serializeProgram(device, inputs, output, false, width, height, model.outputChannels, executor,
+    { route: 0, parts: 0 }, undefined);
 }
 
 /**
@@ -73,6 +79,12 @@ export function recordNetwork(tza: Uint8Array, config: Uint8Array): Uint8Array {
  * subgroup-matrix options by:
  *   hdr (0/1), HDR transfer (0 PU, 1 log), maximum tile edge (0 = whole image),
  *   input scale (f32 bits; 0 = 1).
+ * Version 2 adds the maximum workspace in MiB (0 = device limits only),
+ * maxBufferSize, maxStorageBufferBindingSize and
+ * minStorageBufferOffsetAlignment in bytes (limits saturated to u32). It
+ * picks the whole image, row strips or rectangular tiles to fit them. A
+ * nonzero tile edge with a zero workspace limit keeps fixed rectangular
+ * tiles, as version 1 does.
  * Inputs are color, then albedo and normal for auxiliary models, as RGBA f32
  * images; the external output is an RGBA f32 image (color alpha preserved).
  */
@@ -87,15 +99,34 @@ export function recordDenoise(tza: Uint8Array, config: Uint8Array): Uint8Array {
     height,
     hdr: words[next] === 1,
     transfer: words[next + 1] === 1 ? 'log' : 'pu',
-    maxTileSize: words[next + 2],
-    inputScale
+    inputScale,
+    tiling: denoiseTiling(words, next)
   });
-  return serializeProgram(device, recorded.inputs, recorded.output, true, width, height, 4, executor, recorded.tiles, recorded.frame);
+  return serializeProgram(device, recorded.inputs, recorded.output, true, width, height, 4, executor,
+    { route: ROUTE_CODES[recorded.route], parts: recorded.parts }, recorded.frame);
+}
+
+// Normalizes both config versions and the deprecated tile edge.
+function denoiseTiling(words: Uint32Array, next: number): NativeTiling {
+  const maxTileSize = words[next + 2];
+  if (words[0] === 1 || (maxTileSize !== 0 && words[next + 4] === 0)) return { kind: 'grid', maxTileSize };
+  if (!words[next + 5] || !words[next + 6] || !words[next + 7]) {
+    throw new Error('Native denoise config requires buffer limits and storage alignment');
+  }
+  return {
+    kind: 'auto',
+    maxMemoryBytes: words[next + 4] * MIB,
+    limits: {
+      maxBufferSize: words[next + 5],
+      maxStorageBufferBindingSize: words[next + 6],
+      minStorageBufferOffsetAlignment: words[next + 7]
+    }
+  };
 }
 
 function createNativeExecutor(tza: Uint8Array, config: Uint8Array) {
   const words = new Uint32Array(config.buffer, config.byteOffset, config.byteLength / 4);
-  if (words[0] !== 1) throw new Error(`Unsupported native config version ${words[0]}`);
+  if (words[0] !== 1 && words[0] !== 2) throw new Error(`Unsupported native config version ${words[0]}`);
   const precisions: NativeUNetPrecisionSetting[] = ['auto', 'fp32', 'fp16'];
   const kernels: NativeUNetKernelSetting[] = ['auto', 'implicit-gemm', 'direct', 'subgroup-matrix'];
   const features: string[] = [];
@@ -136,7 +167,7 @@ function createNativeExecutor(tza: Uint8Array, config: Uint8Array) {
   );
   const model = validateUNetModel(tensors, detectUNetModelSpec(tensors));
   const doubleBuffer = words[options] === 0 ? undefined : words[options] === 2;
-  const executor = new NativeUNetCore(device, model, {
+  const executor = new RecordingUNet(device, model, {
     precision: precisions[words[3]],
     kernel: kernels[words[4]],
     gemm: { unrollRows: true },
@@ -213,8 +244,8 @@ function serializeProgram(
   width: number,
   height: number,
   outputChannels: number,
-  executor: NativeUNetCore,
-  tiles: number,
+  executor: RecordingUNet,
+  execution: { route: number; parts: number },
   frame: RecordedBuffer | undefined
 ) {
   const writer = new ProgramWriter();
@@ -286,9 +317,10 @@ function serializeProgram(
   }
   // Optional extension after v2 operations. Old replayers can ignore it.
   writer.u32(0x4154454d); // META
-  writer.u32(1);
+  writer.u32(2);
   writer.u32(executor.precision === 'fp16' ? 2 : 1);
-  writer.u32(tiles);
+  writer.u32(execution.route);
+  writer.u32(execution.parts);
   let kernels = 0;
   for (const kernel of executor.usedKernels) {
     kernels |= kernel === 'direct' ? 1 : kernel === 'implicit-gemm' ? 2

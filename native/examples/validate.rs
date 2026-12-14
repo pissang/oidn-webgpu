@@ -1,7 +1,7 @@
 //! Standalone Rust application; link a CI core with OIDN_WEBGPU_CORE_ARCHIVE.
 //! --weights PATH [--output image.f32] [--width 256] [--height 256]
 //! [--backend auto|vulkan|dx12|metal] [--matrix] [--unchecked]
-//! [--tile 0] [--warmup 5] [--runs 21] [--input-dir DIR]
+//! [--max-memory-mb 0] [--tile 0 (deprecated)] [--warmup 5] [--runs 21] [--input-dir DIR]
 //! --inspect-model PATH validates the model without opening a GPU (used in CI).
 //! GPU timings exclude uploads, readback, preparation and output validation.
 use oidn_webgpu::{DenoiseBuffers, DenoiseParams, Denoiser, DenoiserOptions, Model, wgpu};
@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(concat!(
             "--weights PATH [--output image.f32] [--width 256] [--height 256] ",
             "[--backend auto|vulkan|dx12|metal] [--matrix] [--unchecked] ",
-            "[--tile 0] [--warmup 5] [--runs 21] [--input-dir DIR]"
+            "[--max-memory-mb 0] [--tile 0 (deprecated)] [--warmup 5] [--runs 21] [--input-dir DIR]"
         ));
         return Ok(());
     }
@@ -155,7 +155,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let started = Instant::now();
     let mut options = DenoiserOptions::default();
-    options.max_tile_size = option("--tile", "0")?.parse()?;
+    options.max_memory_mb = option("--max-memory-mb", "0")?.parse()?;
+    #[allow(deprecated)]
+    {
+        options.max_tile_size = option("--tile", "0")?.parse()?;
+    }
     let mut denoiser = if unchecked {
         // SAFETY: only the library's generated kernels are executed. They
         // have GPU regression coverage; all host buffer ranges are checked
@@ -220,14 +224,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let info = prepared.info();
     println!(
-        "{{\"adapter\":{:?},\"backend\":\"{:?}\",\"width\":{},\"height\":{},\"runtimeChecks\":{},\"kernels\":\"{:?}\",\"tileCount\":{},\"workspaceBytes\":{},\"sharedWeightBytes\":{},\"initializationMs\":{},\"timesMs\":{:?},\"medianMs\":{},\"finiteNonnegative\":true,\"alphaPreserved\":true,\"repeatIdentical\":true}}",
+        "{{\"adapter\":{:?},\"backend\":\"{:?}\",\"width\":{},\"height\":{},\"runtimeChecks\":{},\"kernels\":\"{:?}\",\"route\":\"{:?}\",\"parts\":{},\"workspaceBytes\":{},\"sharedWeightBytes\":{},\"initializationMs\":{},\"timesMs\":{:?},\"medianMs\":{},\"finiteNonnegative\":true,\"alphaPreserved\":true,\"repeatIdentical\":true}}",
         adapter.get_info().name,
         adapter.get_info().backend,
         width,
         height,
         !unchecked,
         info.kernels,
-        info.tile_count,
+        info.route,
+        info.parts,
         info.workspace_bytes,
         info.shared_weight_bytes,
         initialization_ms,

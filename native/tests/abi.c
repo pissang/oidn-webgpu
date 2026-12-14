@@ -25,13 +25,18 @@ _Static_assert(offsetof(oidnw_filter_desc, hdr) == 8, "CPU descriptor extension 
 _Static_assert(offsetof(oidnw_gpu_filter_desc, kernel) == 20, "GPU kernel offset");
 _Static_assert(offsetof(oidnw_gpu_submit_desc, images) == 16, "submit images offset");
 _Static_assert(offsetof(oidnw_gpu_prepared_info, workspace_bytes) == 24, "workspace bytes offset");
+_Static_assert(sizeof(oidnw_memory_desc) == 16, "memory extension ABI 3.1.0");
+_Static_assert(offsetof(oidnw_memory_desc, max_memory_mb) == 12, "memory extension limit offset");
+_Static_assert(sizeof(oidnw_gpu_route_info) == 24, "route extension ABI 3.1.0");
+_Static_assert(offsetof(oidnw_gpu_route_info, parts) == 16, "route extension parts offset");
 
 int main(void) {
   if (!OIDNW_API_VERSION_IS_COMPATIBLE(oidnw_api_version())) return 1;
-  if (OIDNW_API_VERSION != 0x00030000u || OIDNW_API_VERSION_MAJOR != 3 ||
-      OIDNW_API_VERSION_MINOR != 0 || OIDNW_API_VERSION_PATCH != 0) return 1;
-  if (!OIDNW_API_VERSION_IS_COMPATIBLE(0x00030100u) ||
-      !OIDNW_API_VERSION_IS_COMPATIBLE(0x000300ffu) ||
+  if (OIDNW_API_VERSION != 0x00030100u || OIDNW_API_VERSION_MAJOR != 3 ||
+      OIDNW_API_VERSION_MINOR != 1 || OIDNW_API_VERSION_PATCH != 0) return 1;
+  if (!OIDNW_API_VERSION_IS_COMPATIBLE(0x000301ffu) ||
+      !OIDNW_API_VERSION_IS_COMPATIBLE(0x00030200u) ||
+      OIDNW_API_VERSION_IS_COMPATIBLE(0x000300ffu) ||
       OIDNW_API_VERSION_IS_COMPATIBLE(0x000200ffu) ||
       OIDNW_API_VERSION_IS_COMPATIBLE(0x00040000u)) return 1;
   const struct { uint32_t library, header; int compatible; } versions[] = {
@@ -138,6 +143,30 @@ int main(void) {
     if (oidnw_filter_create(NULL, "x", 1, &desc, &cpu_handle, error, sizeof error) != OIDNW_ERROR_INVALID_ARGUMENT || !strstr(error, "desc.flags")) return 1;
   }
   desc.flags = 0;
+  oidnw_memory_desc memory;
+  memset(&memory, 0xff, sizeof memory);
+  oidnw_memory_desc_default(&memory);
+  if (memory.next || memory.type != OIDNW_STRUCTURE_TYPE_MEMORY_DESC || memory.max_memory_mb) return 1;
+  oidnw_memory_desc repeated = memory;
+  repeated.next = &memory;
+  oidnw_memory_desc wrong_type = memory;
+  wrong_type.type = OIDNW_STRUCTURE_TYPE_ROUTE_INFO;
+  const void *rejected_chains[] = {&repeated, &wrong_type};
+  for (size_t i = 0; i < 2; ++i) {
+    desc.next = gpu_filter.next = rejected_chains[i];
+    if (oidnw_filter_create(NULL, "x", 1, &desc, &cpu_handle, error, sizeof error) != OIDNW_ERROR_INVALID_ARGUMENT || !strstr(error, "extension")) return 1;
+    if (oidnw_gpu_filter_create(NULL, NULL, &gpu_filter, &gpu_handle, error, sizeof error) != OIDNW_ERROR_INVALID_ARGUMENT || !strstr(error, "extension")) return 1;
+  }
+  /* A valid chain reaches the next check: the missing device or model. */
+  desc.next = gpu_filter.next = &memory;
+  if (oidnw_filter_create(NULL, "x", 1, &desc, &cpu_handle, error, sizeof error) != OIDNW_ERROR_INVALID_ARGUMENT || strstr(error, "extension")) return 1;
+  if (oidnw_gpu_filter_create(NULL, NULL, &gpu_filter, &gpu_handle, error, sizeof error) != OIDNW_ERROR_INVALID_ARGUMENT || strstr(error, "extension")) return 1;
+  desc.next = gpu_filter.next = NULL;
+  oidnw_gpu_route_info route = {NULL, OIDNW_STRUCTURE_TYPE_ROUTE_INFO, 0, 0};
+  oidnw_gpu_prepared_info routed = {&route};
+  routed.tile_count = 99;
+  if (oidnw_gpu_prepared_get_info(NULL, &routed, NULL, 0) != OIDNW_ERROR_INVALID_ARGUMENT ||
+      routed.next != &route || routed.tile_count) return 1;
   desc.input_scale = 0;
   if (oidnw_filter_create(NULL, "x", 1, &desc, &cpu_handle, error, sizeof error) != OIDNW_ERROR_INVALID_ARGUMENT || !strstr(error, "positive")) return 1;
   oidnw_gpu_prepared_info info = {0};

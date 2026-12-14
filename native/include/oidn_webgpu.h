@@ -101,16 +101,35 @@ typedef struct oidnw_filter_desc {
   uint32_t quality;
   /* oidnw_kernel (default auto). */
   uint32_t kernel;
-  /* Maximum output tile edge in pixels, rounded down to a multiple of 16;
-   * 0 (default) denoises the whole image as one tile. Tiles overlap by
-   * half the model's receptive field and each writes only its own output
-   * rectangle, like the browser runtime. */
+  /* Deprecated since 3.1: chain an oidnw_memory_desc instead. A nonzero
+   * value (16..16384, rounded down to a multiple of 16) runs fixed
+   * rectangular tiles of that output edge; ignored when the memory
+   * extension sets a nonzero max_memory_mb. 0 (default) = automatic. */
   uint32_t max_tile_size;
   /* Positive finite scale applied to HDR color before the transfer (default 1). */
   float input_scale;
   /* Defined OIDNW_FILTER_* bits only (default 0); unknown bits are rejected. */
   uint32_t flags;
 } oidnw_filter_desc;
+
+/* Extension structures linked through `next` start with `next` and `type`.
+ * Each type may appear once in a chain; unknown types are rejected. */
+typedef enum oidnw_structure_type {
+  OIDNW_STRUCTURE_TYPE_MEMORY_DESC = 1,
+  OIDNW_STRUCTURE_TYPE_ROUTE_INFO = 2
+} oidnw_structure_type;
+
+/* API 3.1. Chain to oidnw_filter_desc or oidnw_gpu_filter_desc. Without it
+ * the filter uses only the device limits. Preparation runs the whole image
+ * when it fits, then row strips (at most 448 MiB), then the largest
+ * rectangular tiles that fit. */
+typedef struct oidnw_memory_desc {
+  const void *next;
+  uint32_t type; /* OIDNW_STRUCTURE_TYPE_MEMORY_DESC */
+  /* Workspace limit in MiB (2^20 bytes), excluding the images and shared
+   * weights; 0 (default) = device limits only. */
+  uint32_t max_memory_mb;
+} oidnw_memory_desc;
 
 typedef struct oidnw_device oidnw_device;
 typedef struct oidnw_filter oidnw_filter;
@@ -122,7 +141,7 @@ typedef struct oidnw_filter oidnw_filter;
  * structures linked through next, but must preserve existing structure layouts.
  * Removals and changes to existing layouts require a major version bump. */
 #define OIDNW_API_VERSION_MAJOR 3u
-#define OIDNW_API_VERSION_MINOR 0u
+#define OIDNW_API_VERSION_MINOR 1u
 #define OIDNW_API_VERSION_PATCH 0u
 #define OIDNW_API_VERSION ((OIDNW_API_VERSION_MAJOR << 16) | (OIDNW_API_VERSION_MINOR << 8) | OIDNW_API_VERSION_PATCH)
 static inline int oidnw_api_version_is_compatible(uint32_t library_version, uint32_t header_version) {
@@ -134,6 +153,8 @@ static inline int oidnw_api_version_is_compatible(uint32_t library_version, uint
 uint32_t oidnw_api_version(void);
 
 void oidnw_filter_desc_default(oidnw_filter_desc *desc);
+/* API 3.1. Sets type and max_memory_mb = 0. */
+void oidnw_memory_desc_default(oidnw_memory_desc *desc);
 
 /* Creates a GPU device (oidnw_backend). Blocks while the adapter is opened. */
 int32_t oidnw_device_create(uint32_t backend, oidnw_device **device,

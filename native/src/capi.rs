@@ -52,6 +52,61 @@ pub struct OidnwFilterDesc {
     pub flags: u32,
 }
 
+pub const OIDNW_STRUCTURE_TYPE_MEMORY_DESC: u32 = 1;
+pub const OIDNW_STRUCTURE_TYPE_ROUTE_INFO: u32 = 2;
+
+/// Header shared by every extension structure linked through `next`.
+#[repr(C)]
+struct OidnwExtension {
+    next: *const std::ffi::c_void,
+    ty: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OidnwMemoryDesc {
+    pub next: *const std::ffi::c_void,
+    pub ty: u32,
+    pub max_memory_mb: u32,
+}
+
+/// Visits an extension chain. Each structure type may appear once and must
+/// be one of `allowed`; anything else is rejected before it is used.
+pub(crate) unsafe fn extension_chain(
+    mut next: *const std::ffi::c_void,
+    allowed: &[u32],
+    mut visit: impl FnMut(u32, *const std::ffi::c_void),
+) -> Outcome<()> {
+    let mut seen = Vec::new();
+    while !next.is_null() {
+        if !next.cast::<OidnwExtension>().is_aligned() {
+            return Err(invalid("extension structure is unaligned"));
+        }
+        let header = unsafe { &*next.cast::<OidnwExtension>() };
+        if !allowed.contains(&header.ty) {
+            return Err(invalid(format!("unknown extension structure type {}", header.ty)));
+        }
+        if seen.contains(&header.ty) {
+            return Err(invalid(format!("repeated extension structure type {}", header.ty)));
+        }
+        seen.push(header.ty);
+        visit(header.ty, next);
+        next = header.next;
+    }
+    Ok(())
+}
+
+/// `max_memory_mb` of a filter description chain; 0 without the extension.
+pub(crate) unsafe fn chained_max_memory_mb(next: *const std::ffi::c_void) -> Outcome<u32> {
+    let mut max_memory_mb = 0;
+    unsafe {
+        extension_chain(next, &[OIDNW_STRUCTURE_TYPE_MEMORY_DESC], |_, extension| {
+            max_memory_mb = (*extension.cast::<OidnwMemoryDesc>()).max_memory_mb;
+        })?;
+    }
+    Ok(max_memory_mb)
+}
+
 struct Gpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -83,7 +138,9 @@ struct ExecutionState {
 pub struct OidnwFilter {
     gpu: Arc<Gpu>,
     weights: Vec<u8>,
+    /// Copy of the caller's description with `next` cleared after parsing.
     desc: OidnwFilterDesc,
+    max_memory_mb: u32,
     sources: usize,
     execution: Mutex<ExecutionState>,
 }
@@ -136,7 +193,21 @@ pub(crate) unsafe fn guard(error: *mut c_char, capacity: usize, body: impl FnOnc
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oidnw_api_version() -> u32 {
-    3 << 16
+    3 << 16 | 1 << 8
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oidnw_memory_desc_default(desc: *mut OidnwMemoryDesc) {
+    if desc.is_null() {
+        return;
+    }
+    unsafe {
+        *desc = OidnwMemoryDesc {
+            next: std::ptr::null(),
+            ty: OIDNW_STRUCTURE_TYPE_MEMORY_DESC,
+            max_memory_mb: 0,
+        };
+    }
 }
 
 fn wanted_features() -> wgpu::Features {
@@ -266,16 +337,19 @@ fn validate_filter_desc(desc: &OidnwFilterDesc) -> Outcome<()> {
     if desc.transfer > OIDNW_TRANSFER_LOG {
         return Err(invalid(format!("unknown transfer {}", desc.transfer)));
     }
-    if !desc.next.is_null() {
-        return Err(invalid("unknown filter extension"));
-    }
     if !(desc.input_scale.is_finite() && desc.input_scale > 0.0) {
         return Err(invalid("input_scale must be positive and finite"));
     }
     Ok(())
 }
 
-fn network_config(gpu: &Gpu, desc: &OidnwFilterDesc, width: u32, height: u32) -> Outcome<NetworkConfig> {
+fn network_config(
+    gpu: &Gpu,
+    desc: &OidnwFilterDesc,
+    max_memory_mb: u32,
+    width: u32,
+    height: u32,
+) -> Outcome<NetworkConfig> {
     let kernel = match desc.kernel {
         OIDNW_KERNEL_AUTO
             if gpu
@@ -302,6 +376,7 @@ fn network_config(gpu: &Gpu, desc: &OidnwFilterDesc, width: u32, height: u32) ->
             log_transfer: desc.transfer == OIDNW_TRANSFER_LOG,
             max_tile_size: desc.max_tile_size,
             input_scale: desc.input_scale,
+            max_memory_mb,
         }),
         ..NetworkConfig::new(width, height)
     })
@@ -328,10 +403,12 @@ pub unsafe extern "C" fn oidnw_filter_create(
                 filter_desc = *desc;
             }
             validate_filter_desc(&filter_desc)?;
+            let max_memory_mb = chained_max_memory_mb(filter_desc.next)?;
+            filter_desc.next = std::ptr::null();
             let device = device.as_ref().ok_or_else(|| invalid("device is NULL"))?;
             let weights = std::slice::from_raw_parts(weights, weights_size).to_vec();
             // Validate options and model without compiling shaders or allocating GPU buffers.
-            let config = network_config(&device.gpu, &filter_desc, 16, 16)?;
+            let config = network_config(&device.gpu, &filter_desc, max_memory_mb, 16, 16)?;
             let _ = config;
             let sources = crate::Model::from_tza(&weights)
                 .map_err(|error| Failure(OIDNW_ERROR_MODEL, error.to_string()))?
@@ -340,6 +417,7 @@ pub unsafe extern "C" fn oidnw_filter_create(
                 gpu: device.gpu.clone(),
                 weights,
                 desc: filter_desc,
+                max_memory_mb,
                 sources,
                 execution: Mutex::new(ExecutionState::default()),
             }));
@@ -374,7 +452,7 @@ fn create_execution(filter: &OidnwFilter, state: &mut ExecutionState, width: u32
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let config = network_config(gpu, &filter.desc, width, height)?;
+    let config = network_config(gpu, &filter.desc, filter.max_memory_mb, width, height)?;
     let unchecked = filter.desc.flags & OIDNW_FILTER_RUNTIME_CHECKS == 0;
     let started = std::time::Instant::now();
     let program = crate::plan(&gpu.device, &gpu.adapter, &filter.weights, &config)
@@ -566,9 +644,18 @@ mod tests {
                 desc.input_scale = scale;
                 assert_eq!(validate_filter_desc(&desc).unwrap_err().0, OIDNW_ERROR_INVALID_ARGUMENT);
             }
-            desc.input_scale = 1.0;
-            desc.next = std::ptr::dangling();
-            assert_eq!(validate_filter_desc(&desc).unwrap_err().0, OIDNW_ERROR_INVALID_ARGUMENT);
+            let mut memory: OidnwMemoryDesc = std::mem::zeroed();
+            oidnw_memory_desc_default(&mut memory);
+            assert_eq!((memory.ty, memory.max_memory_mb), (OIDNW_STRUCTURE_TYPE_MEMORY_DESC, 0));
+            memory.max_memory_mb = 256;
+            assert_eq!(chained_max_memory_mb(std::ptr::null()).unwrap(), 0);
+            assert_eq!(chained_max_memory_mb((&raw const memory).cast()).unwrap(), 256);
+            let mut repeated = memory;
+            repeated.next = (&raw const memory).cast();
+            assert_eq!(chained_max_memory_mb((&raw const repeated).cast()).unwrap_err().0, OIDNW_ERROR_INVALID_ARGUMENT);
+            let mut unknown = memory;
+            unknown.ty = OIDNW_STRUCTURE_TYPE_ROUTE_INFO;
+            assert_eq!(chained_max_memory_mb((&raw const unknown).cast()).unwrap_err().0, OIDNW_ERROR_INVALID_ARGUMENT);
         }
     }
 
@@ -578,7 +665,7 @@ mod tests {
         unsafe {
             let mut error = [0i8; 1024];
             let mut device = std::ptr::null_mut();
-            assert_eq!(oidnw_api_version(), 0x00030000);
+            assert_eq!(oidnw_api_version(), 0x00030100);
             assert_eq!(
                 oidnw_device_create(OIDNW_BACKEND_AUTO, &mut device, error.as_mut_ptr(), error.len()),
                 OIDNW_OK

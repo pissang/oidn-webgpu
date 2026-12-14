@@ -18,6 +18,9 @@ import {
 import type { UNetModelGraph, ValidatedUNetModel } from './modelSpec.js';
 import { OIDNResourceTracker, type OIDNResourceSnapshot } from './resourceTracker.js';
 import { KernelSelection, resolveNativeUNetPrecision } from './kernelSelection.js';
+import { layeredNetwork } from './layeredNetwork.js';
+import type { LayeredPlan } from './layeredPlan.js';
+import { tileFootprint, type TileKernels } from './tileFootprint.js';
 import { planActivationSlots } from './activationPlan.js';
 import { blocksForChannels, roundUp, WORKGROUP_SIZE } from './kernels/common.js';
 import { createInputPackShader } from './kernels/inputPack.js';
@@ -263,7 +266,7 @@ export class NativeUNetCore {
     }
   }
 
-  private _pipeline(key: string, code: string) {
+  protected _pipeline(key: string, code: string) {
     let pipeline = this._pipelineCache.get(key);
     if (!pipeline) {
       pipeline = this._device.createComputePipeline({
@@ -282,12 +285,7 @@ export class NativeUNetCore {
     return pipeline;
   }
 
-
-
-  /**
-   * The kernel of a node. A layout selects arena bindings or row-strip
-   * addressing; kernels without row support throw for a row layout.
-   */
+  /** A layout selects arena bindings or row-strip addressing. */
   protected _nodePipelineSpec(
     node: ExecutableModelNode,
     isFinal: boolean,
@@ -301,9 +299,25 @@ export class NativeUNetCore {
     return this._kernels.convPoolOptions();
   }
 
-  private _nodePipeline(node: ExecutableModelNode, isFinal: boolean) {
-    const { key, code } = this._nodePipelineSpec(node, isFinal);
-    return this._pipeline(key, code);
+  protected _layeredNetwork(plan: LayeredPlan) {
+    const output = plan.image.spec.output;
+    return layeredNetwork(plan, (node, shape) => {
+      const fragments = this.subgroupMatrix ? this._kernels.fragmentsFor(shape) : 0;
+      const spec = this._nodePipelineSpec(node, node.id === output, fragments);
+      const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
+        ? node.conv.id : node.id;
+      const packed = this._packedConvs.get(convId);
+      return {
+        spec, fragments, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, fragments),
+        weights: packed?.weights, bias: packed?.bias
+      };
+    }, (node, layout, fragments) => this._nodePipelineSpec(node, node.id === output, fragments, layout));
+  }
+
+  protected _tileFootprint(width: number, height: number, kernels: TileKernels) {
+    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
+    return tileFootprint(plan, this._planActivationSlots(plan), kernels, (node, shape, kernel, quad) =>
+      this._nodeDispatchGroups(node, shape, kernel, quad, kernel === 'subgroup-matrix' ? this._kernels.fragmentsFor(shape) : 0));
   }
 
   protected _planActivationSlots(plan: ModelExecutionPlan) {

@@ -43,7 +43,7 @@ The browser and native runtimes share one TypeScript core. The native build comp
 
 | Compiled into the native core (shared) | Browser-only |
 | --- | --- |
-| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layeredPlan.ts`, `src/layeredExecution.ts`, `src/layeredPacing.ts`, `src/layeredShaders.ts`, `src/deprecation.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
+| `src/tza.ts`, `src/modelSpec.ts`, `src/graphOptimizer.ts`, `src/nativeUNetCore.ts`, `src/kernelSelection.ts`, `src/activationPlan.ts`, `src/kernels/*`, `src/finalRgbShader.ts`, `src/gpuTypes.ts`, `src/hdrTransfer.ts`, `src/sanitize.ts`, `src/tileScheduler.ts`, `src/tileFootprint.ts`, `src/layeredPlan.ts`, `src/layeredWindows.ts`, `src/layeredNetwork.ts`, `src/layeredShaders.ts`, `src/resourceTracker.ts`, `src/native/*` | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseSession.ts`, `src/denoiseRun.ts`, `src/defaultGPUTilePlanner.ts`, `src/layeredExecution.ts`, `src/layeredPacing.ts`, `src/deprecation.ts`, `src/tileProcessor.ts`, `src/nativeUNet.ts`, `src/process.ts`, `src/backend.ts`, `src/webnnUNet.ts`, `src/WGPUComputePass.ts`, `src/WGPUFullQuadPass.ts`, `src/hdr.ts` |
 
 Consequences:
 
@@ -71,6 +71,9 @@ Consequences:
 | `src/kernelSelection.ts` | Precision and kernel resolution, kernel per node, pipeline specs and dispatch sizes |
 | `src/kernels/` | WGSL generators per kernel family (`conv`, `gemm`, `decoder`, `quad`, `subgroupMatrix`, `inputPack`), row-strip layouts and weight packing |
 | `src/modelSpec.ts` | `OIDN_UNET_SMALL_SPEC`, `OIDN_UNET_LARGE_SPEC`, detection and validation |
+| `src/native/route.ts` | Native route selection: whole image, row strips or the largest rectangular tiles within `max_memory_mb` and the device limits |
+| `src/native/strips.ts` | Multi-column FP16 strip planning and recording within a workspace budget |
+| `src/tileFootprint.ts` | Exact rectangular-tile workspace bytes and dispatch limits per input shape |
 | `src/native/program.ts` | Native core entry; config and program wire formats |
 | `native/src/denoiser.rs` | `Model`, `Denoiser`, `PreparedDenoise`, `Error` |
 | `native/src/capi.rs` | `oidnw_*` C functions; must match `native/include/oidn_webgpu.h` |
@@ -175,7 +178,7 @@ Browser scripts drive headless Chrome through `playwright-core`. All of them hon
 | `benchmarks/oidn-sdk/oidn_bench.c` | Official OIDN GPU timing for comparison; usage in the file header. |
 | `oidn-webgpu-bench --weights W --width N --height N` | Native network timing and output dumps (`cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-bench -- ...`). |
 | `node benchmarks/mac-performance.mjs --oidn-library /path/to/libOpenImageDenoise.dylib` | Pinned 0.5.0/current Chrome, Chrome subgroup matrix, `oidn-webgpu (native wgpu)` and official OIDN Metal; Small/Base/Large at 720p, 1080p and 2560x1440. Builds both revisions and native benchmark automatically. |
-| `cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-denoise-bench -- --weights W --width N --height N` | Native full-image GPU-buffer latency, including preprocessing and output conversion. Runtime checks off by default; `--runtime-checks` enables them. `--output PATH` saves packed RGBA32F output after timing. |
+| `cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-denoise-bench -- --weights W --width N --height N` | Native GPU-buffer latency including preprocessing and output conversion. Use `--max-memory-mb 256` to limit the workspace to 256 MiB; the output reports the chosen `route` and `parts`. The default uses only the device limits (`--tile` is the deprecated fixed tile edge). Runtime checks are off by default. `--runtime-checks` enables them. `--output PATH` saves packed RGBA32F output after timing. |
 | `node scripts/*GpuCheck.mjs` | Correctness checks in Chrome: kernels against CPU references, input/output sanitizing (`sanitizeGpuCheck.mjs`), and byte-for-byte comparisons of tiled and whole-image output (`tileGpuCheck.mjs`). |
 
 Each script's header comment lists its options.
@@ -214,7 +217,7 @@ MTL_DEBUG_LAYER=1 native/target/release/examples/metal_interop --frames 1000 --c
 | `--frames` | integer | `1000` | 1..=100000 executions; validation flags must fit in 256 MiB |
 | `--size` | integer | `16` | Square image edge, 1..=1024 pixels |
 | `--weights` | path | Small HDR color/albedo/normal model | TZA model with three inputs |
-| `--tile` | integer | `0` | Maximum output tile edge; follows `DenoiserOptions` |
+| `--tile` | integer | `0` | Fixed rectangular tile edge; follows the deprecated `max_tile_size` |
 | `--shared-queue` | flag | off | Share the native producer queue; CPU queue access remains serialized by the single submitting thread |
 | `--fp32` | flag | off | Disable FP16 on the imported device |
 | `--c-api` | flag | off | Exercise exported GPU C functions against the serialized Rust oracle, with 8 pending submissions, 3 cached binding sets, queue-lock callbacks and in-flight C handle release |

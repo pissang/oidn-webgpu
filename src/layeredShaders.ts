@@ -33,6 +33,8 @@ export function rowGroups(tile: RowTile, base: Dispatch, job: LayeredJob, shape:
       const pairs = Math.ceil(end / 2) - Math.floor(start / 2);
       return [Math.ceil(Math.ceil(shape.width / 2) * pairs / tile.width), base[1], base[2]];
     }
+    case 'matrix': return [base[0], Math.ceil((height + start % 2) / tile.height), base[2]];
+    case 'matrix-pool': return [base[0], Math.ceil(height * 2 / tile.height), base[2]];
     case 'quad-decoder':
     case 'quad': return [base[0], Math.ceil((height + start % 2) / tile.height), 1];
     case 'quad-pool': return [base[0], Math.ceil(height * 2 / tile.height), 1];

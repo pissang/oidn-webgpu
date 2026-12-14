@@ -108,6 +108,25 @@ pub struct DeviceLimits {
     pub max_pending_submissions: u32,
 }
 
+pub const OIDNW_ROUTE_WHOLE: u32 = 1;
+pub const OIDNW_ROUTE_STRIPS: u32 = 2;
+pub const OIDNW_ROUTE_TILES: u32 = 3;
+
+// The ABI keeps the deprecated field; it still selects fixed rectangular tiles.
+#[allow(deprecated)]
+fn set_max_tile_size(options: &mut DenoiserOptions, edge: u32) {
+    options.max_tile_size = edge;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RouteInfo {
+    pub next: *const c_void,
+    pub ty: u32,
+    pub route: u32,
+    pub parts: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PreparedInfo {
@@ -1009,7 +1028,8 @@ pub unsafe extern "C" fn oidnw_gpu_filter_create(
     unsafe {
         guard(error, capacity, || {
             output(result)?;
-            let desc = descriptor(desc)?;
+            let desc = *required(desc, "description")?;
+            let max_memory_mb = chained_max_memory_mb(desc.next)?;
             let device = required(device, "device")?;
             let _call = exclusive(&device.gate, "device handle is busy")?;
             let model = required(model, "model")?;
@@ -1032,7 +1052,8 @@ pub unsafe extern "C" fn oidnw_gpu_filter_create(
                 } else {
                     Transfer::Log
                 };
-                options.max_tile_size = desc.max_tile_size;
+                options.max_memory_mb = max_memory_mb;
+                set_max_tile_size(&mut options, desc.max_tile_size);
                 options.kernel = filter_kernel(runtime.context.device.features(), desc.kernel)?;
                 options.quality = match desc.quality {
                     OIDNW_QUALITY_FAST => crate::Quality::Fast,
@@ -1159,14 +1180,24 @@ pub unsafe extern "C" fn oidnw_gpu_prepared_get_info(
     unsafe {
         guard(error, capacity, || {
             check_pointer(info, "prepared info")?;
-            if !(*info).next.is_null() {
-                return Err(invalid("unknown prepared info extension"));
-            }
-            info.write(std::mem::zeroed());
+            let next = (*info).next;
+            let mut route_info = None;
+            extension_chain(next, &[OIDNW_STRUCTURE_TYPE_ROUTE_INFO], |_, extension| {
+                route_info = Some(extension.cast_mut().cast::<RouteInfo>());
+            })?;
+            info.write(PreparedInfo { next, ..std::mem::zeroed() });
             let prepared = required(prepared, "prepared")?;
             let source = &prepared.inner.info;
+            if let Some(route_info) = route_info {
+                (*route_info).route = match source.route {
+                    crate::Route::Whole => OIDNW_ROUTE_WHOLE,
+                    crate::Route::Strips => OIDNW_ROUTE_STRIPS,
+                    _ => OIDNW_ROUTE_TILES,
+                };
+                (*route_info).parts = source.parts;
+            }
             info.write(PreparedInfo {
-                next: std::ptr::null(),
+                next,
                 precision: source.precision as u32,
                 kernels: source.kernels.iter().fold(0, |bits, path| bits | match path {
                     crate::KernelPath::Direct => 1,
@@ -1175,7 +1206,7 @@ pub unsafe extern "C" fn oidnw_gpu_prepared_get_info(
                     crate::KernelPath::Spatial => 8,
                     crate::KernelPath::Subgroup => 16,
                 }),
-                tile_count: source.tile_count,
+                tile_count: source.parts,
                 workspace_bytes: source.workspace_bytes,
                 shared_weight_bytes: source.shared_weight_bytes,
                 runtime_checks: u32::from(source.runtime_checks),

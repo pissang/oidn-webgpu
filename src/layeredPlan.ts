@@ -3,6 +3,8 @@ import type { ColumnWindow } from './tileScheduler.js';
 
 export const LAYERED_BANDS = [256, 128, 64, 32, 16, 8, 4, 1] as const;
 export const LAYERED_BUDGET = 448 * 1024 * 1024;
+/** Largest per-dispatch uniform, in bytes (eight row words and eight layer words). */
+export const LAYERED_UNIFORM_BYTES = 64;
 export const LAYERED_PARAM_ALLOWANCE = 256 * 1024;
 /** Most vertical slices a strip layout splits an image into to fit the budget. */
 export const LAYERED_MAX_COLUMNS = 4;
@@ -150,9 +152,10 @@ function layerPhases(plan: ModelExecutionPlan) {
   // Each stage carries only its boundary activations. Reject a graph with a
   // skip across a cut whose lifetime this workspace layout cannot represent.
   const terminal = phases.map((phase) => phase.at(-1)!.node.id);
-  const external = [[], [terminal[0]], [terminal[1]], [terminal[0], terminal[2]], [terminal[3]]];
+  const external: string[][] = [[], [terminal[0]], [terminal[1]], [terminal[0], terminal[2]], [terminal[3]]];
   for (const [index, phase] of phases.entries()) {
-    const available = new Set([...external[index], ...(index === 0 || index === 4 ? [plan.spec.input] : [])]);
+    const available = new Set(external[index]);
+    if (index === 0 || index === 4) available.add(plan.spec.input);
     for (const { node } of phase) {
       if (!layerInputs(node).every((id) => available.has(id))) return undefined;
       available.add(node.id);
@@ -195,7 +198,7 @@ function place(surfaces: Map<string, Surface>, usages: Map<string, { first: numb
     local.set(id, { offset, size });
   }
   for (const [id, span] of local) surfaces.set(id, span);
-  return Math.max(0, ...[...local.values()].map(({ offset, size }) => offset + size));
+  return [...local.values()].reduce((top, { offset, size }) => Math.max(top, offset + size), 0);
 }
 
 /**
@@ -340,7 +343,7 @@ export function planLayeredImage(
   }
   for (const id of group[4].keys()) surfaces.get(id)!.offset += d;
   const outputBytes = Math.max(80, width * height * 16);
-  const largestBinding = Math.max(outputBytes, ...[...surfaces.values()].map(({ size }) => size));
+  const largestBinding = [...surfaces.values()].reduce((max, { size }) => Math.max(max, size), outputBytes);
   return {
     image, columns, overlap, surfaces, arenaBytes, outputBytes, largestBinding, band,
     jobs: columns.flatMap((_, column) => jobs.map((job) => ({ ...job, column }))),

@@ -158,9 +158,15 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
     if adapter.features().contains(wgpu::Features::SHADER_F16) {
         feature_sets.push(required | wgpu::Features::SHADER_F16);
     }
+    let matrix = Denoiser::experimental_features(&adapter);
+    if !matrix.is_empty() {
+        feature_sets.push(required | Denoiser::recommended_features(&adapter) | matrix);
+    }
     for features in feature_sets {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: features,
+            // SAFETY: the test opts into the adapter's cooperative-matrix contract.
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
             required_limits: Denoiser::required_limits(),
             ..Default::default()
         }))
@@ -169,6 +175,7 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
             ("rt_hdr_alb_nrm_small", [256_u32, 71], [128_u32, 64]),
             ("rt_hdr_alb_nrm_small", [71, 256], [128, 64]),
             ("rt_hdr_alb_nrm", [317, 283], [128, 64]),
+            ("rt_hdr_alb_nrm", [959, 541], [432, 320]),
             ("rt_hdr_calb_cnrm_large", [960, 540], [320, 288]),
         ] {
             let path = format!("{}/../weights/{weights}.tza", env!("CARGO_MANIFEST_DIR"));
@@ -202,7 +209,11 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                     wgpu::BufferUsages::COPY_SRC,
                 );
                 let mut options = DenoiserOptions::default();
-                options.max_tile_size = max_tile_size;
+                // Fixed rectangular tiles stay available through the deprecated edge.
+                #[allow(deprecated)]
+                {
+                    options.max_tile_size = max_tile_size;
+                }
                 let mut denoiser = Denoiser::new(&device, &adapter, &model, options).unwrap();
                 let mut prepared = denoiser
                     .prepare(
@@ -217,7 +228,7 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                     .unwrap();
                 assert_eq!(prepared.size(), size);
                 assert_eq!(
-                    prepared.info().tile_count,
+                    prepared.info().parts,
                     if max_tile_size == 0 { 1 } else {
                         w.div_ceil(max_tile_size) * h.div_ceil(max_tile_size)
                     }

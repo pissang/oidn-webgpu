@@ -6,7 +6,7 @@ import type {
   NativeUNetPrecision
 } from '../nativeUNetCore.js';
 import type { Conv2DNodeSpec } from '../modelSpec.js';
-import { inputAccess, type KernelLayout } from './layout.js';
+import { inputAccess, inputRow, outputRow, rowParams, type KernelLayout } from './layout.js';
 import {
   activationExpression,
   storageVecType,
@@ -243,6 +243,20 @@ function subgroupMatrixTapLoop(config: NativeSubgroupMatrixConfig, body: string)
     : `for (var tap = 0u; tap < 9u; tap++) { ${body} }`;
 }
 
+// Keep decoder phases aligned to even image rows. In a partial workgroup
+// the halo loaders must also stay inside the resident input window.
+function matrixRows(layout: KernelLayout | undefined, pool = false) {
+  if (!layout?.rows) return { origin: '', valid: 'outputY < params.outputHeight', halo: '', upHalo: '' };
+  const end = pool ? 'params.endRow * 2u' : 'params.endRow';
+  const first = pool ? 'params.firstRow * 2u' : 'params.firstRow';
+  return {
+    origin: pool ? 'params.firstRow * 2u + ' : '(params.firstRow & ~1u) + ',
+    valid: 'outputY >= params.firstRow && outputY < params.endRow',
+    halo: `inputY >= i32(${first}) - 1 && inputY <= i32(${end}) && `,
+    upHalo: 'inputY >= (i32(params.firstRow) - 1) / 2 && inputY <= i32(params.endRow / 2u) && '
+  };
+}
+
 /**
  * 3x3 convolution as an implicit GEMM on subgroup matrices. Each workgroup
  * computes 8 rows x 32 pixels x (fragments x S) output channels. For every
@@ -264,6 +278,7 @@ export function createSubgroupMatrixConvShader(
   pool = false,
   layout?: KernelLayout
 ) {
+  const range = matrixRows(layout, pool);
   const size = config.size;
   const component = config.componentType;
   const result = config.resultType;
@@ -335,9 +350,9 @@ export function createSubgroupMatrixConvShader(
     workgroupBarrier();`).join('\n    ')}
     let outputX = tileX / 2u + pixel;
     let outputY = (tileY + rowBase) / 2u;
-    if (outputX < params.outputWidth && outputY < params.outputHeight && outputBlock < ${outputBlocks}u) {
+    if (outputX < params.outputWidth && ${range.valid} && outputBlock < ${outputBlocks}u) {
       let acc = pooled + bias[outputBlock];
-      outputData[(outputY * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc', activation), outputPrecision)};
+      outputData[(${outputRow(layout, 'outputY')} * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc', activation), outputPrecision)};
     }
   }`);
     }
@@ -354,11 +369,11 @@ export function createSubgroupMatrixConvShader(
       let pixel = e / ${chunkBlocks}u;
       let outputX = tileX + pixel;
       let outputBlock = blockBase + ${fragment * chunkBlocks}u + e % ${chunkBlocks}u;
-      if (outputX < params.outputWidth && outputY < params.outputHeight && outputBlock < ${outputBlocks}u) {
+      if (outputX < params.outputWidth && ${range.valid} && outputBlock < ${outputBlocks}u) {
         let base = resultBase + pixel * ${size}u + (e % ${chunkBlocks}u) * 4u;
         let acc = vec4<f32>(f32(resultTile[base]), f32(resultTile[base + 1u]),
           f32(resultTile[base + 2u]), f32(resultTile[base + 3u])) + bias[outputBlock];
-        outputData[(outputY * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc', activation), outputPrecision)};
+        outputData[(${outputRow(layout, 'outputY')} * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc', activation), outputPrecision)};
       }
     }
     workgroupBarrier();
@@ -370,17 +385,17 @@ export function createSubgroupMatrixConvShader(
     ? (() => {
         const [blocks0, blocks1] = decoder.sourceBlocks;
         const coordinates = (source: 0 | 1) => source === decoder.upsampledSource
-          ? `min(u32(inputY) / 2u, params.source${source}Height - 1u) * params.source${source}Width + min(u32(inputX) / 2u, params.source${source}Width - 1u)`
-          : `u32(inputY) * params.source${source}Width + u32(inputX)`;
+          ? `${inputRow(layout, `min(u32(inputY) / 2u, params.source${source}Height - 1u)`, source)} * params.source${source}Width + min(u32(inputX) / 2u, params.source${source}Width - 1u)`
+          : `${inputRow(layout, 'u32(inputY)', source)} * params.source${source}Width + u32(inputX)`;
         return /* wgsl */ `if (block < ${blocks0}u) {
           value = input0[(${coordinates(0)}) * ${blocks0}u + block];
         } else {
           value = input1[(${coordinates(1)}) * ${blocks1}u + block - ${blocks0}u];
         }`;
       })()
-    : `value = inputData[(u32(inputY) * params.inputWidth + u32(inputX)) * ${inputBlocks}u + block];`;
+    : `value = inputData[(${inputRow(layout, 'u32(inputY)')} * params.inputWidth + u32(inputX)) * ${inputBlocks}u + block];`;
   const params = decoder
-    ? `struct Params {
+    ? `struct Params {${rowParams(layout)}
   outputWidth: u32,
   outputHeight: u32,
   outputBlocks: u32,
@@ -396,7 +411,7 @@ export function createSubgroupMatrixConvShader(
 @group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> outputData: array<${outputType}>;
 @group(0) @binding(5) var<uniform> params: Params;`
-    : `struct Params {
+    : `struct Params {${rowParams(layout)}
   inputWidth: u32,
   inputHeight: u32,
   outputWidth: u32,
@@ -428,7 +443,7 @@ fn main(
   @builtin(subgroup_invocation_id) lane: u32
 ) {
   let tileX = workgroupId.x * ${tileWidth}u;
-  let tileY = workgroupId.y * ${SUBGROUP_MATRIX_TILE_HEIGHT}u;
+  let tileY = ${range.origin}workgroupId.y * ${SUBGROUP_MATRIX_TILE_HEIGHT}u;
   let blockBase = workgroupId.z * ${outputChannels / 4}u;
   let rowBase = subgroup * 2u;
   let resultBase = subgroup * ${tileWidth * size}u;
@@ -443,7 +458,7 @@ fn main(
       let inputX = i32(tileX + pixel % ${haloWidth}u) - 1;
       let inputY = i32(tileY + pixel / ${haloWidth}u) - 1;
       if (block < ${inputBlocks}u && inputX >= 0 && inputY >= 0 &&
-          inputX < i32(${imageWidth}) && inputY < i32(${imageHeight})) {
+          ${range.halo}inputX < i32(${imageWidth}) && inputY < i32(${imageHeight})) {
         ${sourceRead}
       }`
     },
@@ -493,6 +508,7 @@ export function createSubgroupMatrixSubpixelShader(
   const component = config.componentType;
   const result = config.resultType;
   const tileWidth = SUBGROUP_MATRIX_TILE_WIDTH;
+  const range = matrixRows(layout);
   const tileHeight = SUBGROUP_MATRIX_TILE_HEIGHT;
   const haloWidth = tileWidth + 2;
   const haloRows = tileHeight + 2;
@@ -538,7 +554,7 @@ export function createSubgroupMatrixSubpixelShader(
     `let b${fragment} = ${load(right, 'weightTile', `weightTileBase + ${matrix} * ${size * outputChannels}u + ${fragment * size}u`, `${outputChannels}u`)};`
   ).join('\n      ');
   const sourceIndex = (source: 0 | 1, x: string, y: string) =>
-    `(${y} * params.source${source}Width + ${x}) * ${sourceBlocks[source]}u`;
+    `(${inputRow(layout, y, source)} * params.source${source}Width + ${x}) * ${sourceBlocks[source]}u`;
   // Each half of a double-buffered array must fit the larger of the two loops.
   const inputVectors = Math.max(haloRows * haloWidth, upRows * upWidth) * chunkBlocks;
   const weightVectors = SUBPIXEL_MATRICES * size * outputChannels / 4;
@@ -566,14 +582,14 @@ export function createSubgroupMatrixSubpixelShader(
   const upRead = /* wgsl */ `let inputX = i32(tileX / 2u + pixel % ${upWidth}u) - 1;
       let inputY = i32(tileY / 2u + pixel / ${upWidth}u) - 1;
       if (block < ${upBlocks}u && inputX >= 0 && inputY >= 0 &&
-          inputX < i32(params.source${upsampledSource}Width) && inputY < i32(params.source${upsampledSource}Height)) {
+          ${range.upHalo}inputX < i32(params.source${upsampledSource}Width) && inputY < i32(params.source${upsampledSource}Height)) {
         value = input${upsampledSource}[${sourceIndex(upsampledSource, 'u32(inputX)', 'u32(inputY)')} + block];
       }`;
   const skipSource = (1 - upsampledSource) as 0 | 1;
   const skipRead = /* wgsl */ `let inputX = i32(tileX + pixel % ${haloWidth}u) - 1;
       let inputY = i32(tileY + pixel / ${haloWidth}u) - 1;
       if (block < ${skipBlocks}u && inputX >= 0 && inputY >= 0 &&
-          inputX < i32(params.outputWidth) && inputY < i32(params.outputHeight)) {
+          ${range.halo}inputX < i32(params.outputWidth) && inputY < i32(params.outputHeight)) {
         value = input${skipSource}[${sourceIndex(skipSource, 'u32(inputX)', 'u32(inputY)')} + block];
       }`;
   const upMultiplies: string[] = [];
@@ -607,11 +623,11 @@ export function createSubgroupMatrixSubpixelShader(
       let pixel = e / ${chunkBlocks}u;
       let outputX = tileX + phaseX + pixel * 2u;
       let outputBlock = blockBase + ${fragment * chunkBlocks}u + e % ${chunkBlocks}u;
-      if (outputX < params.outputWidth && outputY < params.outputHeight && outputBlock < ${outputBlocks}u) {
+      if (outputX < params.outputWidth && ${range.valid} && outputBlock < ${outputBlocks}u) {
         let base = resultBase + pixel * ${size}u + (e % ${chunkBlocks}u) * 4u;
         let acc = vec4<f32>(f32(resultTile[base]), f32(resultTile[base + 1u]),
           f32(resultTile[base + 2u]), f32(resultTile[base + 3u])) + bias[outputBlock];
-        outputData[(outputY * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc', activation), outputPrecision)};
+        outputData[(${outputRow(layout, 'outputY')} * params.outputWidth + outputX) * ${outputBlocks}u + outputBlock] = ${storeExpression(activationExpression('acc', activation), outputPrecision)};
       }
     }
     workgroupBarrier();
@@ -621,7 +637,7 @@ export function createSubgroupMatrixSubpixelShader(
   const needsF16 = precision === 'fp16' || outputPrecision === 'fp16' ||
     component === 'f16' || result === 'f16';
   return /* wgsl */ `${needsF16 ? 'enable f16;\n' : ''}${extensions}
-struct Params {
+struct Params {${rowParams(layout)}
   outputWidth: u32,
   outputHeight: u32,
   outputBlocks: u32,
@@ -650,7 +666,7 @@ fn main(
   @builtin(subgroup_invocation_id) lane: u32
 ) {
   let tileX = workgroupId.x * ${tileWidth}u;
-  let tileY = workgroupId.y * ${tileHeight}u;
+  let tileY = ${range.origin}workgroupId.y * ${tileHeight}u;
   let blockBase = workgroupId.z * ${outputChannels / 4}u;
   let phase = subgroup;
   let phaseY = subgroup >> 1u;

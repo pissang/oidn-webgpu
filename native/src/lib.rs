@@ -12,6 +12,8 @@ pub mod capi;
 #[doc(hidden)]
 pub mod gpu_capi;
 mod denoiser;
+#[cfg(test)]
+mod strip_tests;
 pub use denoiser::*;
 /// The exact wgpu crate used by the GPU API. Hosts may use this re-export to
 /// avoid incompatible Device and Buffer types from another wgpu dependency.
@@ -89,10 +91,13 @@ pub struct DenoiseConfig {
     pub hdr: bool,
     /// HDR transfer: PU (false) or log (true, RTLightmap models).
     pub log_transfer: bool,
-    /// Maximum output tile edge; 0 denoises the whole image as one tile.
+    /// Fixed rectangular tile edge when `max_memory_mb` is 0; 0 lets the
+    /// planner choose the whole image, row strips or rectangular tiles.
     pub max_tile_size: u32,
     /// Scale applied to HDR color before the transfer (1 when 0).
     pub input_scale: f32,
+    /// Workspace limit in MiB, excluding images and shared weights; 0 = device limits only.
+    pub max_memory_mb: u32,
 }
 
 impl NetworkConfig {
@@ -221,7 +226,9 @@ enum Operation {
 #[derive(Default)]
 struct ProgramMetadata {
     precision: u32,
-    tile_count: u32,
+    /// 0 network only, 1 whole image, 2 row strips, 3 rectangular tiles.
+    route: u32,
+    parts: u32,
     kernels: u32,
     frame: Option<usize>,
     weights: Vec<usize>,
@@ -329,11 +336,12 @@ impl Program {
             }
         }
         let metadata = if reader.offset < bytes.len() {
-            if reader.u32()? != 0x4154_454d || reader.u32()? != 1 {
+            if reader.u32()? != 0x4154_454d || reader.u32()? != 2 {
                 return Err("unsupported program metadata".into());
             }
             let precision = reader.u32()?;
-            let tile_count = reader.u32()?;
+            let route = reader.u32()?;
+            let parts = reader.u32()?;
             let kernels = reader.u32()?;
             let frame = match reader.u32()? {
                 u32::MAX => None,
@@ -347,7 +355,8 @@ impl Program {
             }
             Some(ProgramMetadata {
                 precision,
-                tile_count,
+                route,
+                parts,
                 kernels,
                 frame,
                 weights,
@@ -428,13 +437,7 @@ fn capability_words(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Vec<u32> 
 
 /// Planner config words (see `src/native/program.ts`).
 fn config_words(device: &wgpu::Device, adapter: &wgpu::Adapter, config: &NetworkConfig) -> Vec<u32> {
-    let mut words = vec![
-        1,
-        config.width,
-        config.height,
-        config.precision as u32,
-        config.kernel as u32,
-    ];
+    let mut words = vec![2, config.width, config.height, config.precision as u32, config.kernel as u32];
     words.extend(capability_words(device, adapter));
     words.push(match config.double_buffer {
         None => 0,
@@ -444,10 +447,14 @@ fn config_words(device: &wgpu::Device, adapter: &wgpu::Adapter, config: &Network
     words.push(config.f16_accumulation as u32);
     words.push(!config.sub_pixel as u32);
     if let Some(denoise) = &config.denoise {
-        words.push(denoise.hdr as u32);
-        words.push(denoise.log_transfer as u32);
-        words.push(denoise.max_tile_size);
-        words.push(denoise.input_scale.to_bits());
+        words.extend([
+            denoise.hdr as u32, denoise.log_transfer as u32,
+            denoise.max_tile_size, denoise.input_scale.to_bits(), denoise.max_memory_mb,
+        ]);
+        let limits = device.limits();
+        words.push(limits.max_buffer_size.min(u32::MAX as u64) as u32);
+        words.push(limits.max_storage_buffer_binding_size.min(u32::MAX as u64) as u32);
+        words.push(limits.min_storage_buffer_offset_alignment);
     }
     words
 }

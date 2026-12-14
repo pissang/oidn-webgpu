@@ -770,7 +770,8 @@ fn descriptor_defaults_and_unknown_extensions() {
                 assert_eq!(descriptor(&$value).err().unwrap().0, OIDNW_ERROR_INVALID_ARGUMENT);
             }};
         }
-        reject!(metal); reject!(filter); reject!(submit);
+        // Filter descriptions accept a typed chain; see the capi extension tests.
+        reject!(metal); reject!(submit);
         reject!(dx12); reject!(vulkan); reject!(query);
     }
 }

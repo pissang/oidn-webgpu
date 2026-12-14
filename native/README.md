@@ -4,7 +4,7 @@ Native GPU denoising with the Open Image Denoise U-Net. It runs the same WGSL ke
 
 **Status:** experimental; APIs and results may change between versions. See [Tested configurations](#tested-configurations). CI builds and checks packages but does not run them on a GPU.
 
-**Version:** this guide describes Native 0.2.3 with C ABI 3.0.0 ([changelog](https://github.com/pissang/oidn-webgpu/blob/main/native/CHANGELOG.md)). See [Versioning](#versioning) for compatibility with Native 0.1.x.
+**Version:** this guide describes Native 0.2.3 with C ABI 3.1.0 ([changelog](https://github.com/pissang/oidn-webgpu/blob/main/native/CHANGELOG.md)). See [Versioning](#versioning) for compatibility with Native 0.1.x.
 
 - [Choose an API](#choose-an-api)
 - [Get the library](#get-the-library)
@@ -141,7 +141,7 @@ queue.submit([encoder.finish()]);
 | Prepare | `denoiser.prepare([w, h], buffers)` | May block for shader compilation. Allocates a workspace for that size; call again when the size changes |
 | Encode | `prepared.encode(&mut encoder, params)` | Appends commands only: no submit, wait or readback |
 | Rebind | `prepared.rebind(buffers)` | Swaps image buffers at the same size. Already encoded commands keep their old bindings |
-| Inspect | `prepared.info()` | `DenoiseInfo`: precision, `kernels` used, `tile_count`, `workspace_bytes`, `shared_weight_bytes`, `planning_ms`, `prepare_ms`, `runtime_checks` |
+| Inspect | `prepared.info()` | `DenoiseInfo`: precision, `kernels` used, `route` (`Whole`, `Strips` or `Tiles`), `parts`, `workspace_bytes`, `shared_weight_bytes`, `planning_ms`, `prepare_ms`, `runtime_checks` |
 
 [`examples/host_buffers.rs`](examples/host_buffers.rs) is a complete program that renders inputs on the GPU, denoises in the same encoder and writes RGBA32F output:
 
@@ -189,7 +189,8 @@ let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
 | --- | --- | --- | --- |
 | `hdr` | `bool` | `true` | `false` for LDR weights |
 | `transfer` | `Transfer` | `Transfer::Pu` | `Transfer::Log` for RTLightmap HDR weights |
-| `max_tile_size` | `u32` | `0` | `0` = whole image; otherwise 16..=16384, rounded down to a multiple of 16. Reduces workspace memory only |
+| `max_memory_mb` | `u32` | `0` | Workspace limit in MiB, excluding images and shared weights; `0` = device limits only. See [execution routes](#image-contract). |
+| `max_tile_size` | `u32` | `0` | Deprecated. Nonzero: fixed rectangular tiles of this output edge (16..=16384, rounded down to a multiple of 16); ignored when `max_memory_mb` is nonzero. |
 | `kernel` | `Kernel` | `Kernel::Auto` | AUTO selects matrix or implicit GEMM as above; `ImplicitGemm` and `Direct` select those paths explicitly |
 | `quality` | `Quality` | `Quality::High` | `High`/`Balanced` use f32 matrix accumulation; `Quality::Fast` explicitly selects f16 accumulation when supported, with lower precision |
 
@@ -366,12 +367,12 @@ A quarantined context can hold submissions whose outcome is unknown, so normal d
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `next` | pointer | NULL | Reserved for extensions; must be NULL |
+| `next` | pointer | NULL | NULL or an [`oidnw_memory_desc`](#execution-routes) chain |
 | `hdr` | u32 | `1` | `0` for LDR weights |
 | `transfer` | enum | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |
 | `quality` | enum | `OIDNW_QUALITY_HIGH` | `HIGH`/`BALANCED` use f32 matrix accumulation; `FAST` explicitly enables f16 accumulation |
 | `kernel` | enum | `OIDNW_KERNEL_AUTO` | `AUTO` uses subgroup matrix when enabled on the device, otherwise implicit GEMM. `IMPLICIT_GEMM`, `DIRECT` and `SUBGROUP_MATRIX` select a path; `SUBGROUP_MATRIX` returns `UNAVAILABLE` if not enabled |
-| `max_tile_size` | u32 | `0` | `0` = whole image; otherwise 16..=16384, rounded down to a multiple of 16. Reduces workspace memory only |
+| `max_tile_size` | u32 | `0` | Deprecated; same as the Rust field |
 | `flags` | bitmask | `OIDNW_FILTER_RUNTIME_CHECKS` | `0` disables shader runtime checks, which can be faster |
 | `binding_cache_capacity` | u32 | `8` | 1..=64 cached image binding sets per workspace |
 
@@ -383,13 +384,15 @@ Per-submit `input_scale` (default `1`, finite and positive) multiplies HDR color
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `next` | pointer | Initialize to NULL; non-NULL extensions are rejected |
+| `next` | pointer | NULL, or an `oidnw_gpu_route_info` that the query fills; kept unchanged |
 | `precision` | enum | `OIDNW_PRECISION_FP16` or `OIDNW_PRECISION_FP32`; image buffers remain RGBA32F |
 | `kernels` | bitmask | Actual `OIDNW_GPU_KERNEL_PATH_*` paths; one workspace can use multiple paths |
-| `tile_count` | u32 | Number of output tiles |
+| `tile_count` | u32 | Deprecated; equals `oidnw_gpu_route_info.parts` |
 | `workspace_bytes` | u64 | Per-workspace GPU buffers, excluding host images, weights, transient uploads and driver overhead |
 | `shared_weight_bytes` | u64 | Immutable GPU weights; count once per Model/device |
 | `runtime_checks` | u32 | Nonzero when shader runtime checks are enabled |
+
+`oidnw_gpu_route_info` (API 3.1; `type = OIDNW_STRUCTURE_TYPE_ROUTE_INFO`, C++: `workspace.route()`) receives `route` (`OIDNW_ROUTE_WHOLE`, `STRIPS` or `TILES`) and `parts`: 1 for the whole image, otherwise the number of strips or tiles.
 
 Initialize the output to `{0}`. Information is immutable after prepare, so queries may overlap submit on the same workspace; each query needs separate output storage and the workspace must remain alive.
 
@@ -549,24 +552,45 @@ Check every `int32_t` status (`OIDNW_OK` = 0); [`examples/denoise.c`](examples/d
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `next` | pointer | NULL | Reserved for extensions; must be NULL |
+| `next` | pointer | NULL | NULL or an [`oidnw_memory_desc`](#execution-routes) chain |
 | `hdr` | u32 | `1` | `0` for LDR weights |
 | `transfer` | enum | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |
 | `quality` | enum | `OIDNW_QUALITY_HIGH` | `FAST` uses f16 accumulation in subgroup-matrix kernels |
 | `kernel` | enum | `OIDNW_KERNEL_AUTO` | `AUTO` uses subgroup-matrix kernels with cooperative matrices, otherwise implicit GEMM. `IMPLICIT_GEMM`, `DIRECT` and `SUBGROUP_MATRIX` select a path |
-| `max_tile_size` | u32 | `0` | `0` = whole image; otherwise rounded down to a multiple of 16 |
+| `max_tile_size` | u32 | `0` | Deprecated; same as the Rust field |
 | `input_scale` | float | `1.0` | Positive finite scale applied to HDR color before the transfer; zero is rejected |
 | `flags` | bitmask | `0` | `OIDNW_FILTER_RUNTIME_CHECKS` enables shader bounds checks (off by default); unknown bits return `OIDNW_ERROR_INVALID_ARGUMENT` |
+
+### Execution routes
+
+Chain an `oidnw_memory_desc` (API 3.1) to either filter description to limit each workspace. Without it the filter uses only the device limits.
+
+```c
+oidnw_memory_desc memory;
+oidnw_memory_desc_default(&memory);
+memory.max_memory_mb = 256;
+desc.next = &memory; /* C++: auto memory = oidnw::gpu::memory_options(256); */
+```
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `next` | pointer | NULL | Next extension structure |
+| `type` | u32 | `OIDNW_STRUCTURE_TYPE_MEMORY_DESC` | Set by the default function |
+| `max_memory_mb` | u32 | `0` | Same as `DenoiserOptions::max_memory_mb` |
+
+- Every extension structure starts with `next` and `type`. Each type may appear once in a chain; unknown or repeated types return `OIDNW_ERROR_INVALID_ARGUMENT`.
+- The library reads the chain during filter creation only; the structures may be released afterwards.
 
 Use `OIDNW_BACKEND_VULKAN` for cooperative-matrix kernels on Windows and Linux. `oidnw_device_info` reports the adapter name, backend and enabled `OIDNW_FEATURE_*` bits. The [header](include/oidn_webgpu.h) documents every option and lifetime rule.
 
 ## Versioning
 
-`oidnw_api_version()` returns `major << 16 | minor << 8 | patch`; `OIDNW_API_VERSION` in the header is 3.0.0 (`0x00030000`). It covers the CPU filter and GPU C API.
+`oidnw_api_version()` returns `major << 16 | minor << 8 | patch`; `OIDNW_API_VERSION` in the header is 3.1.0 (`0x00030100`). It covers the CPU filter and GPU C API.
 
 - Before calling the API, dynamic loaders must check `OIDNW_API_VERSION_IS_COMPATIBLE(oidnw_api_version())`. Compatibility requires the library's major to equal the header's major and its minor to be at least the header's minor; patch is ignored. For example, a 3.0 consumer accepts a 3.1 library, while a 3.1 consumer rejects a 3.0 library. The C++ wrappers perform this check.
 - `OIDNW_API_VERSION_MAJOR`, `OIDNW_API_VERSION_MINOR` and `OIDNW_API_VERSION_PATCH` expose the header version components.
 - Minor versions may add functions, enum values, flag bits and extension structures linked through `next`. They cannot change existing structure layouts. Removals and changes to existing layouts require a major version bump.
+- ABI 3.1.0 adds the `oidnw_memory_desc` and `oidnw_gpu_route_info` extension structures and deprecates `max_tile_size` and `tile_count`; their layouts are unchanged.
 - ABI 3.0.0 replaces 1.0.0 (2.x was never released): `oidnw_filter_desc.size` is removed. Descriptors, `oidnw_gpu_limits` and `oidnw_gpu_prepared_info` start with `next`, which must be NULL. Rebuild 1.x consumers and use the [CPU filter options](#cpu-c-filter) described above.
 
 ## Core planner
@@ -579,7 +603,10 @@ All APIs use the same image conventions as OIDN.
 
 - **Layout:** tightly packed linear RGBA32F; no textures or row strides. GPU APIs bind exactly `width * height * 16` bytes at an offset aligned to the device's storage-buffer offset alignment. The output must be a different buffer from every input (the CPU filter allows aliasing).
 - **Which images:** exactly the images the model reads (`input_count`): 1 = color, 2 = color + albedo, 3 = color + albedo + normal. Unused GPU bindings are `{NULL, 0}`.
-- **Dimensions:** 1..=16384 per side, within the device's buffer limits. Tiling reduces only the intermediate workspace.
+- **Dimensions** range from 1 to 16384 pixels per side, subject to the device's buffer limits. Input and output buffers must hold full images even with tiling.
+- **Routes:** preparation runs the whole image when its workspace fits `max_memory_mb` and the device limits. Otherwise FP16 matrix and implicit GEMM runs use row strips through up to four column windows, which repeat no work at horizontal seams; strips use at most 448 MiB or `max_memory_mb`, whichever is lower. Otherwise the denoiser uses the largest rectangular tiles that fit. Preparation fails with an error naming `max_memory_mb` when none fits. `info().route` and `parts` report the choice.
+- **Memory:** `max_memory_mb` and `workspace_bytes` exclude input and output images and shared model weights; budget for those separately when sizing concurrent runs.
+- **Deprecated tiling:** a nonzero `max_tile_size` with `max_memory_mb = 0` runs rectangular tiles of that output edge, as in Native 0.2.0.
 - **Color:** linear RGB; LDR in [0, 1], HDR nonnegative. Pass the averaged color, not a sample sum. Output keeps the color's alpha.
 - **Albedo:** linear RGB in [0, 1]. Alpha is ignored.
 - **Normal:** world- or view-space shading normals with signed components in [-1, 1]; unit length is not required. Remap normals stored in [0, 1] first ([OIDN conventions](https://www.openimagedenoise.org/documentation.html#normals)). The browser package takes the [0, 1] form instead. Alpha is ignored.
@@ -655,7 +682,8 @@ cargo +stable-x86_64-pc-windows-msvc run --release --target x86_64-pc-windows-ms
 | `--backend NAME` | `auto` | `auto`, `vulkan`, `dx12` or `metal` |
 | `--matrix` | off | Require cooperative matrices; use Vulkan on Windows |
 | `--unchecked` | off | Disable shader runtime checks |
-| `--tile N` | `0` | Maximum output tile edge |
+| `--max-memory-mb N` | `0` | Workspace limit in MiB |
+| `--tile N` | `0` | Deprecated fixed rectangular tile edge |
 | `--warmup N`, `--runs N` | `5`, `21` | Warm-ups 0..=10000; measured executions 1..=10000 |
 | `--input-dir DIR` | generated | Load raw RGBA32F inputs |
 | `--inspect-model PATH` | — | Load the model without a GPU (used by CI) |

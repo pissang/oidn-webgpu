@@ -1,11 +1,12 @@
-import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
+import { optimizeModelGraph } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
   LAYERED_BANDS, LAYERED_BUDGET, LAYERED_MAX_COLUMNS, LAYERED_MIN_PREFERRED_BAND, LAYERED_PARAM_ALLOWANCE,
-  layeredMinimumArena, planLayeredImage,
+  planLayeredImage,
   splitLayeredDispatches, type LayeredPlan
 } from './layeredPlan.js';
-import { planColumnWindows, tileOverlap } from './tileScheduler.js';
+import { layeredWindows, type LayeredWindows } from './layeredWindows.js';
+import { tileKernels, type TileKernels } from './tileFootprint.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
   BufferUsage,
@@ -27,7 +28,6 @@ import {
   type CachedExecution,
   type NativeSubgroupMatrixConfig,
   type NativeUNetExecutionProfile,
-  type NativeUNetKernel,
   type NativeUNetOptions,
   type NativeUNetPrecision,
   type NativeUNetPrecisionSetting,
@@ -76,13 +76,6 @@ interface CompiledLayered {
  * belongs to the first band; releasing it leaves the bands to allocate at
  * activation.
  */
-/** Column windows of a strip layout and the network plan of one window. */
-interface LayeredWindows {
-  image: ReturnType<typeof planModelExecution>;
-  windows: ReturnType<typeof planColumnWindows>['windows'];
-  overlap: number;
-}
-
 export type PreparedLayered = { workspace?: LayeredExecution; bands: readonly CompiledLayered[] };
 
 /** Hooks of the denoise run that owns a CPU execution. */
@@ -99,7 +92,7 @@ export interface CPURunControl {
  */
 export class NativeUNetExecutor extends NativeUNetCore {
   private _lastExecutionProfile?: Promise<NativeUNetExecutionProfile>;
-  private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
+  private _tileKernels?: TileKernels;
   private _layered?: LayeredExecution;
   private _layeredMiss?: { width: number; height: number; band?: number };
   private _tileWorkspaceVersion = 0;
@@ -211,27 +204,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
 
   /** @internal Calculates the workspace and dispatches without GPU allocations. */
   tileFootprint(width: number, height: number) {
-    const kernels = this._tileKernels;
-    if (!kernels) return undefined;
-    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
-    const slots = this._planActivationSlots(plan);
-    // The input uniform has four words. Each node uniform aligns to eight.
-    let bytes = 16 + 32 * plan.plannedNodes.length;
-    let largestStorageBuffer = 0;
-    let maxWorkgroups = 0;
-    for (const { capacity } of slots) {
-      bytes += capacity;
-      largestStorageBuffer = Math.max(largestStorageBuffer, capacity);
-    }
-    for (const { node, outputShape } of plan.plannedNodes) {
-      const selected = kernels.get(node.id);
-      if (!selected) return undefined;
-      const { kernel, quad } = selected;
-      const fragments = kernel === 'subgroup-matrix' ? this._kernels.fragmentsFor(outputShape) : 0;
-      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quad, fragments);
-      maxWorkgroups = Math.max(maxWorkgroups, x, y, z);
-    }
-    return { bytes, largestStorageBuffer, maxWorkgroups };
+    return this._tileKernels && this._tileFootprint(width, height, this._tileKernels);
   }
 
   /** @internal Returns the resident strip workspace for the requested image. */
@@ -270,38 +243,14 @@ export class NativeUNetExecutor extends NativeUNetCore {
     const weightBytes = this.weightBuffers.reduce((bytes, buffer) => bytes + buffer.size, 0);
     const outputBytes = Math.max(80, width * height * 16);
     const candidates = outputBytes > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)
-      ? [] : this._layeredWindows(width, height, weightBytes + outputBytes);
+      ? [] : layeredWindows(this._model, this._convPoolOptions(), width, height,
+        limits.minStorageBufferOffsetAlignment, LAYERED_MAX_COLUMNS,
+        Math.min(limits.maxBufferSize, LAYERED_BUDGET - weightBytes - outputBytes - LAYERED_PARAM_ALLOWANCE));
     if (!candidates.length) {
       this._layeredMiss = { width, height, band: bandOverride };
       return undefined;
     }
     return this._compileLayered(candidates, width, height, weightBytes, hdr, transfer, isCurrent, tileShapes, conversionBytes, bandOverride);
-  }
-
-  /**
-   * Column counts, fewest first, whose window can hold its saved features
-   * within the strip budget. More slices recompute their seams.
-   */
-  private _layeredWindows(width: number, height: number, fixedBytes: number) {
-    const { limits } = this._device as unknown as GPUDevice;
-    const overlap = tileOverlap(this._model.spec.receptiveField);
-    const candidates: LayeredWindows[] = [];
-    let narrowest = Infinity;
-    for (let count = 1; count <= LAYERED_MAX_COLUMNS; count++) {
-      const columns = planColumnWindows(width, count, overlap);
-      // Alignment can widen a window over fewer columns; a later count may still be narrower.
-      if (columns.inputWidth >= narrowest) continue;
-      narrowest = columns.inputWidth;
-      const image = planModelExecution(
-        this._model, columns.inputWidth, Math.ceil(height / 16) * 16, this._convPoolOptions()
-      );
-      const minimum = layeredMinimumArena(image, limits.minStorageBufferOffsetAlignment);
-      if (minimum === undefined) break;
-      if (minimum <= limits.maxBufferSize && minimum + fixedBytes + LAYERED_PARAM_ALLOWANCE <= LAYERED_BUDGET) {
-        candidates.push({ image, windows: columns.windows, overlap: columns.overlap });
-      }
-    }
-    return candidates;
   }
 
   private async _compileLayered(
@@ -348,17 +297,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
             plan.largestBinding > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) ||
             stride * plan.jobs.length > limits.maxBufferSize) continue;
 
-        const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, (node, shape) => {
-          const spec = this._nodePipelineSpec(node, node.id === image.spec.output);
-          const convId = node.op === 'fusedConvReluMaxPool2d' || node.op === 'fusedUpsampleConcatConv2d'
-            ? node.conv.id : node.id;
-          const packed = this._packedConvs.get(convId);
-          return {
-            spec, dispatch: this._nodeDispatchGroups(node, shape, spec.kernel ?? 'direct', spec.quad ?? false, 0),
-            weights: packed?.weights as GPUBuffer | undefined,
-            bias: packed?.bias as GPUBuffer | undefined
-          };
-        }, (node, layout) => this._nodePipelineSpec(node, node.id === image.spec.output, undefined, layout));
+        const jobs = LayeredExecution.describe(plan, width, height, hdr, transfer, this._layeredNetwork(plan));
         if (jobs.some(({ groups }) => groups.some((count) => count > limits.maxComputeWorkgroupsPerDimension))) continue;
         const specs = new Map(jobs.flatMap(({ pipeline, alpha }) => alpha ? [pipeline, alpha] : [pipeline])
           .map((pipeline) => [pipeline.key, pipeline]));
@@ -531,13 +470,8 @@ export class NativeUNetExecutor extends NativeUNetCore {
     // Footprints follow the graph that executions run, which can fuse
     // convolution and pooling differently from the subgroup-matrix compile graph.
     const tileGraph = this.subgroupMatrix ? optimizeModelGraph(this._model, this._convPoolOptions()) : graph;
-    const tileSpecs = tileGraph === graph
-      ? nodeSpecs
-      : tileGraph.nodes.map((node) => this._nodePipelineSpec(node, node.id === tileGraph.spec.output));
-    this._tileKernels = new Map(tileGraph.nodes.map(({ id }, index) => {
-      const { kernel, quad } = tileSpecs[index];
-      return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
-    }));
+    this._tileKernels = tileKernels(tileGraph, (node, isFinal) => tileGraph === graph
+      ? nodeSpecs[graph.nodes.indexOf(node)] : this._nodePipelineSpec(node, isFinal));
   }
 
   protected override _readProfile(

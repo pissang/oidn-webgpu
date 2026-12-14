@@ -27,7 +27,7 @@ typedef struct oidnw_gpu_filter_desc {
   uint32_t transfer;
   uint32_t quality; /* oidnw_quality, default HIGH; FAST is explicit opt-in. */
   uint32_t kernel; /* oidnw_kernel, default AUTO. */
-  uint32_t max_tile_size;
+  uint32_t max_tile_size; /* Deprecated; see oidnw_filter_desc. next may chain oidnw_memory_desc. */
   uint32_t flags; /* OIDNW_FILTER_RUNTIME_CHECKS, enabled by default. */
   uint32_t binding_cache_capacity; /* 1..64, default 8 sets per workspace. */
 } oidnw_gpu_filter_desc;
@@ -77,11 +77,25 @@ typedef enum oidnw_precision {
 #define OIDNW_GPU_KERNEL_PATH_SPATIAL 8u
 #define OIDNW_GPU_KERNEL_PATH_SUBGROUP 16u
 
+typedef enum oidnw_route {
+  OIDNW_ROUTE_WHOLE = 1,  /* The whole image at once. */
+  OIDNW_ROUTE_STRIPS = 2, /* Row strips through up to four column windows. */
+  OIDNW_ROUTE_TILES = 3   /* Rectangular tiles. */
+} oidnw_route;
+
+/* API 3.1. Chain to oidnw_gpu_prepared_info; get_info fills route and parts. */
+typedef struct oidnw_gpu_route_info {
+  const void *next;
+  uint32_t type; /* OIDNW_STRUCTURE_TYPE_ROUTE_INFO */
+  uint32_t route; /* oidnw_route */
+  uint32_t parts; /* 1 for the whole image, otherwise strips or tiles. */
+} oidnw_gpu_route_info;
+
 typedef struct oidnw_gpu_prepared_info {
-  const void *next; /* Initialize to NULL; non-NULL extensions are rejected. */
+  const void *next; /* NULL or a chained oidnw_gpu_route_info, which get_info fills. */
   uint32_t precision; /* oidnw_precision; host images remain RGBA32F. */
   uint32_t kernels; /* OIDNW_GPU_KERNEL_PATH_* bits actually used. */
-  uint32_t tile_count;
+  uint32_t tile_count; /* Deprecated: equals oidnw_gpu_route_info.parts. */
   uint64_t workspace_bytes; /* Excludes host images, weights, transient uploads and driver overhead. */
   uint64_t shared_weight_bytes; /* Count once per Model/device. */
   uint32_t runtime_checks; /* Nonzero when shader runtime checks are enabled. */

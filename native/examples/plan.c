@@ -33,11 +33,13 @@ int main(int argc, char **argv) {
   /* A device with shader-f16 and WebGPU's default compute limits and no
    * subgroup matrices: the planner then uses the implicit GEMM kernels. */
   uint32_t config[] = {
-    1, (uint32_t)atoi(argv[2]), (uint32_t)atoi(argv[3]), 0, 0,
+    2, (uint32_t)atoi(argv[2]), (uint32_t)atoi(argv[3]), 0, 0,
     1, 16384, 256, 256, 256, 65535, 0, 0,
     0,          /* matrix configurations */
     0, 0, 0,    /* subgroup-matrix options */
-    1, 0, 0, 0  /* hdr, PU transfer, whole image, input scale 1 */
+    1, 0, 0, 0, /* hdr, PU transfer, automatic tiling, input scale 1 */
+    0,          /* no workspace limit beyond the device limits */
+    268435456, 134217728, 256 /* default WebGPU buffer limits and alignment */
   };
   oidnw_core_init();
   const uint8_t *program = NULL;

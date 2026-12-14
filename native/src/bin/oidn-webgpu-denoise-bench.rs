@@ -1,7 +1,7 @@
 //! Full-image GPU-buffer latency; preprocessing and output conversion included.
 //! Upload/download and preparation are outside the measured executions.
 //! --weights PATH --width 512 --height 512 [--warmup 3] [--runs 7]
-//! [--kernel auto|implicit-gemm] [--runtime-checks] [--output image.rgba.f32]
+//! [--max-memory-mb 0] [--tile 0 (deprecated)] [--kernel auto|implicit-gemm] [--runtime-checks] [--output image.rgba.f32]
 use oidn_webgpu::{DenoiseBuffers, DenoiseParams, Denoiser, DenoiserOptions, Model};
 use std::time::{Duration, Instant};
 
@@ -91,12 +91,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         images.push(buffer);
     }
     let started = Instant::now();
+    let mut options = DenoiserOptions::default();
+    options.max_memory_mb = option("--max-memory-mb", "0")?.parse()?;
+    #[allow(deprecated)]
+    {
+        options.max_tile_size = option("--tile", "0")?.parse()?;
+    }
     let mut denoiser = if checks {
-        Denoiser::new(&device, &adapter, &model, DenoiserOptions::default())?
+        Denoiser::new(&device, &adapter, &model, options)?
     } else {
         // SAFETY: only the repository's generated kernels are benchmarked;
         // their bounds and workgroup initialization are covered by GPU checks.
-        unsafe { Denoiser::new_unchecked(&device, &adapter, &model, DenoiserOptions::default())? }
+        unsafe { Denoiser::new_unchecked(&device, &adapter, &model, options)? }
     };
     let mut prepared = denoiser.prepare(
         [width, height],
@@ -161,14 +167,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let info = prepared.info();
     println!(
-        "{{\"label\":\"oidn-web(native wgpu)\",\"adapter\":{:?},\"backend\":\"{:?}\",\"width\":{},\"height\":{},\"runtimeChecks\":{},\"kernels\":\"{:?}\",\"tileCount\":{},\"workspaceBytes\":{},\"sharedWeightBytes\":{},\"initializationMs\":{},\"timesMs\":{:?},\"finiteOutput\":true}}",
+        "{{\"label\":\"oidn-web(native wgpu)\",\"adapter\":{:?},\"backend\":\"{:?}\",\"width\":{},\"height\":{},\"runtimeChecks\":{},\"kernels\":\"{:?}\",\"route\":\"{:?}\",\"parts\":{},\"workspaceBytes\":{},\"sharedWeightBytes\":{},\"initializationMs\":{},\"timesMs\":{:?},\"finiteOutput\":true}}",
         adapter.get_info().name,
         adapter.get_info().backend,
         width,
         height,
         checks,
         info.kernels,
-        info.tile_count,
+        info.route,
+        info.parts,
         info.workspace_bytes,
         info.shared_weight_bytes,
         initialization_ms,

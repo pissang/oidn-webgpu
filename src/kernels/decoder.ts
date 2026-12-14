@@ -353,7 +353,7 @@ fn main(@builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id)
     let spatial = workgroupId.x * ${tileM}u +${firstSpatial} (localLinear + load * ${threads}u) / ${tileKBlocks}u;
     let x = spatial % phaseWidth;
     let y = spatial / phaseWidth;
-    let valid = x * 2u + phaseX < params.outputWidth && y * 2u + phaseY < params.${rows ? 'endRow' : 'outputHeight'};
+    let valid = x * 2u + phaseX < params.outputWidth && ${rows ? 'y * 2u + phaseY >= params.firstRow && ' : ''}y * 2u + phaseY < params.${rows ? 'endRow' : 'outputHeight'};
     ${cache(upsampledSource, true)}
     ${cache(skipSource, false)}
   }

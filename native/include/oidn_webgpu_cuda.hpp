@@ -26,7 +26,9 @@ struct image {
 };
 struct images { image color, albedo, normal, output; };
 struct options {
-  uint32_t width = 0, height = 0, max_tile_size = 0;
+  uint32_t width = 0, height = 0;
+  uint32_t max_memory_mb = 0; /* Workspace limit in MiB; 0 = device limits only. */
+  uint32_t max_tile_size = 0; /* Deprecated: fixed rectangular tiles when max_memory_mb is 0. */
   uint32_t slots = 3;
   bool hdr = true;
   uint32_t transfer = OIDNW_TRANSFER_PU;
