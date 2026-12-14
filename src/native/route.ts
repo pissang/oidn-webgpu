@@ -3,17 +3,9 @@ import { OIDN_TILE_ALIGNMENT, planTileGrid, type TilePlan } from '../tileSchedul
 import type { TileFootprint } from '../tileFootprint.js';
 import type { RecordingUNet, StripLimits } from './strips.js';
 
-/**
- * How a native denoise splits the image, resolved from the config at the
- * planner boundary.
- * - `grid`: rectangular tiles of a fixed output edge (config version 1 and
- *   the deprecated `max_tile_size`); 0 runs the whole image.
- * - `auto`: the whole image when it fits, then row strips, then the largest
- *   rectangular tiles that fit. `maxMemoryBytes` bounds the workspace; 0
- *   leaves only the device limits.
- */
+/** Config v1 has no device buffer limits. Its default is a single image. */
 export type NativeTiling =
-  | { kind: 'grid'; maxTileSize: number }
+  | { kind: 'whole' }
   | { kind: 'auto'; limits: StripLimits; maxMemoryBytes: number };
 
 export type NativeRoute =
@@ -30,9 +22,8 @@ export function selectNativeRoute(
   executor: RecordingUNet, width: number, height: number, overlap: number, tiling: NativeTiling
 ): NativeRoute {
   const longest = Math.max(width, height);
-  if (tiling.kind === 'grid') {
-    const grid = planTileGrid(width, height, tiling.maxTileSize || alignUp(longest), overlap);
-    return { route: grid.tiles.length === 1 ? 'whole' : 'tiles', grid };
+  if (tiling.kind === 'whole') {
+    return { route: 'whole', grid: planTileGrid(width, height, alignUp(longest), overlap) };
   }
   const { limits } = tiling;
   const budget = tiling.maxMemoryBytes || Infinity;

@@ -215,7 +215,6 @@ struct state {
     filter_options.hdr = opts.hdr ? 1 : 0;
     filter_options.transfer = opts.transfer;
     filter_options.flags = opts.runtime_checks ? OIDNW_FILTER_RUNTIME_CHECKS : 0;
-    filter_options.max_tile_size = opts.max_tile_size;
     filter_options.binding_cache_capacity = opts.slots;
     filter = gpu::make_filter(context, model, filter_options);
     rebuild_images(opts.width, opts.height);

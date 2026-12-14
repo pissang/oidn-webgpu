@@ -211,22 +211,29 @@ fn memory_limit_selects_the_cheapest_route_that_fits() {
 }
 
 #[test]
-fn deprecated_tile_edge_keeps_rectangular_tiles_unless_memory_is_set() {
-    let name = "rt_hdr_alb_nrm";
-    let size = [3840, 2160];
-    let v1 = plan(name, size, Kernel::SubgroupMatrix, V1(432), DEFAULT_LIMITS);
-    let v2 = plan(name, size, Kernel::SubgroupMatrix, V2 { edge: 432, memory: 0 }, DEFAULT_LIMITS);
-    assert_eq!(route(&v1), (TILES, 45));
-    assert_eq!(route(&v2), (TILES, 45));
-    assert_eq!((workspace(&v1), &v1.shaders), (workspace(&v2), &v2.shaders));
-    assert!(!v2.shaders.iter().any(|s| s.contains("firstRow")));
-    check_output(&v2);
-
-    let ignored = plan(name, size, Kernel::SubgroupMatrix, V2 { edge: 432, memory: 448 }, DEFAULT_LIMITS);
-    let automatic = plan(name, size, Kernel::SubgroupMatrix, memory(448), DEFAULT_LIMITS);
-    assert_eq!(route(&ignored), route(&automatic));
-    assert_eq!((workspace(&ignored), &ignored.shaders), (workspace(&automatic), &automatic.shaders));
-    assert_eq!(route(&plan(name, [960, 540], Kernel::ImplicitGemm, V1(0), DEFAULT_LIMITS)), (WHOLE, 1));
+fn deprecated_tile_edge_does_not_change_the_recorded_program() {
+    let weights = weights("rt_hdr_alb_nrm");
+    for (size, tiling, expected) in [
+        ([960, 540], V1(0), WHOLE),
+        ([960, 540], AUTO, WHOLE),
+        ([3840, 2160], AUTO, STRIPS),
+        ([1920, 1080], memory(48), STRIPS),
+        ([1920, 1080], memory(32), TILES),
+    ] {
+        let record_plan = |tiling| {
+            let words = config(size, Kernel::ImplicitGemm, tiling, DEFAULT_LIMITS, 32768);
+            record(&weights, &words, true).unwrap()
+        };
+        let baseline = record_plan(tiling);
+        assert_eq!(route(&Program::parse(&baseline).unwrap()).0, expected);
+        for edge in [1, 432, u32::MAX] {
+            let legacy = match tiling {
+                V1(_) => V1(edge),
+                V2 { memory, .. } => V2 { edge, memory },
+            };
+            assert!(record_plan(legacy) == baseline, "{size:?} with edge {edge}");
+        }
+    }
 }
 
 #[test]
@@ -250,5 +257,3 @@ fn strips_that_would_need_more_than_four_columns_use_tiles() {
     assert_eq!(route(&program).0, TILES);
     assert_eq!(arena_count(&program), 0);
 }
-
-

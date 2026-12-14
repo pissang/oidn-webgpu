@@ -49,14 +49,14 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
  *     then 3 subgroup-matrix options: double buffering (0 default, 1 off,
  *        2 on), accumulation (0 f32, 1 f16), sub-pixel decoders (0 on, 1 off),
  *     then 4 denoising words: hdr (0/1), transfer (0 PU, 1 log),
- *        maximum tile edge (0 = whole image in v1, automatic in v2),
+ *        reserved tile edge (ignored in both versions),
  *        input scale (f32 bits, 0 = 1).
  *     Version 2 adds the workspace limit in MiB (0 = device limits only),
  *     maxBufferSize, maxStorageBufferBindingSize and
  *     minStorageBufferOffsetAlignment in bytes (saturate to UINT32_MAX). It
  *     runs the whole image when it fits, then row strips, then the largest
- *     rectangular tiles that fit. A nonzero tile edge with a zero workspace
- *     limit, and every version 1 config, run fixed rectangular tiles.
+ *     rectangular tiles that fit. Version 1 lacks device buffer limits
+ *     and always plans the whole image.
  *   program/program_size: receives the program, valid until oidnw_core_reset.
  *
  * Program: little-endian u32 words; strings and byte blobs are a u32 length

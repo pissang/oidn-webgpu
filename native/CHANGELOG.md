@@ -8,6 +8,7 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ### Breaking changes and migration
 
+- **Tile size** — Rust, C, C++ and CUDA still accept `max_tile_size` but ignore all values. Existing binaries can use more memory after upgrading. To bound workspace memory, set `max_memory_mb` in MiB. Pixel counts do not translate directly to MiB.
 - **Rust** — Add `max_memory_mb: 0` to low-level `DenoiseConfig` literals and use `..` in patterns that omit it. Code using `DenoiserOptions::default()` needs no change. The crate still requires `wgpu = "=30.0.1"`.
 - **Standalone planner** — If you read the optional `META` block, update your parser for metadata version 2. Read `route` and `parts` in place of the old tile count, even with a version 1 config. The [program format](include/oidn_webgpu_core.h) remains at version 2.
 - **C and C++** — Existing C ABI 3.0 clients can load the 3.1 library. The new headers require a 3.1 or later 3.x library. Change any CMake package version requirement from 0.2.x to 0.3.0. Rebuild the optional CUDA adapter and its callers together to use the updated `options` layout.
@@ -21,7 +22,7 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 ### Changed
 
 - When the whole workspace exceeds the memory or device limits, eligible FP16 runs try row strips before rectangular tiles. Full-sized input and output buffers must still fit the device limits.
-- Standalone planner config version 2 adds the workspace limit, device buffer limits and storage alignment. Version 1 retains its whole-image and fixed-tile behavior.
+- Standalone planner config version 2 adds the workspace limit, device buffer limits and storage alignment. Both versions ignore the tile edge. Version 1 always plans the whole image. Use version 2 for automatic tiling.
 
 ### Fixed
 
@@ -29,7 +30,7 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ### Deprecated
 
-- `max_memory_mb` supersedes `max_tile_size` in Rust, C and the CUDA adapter. A nonzero edge still selects fixed rectangular tiles when `max_memory_mb` is 0. C ABI 4.0 will remove `max_tile_size`.
+- C ABI 4.0 will remove the deprecated `max_tile_size` field.
 - Rust `DenoiseInfo::tile_count` and C `oidnw_gpu_prepared_info.tile_count` equal `parts`.
 
 ## [0.2.3] - 2026-12-10

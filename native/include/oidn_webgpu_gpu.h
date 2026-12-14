@@ -27,7 +27,7 @@ typedef struct oidnw_gpu_filter_desc {
   uint32_t transfer;
   uint32_t quality; /* oidnw_quality, default HIGH; FAST is explicit opt-in. */
   uint32_t kernel; /* oidnw_kernel, default AUTO. */
-  uint32_t max_tile_size; /* Deprecated. See oidnw_filter_desc. */
+  uint32_t max_tile_size; /* Deprecated and ignored. See oidnw_filter_desc. */
   uint32_t flags; /* OIDNW_FILTER_RUNTIME_CHECKS, enabled by default. */
   uint32_t binding_cache_capacity; /* 1..64, default 8 sets per workspace. */
 } oidnw_gpu_filter_desc;

@@ -178,7 +178,7 @@ Browser scripts drive headless Chrome through `playwright-core`. All of them hon
 | `benchmarks/oidn-sdk/oidn_bench.c` | Official OIDN GPU timing for comparison; usage in the file header. |
 | `oidn-webgpu-bench --weights W --width N --height N` | Native network timing and output dumps (`cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-bench -- ...`). |
 | `node benchmarks/mac-performance.mjs --oidn-library /path/to/libOpenImageDenoise.dylib` | Pinned 0.5.0/current Chrome, Chrome subgroup matrix, `oidn-webgpu (native wgpu)` and official OIDN Metal; Small/Base/Large at 720p, 1080p and 2560x1440. Builds both revisions and native benchmark automatically. |
-| `cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-denoise-bench -- --weights W --width N --height N` | Native GPU-buffer latency including preprocessing and output conversion. Use `--max-memory-mb 256` to limit the workspace to 256 MiB; the output reports the chosen `route` and `parts`. The default uses only the device limits (`--tile` is the deprecated fixed tile edge). Runtime checks are off by default. `--runtime-checks` enables them. `--output PATH` saves packed RGBA32F output after timing. |
+| `cargo run --release --manifest-path native/Cargo.toml --bin oidn-webgpu-denoise-bench -- --weights W --width N --height N` | Native GPU-buffer latency including preprocessing and output conversion. Use `--max-memory-mb 256` to limit the workspace to 256 MiB; the output reports the chosen `route` and `parts`. The default uses only the device limits (`--tile` is accepted and ignored). Runtime checks are off by default. `--runtime-checks` enables them. `--output PATH` saves packed RGBA32F output after timing. |
 | `node scripts/*GpuCheck.mjs` | Correctness checks in Chrome: kernels against CPU references, input/output sanitizing (`sanitizeGpuCheck.mjs`), and byte-for-byte comparisons of tiled and whole-image output (`tileGpuCheck.mjs`). |
 
 Each script's header comment lists its options.
@@ -217,7 +217,7 @@ MTL_DEBUG_LAYER=1 native/target/release/examples/metal_interop --frames 1000 --c
 | `--frames` | integer | `1000` | 1..=100000 executions; validation flags must fit in 256 MiB |
 | `--size` | integer | `16` | Square image edge, 1..=1024 pixels |
 | `--weights` | path | Small HDR color/albedo/normal model | TZA model with three inputs |
-| `--tile` | integer | `0` | Fixed rectangular tile edge; follows the deprecated `max_tile_size` |
+| `--tile` | integer | `0` | Deprecated and ignored |
 | `--shared-queue` | flag | off | Share the native producer queue; CPU queue access remains serialized by the single submitting thread |
 | `--fp32` | flag | off | Disable FP16 on the imported device |
 | `--c-api` | flag | off | Exercise exported GPU C functions against the serialized Rust oracle, with 8 pending submissions, 3 cached binding sets, queue-lock callbacks and in-flight C handle release |
@@ -241,7 +241,7 @@ The standalone [Objective-C consumer](../native/examples/metal_gpu.m) uses the s
 
 The platform C contracts, creation options and native ownership rules are in the [GPU C API guide](../native/README.md#gpu-c-api). `native/examples/vulkan_gpu.cpp` and `dx12_gpu.cpp` are independent DLL consumers. Native shaders produce color/albedo/normal, and a native consumer compares all output bits with serial executions. Only integer validation flags reach the CPU. Shader assets are built by `interop_shaders`; the package includes SPIR-V and the host HLSL source so consumers need no Rust or Node runtime.
 
-`native/examples/vulkan_interop.rs` and `dx12_interop.rs` additionally compare formal C submissions with serial `PreparedDenoise` references on the same device, precision, kernel and runtime-check configuration. They rotate three buffer sets at offset 256, change contents and input scale on slot reuse, and cover partial 31×31 images with tile edge 16. Native command/descriptor retirement has a 64-pair bound. The C pending queue and binding cache have their own bounds. These correctness protocols use artificial delays and establish no performance result.
+`native/examples/vulkan_interop.rs` and `dx12_interop.rs` additionally compare formal C submissions with serial `PreparedDenoise` references on the same device, precision, kernel and runtime-check configuration. They rotate three buffer sets at offset 256, change contents and input scale on slot reuse, and cover partial 31×31 images. Native command/descriptor retirement has a 64-pair bound. The C pending queue and binding cache have their own bounds. These correctness protocols use artificial delays and establish no performance result.
 
 #### Backend boundaries
 
@@ -282,7 +282,7 @@ cargo test --manifest-path native/Cargo.toml backpressure_and_failed_batch -- --
 
 The runner defaults to the actual DLL C++ consumer. `-RustOracle` builds the source-only `interop-validation` feature for DX12 so its serial Rust reference uses the exact C device. That feature adds no C exports and does not change shader checks. `-Prototype` selects the original Rust path. `-SkipBuild` reuses existing artifacts; do not use it after source changes. Different protocols/settings should use distinct `-OutputDirectory` values; each directory contains its own `consumer/` executable, DLL and shader assets.
 
-The six cases are Small/Base at 16×16 and Large at 31×31 with tile edge 16, in FP16 and FP32. Vulkan Base shares the producer queue; other Vulkan cases use a dedicated queue. DX12 always uses a dedicated library queue. `-Unchecked` explicitly disables bounds checks and workgroup initialization; defaults remain checked. `-NoDebug` is a DX12 diagnostic mode and supplies no debug validation evidence. The runner saves arguments, source/header/executable/DLL/model hashes, drivers, SDK environment, stdout, stderr and timeout/exit status as JSON under `.native-build/interop`. Timed-out or interrupted processes are not passes.
+The six cases are Small/Base at 16×16 and Large at 31×31, in FP16 and FP32. Vulkan Base shares the producer queue; other Vulkan cases use a dedicated queue. DX12 always uses a dedicated library queue. `-Unchecked` explicitly disables bounds checks and workgroup initialization; defaults remain checked. `-NoDebug` is a DX12 diagnostic mode and supplies no debug validation evidence. The runner saves arguments, source/header/executable/DLL/model hashes, drivers, SDK environment, stdout, stderr and timeout/exit status as JSON under `.native-build/interop`. Timed-out or interrupted processes are not passes.
 
 #### Recorded correctness and diagnostics
 

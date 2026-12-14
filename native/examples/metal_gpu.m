@@ -80,7 +80,6 @@ int main(int argc, const char **argv) {
     if (oidnw_gpu_model_input_count(model) != 3) { fprintf(stderr, "three-input model required\n"); return 1; }
     oidnw_gpu_filter_desc filter_desc;
     oidnw_gpu_filter_desc_default(&filter_desc);
-    filter_desc.max_tile_size = 16;
     oidnw_gpu_filter *filter = NULL;
     check(oidnw_gpu_filter_create(device, model, &filter_desc, &filter, error_text, sizeof error_text));
     oidnw_gpu_model_destroy(model);
@@ -131,7 +130,7 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "invalid output at pixel %lu\n", (unsigned long)i); return 1;
     }
     check(oidnw_gpu_device_destroy(device, error_text, sizeof error_text));
-    printf("{\"api\":\"Metal C\",\"sequence\":%" PRIu64 ",\"width\":31,\"height\":31,\"tile\":16,\"valid_output\":true}\n", sequence);
+    printf("{\"api\":\"Metal C\",\"sequence\":%" PRIu64 ",\"width\":31,\"height\":31,\"valid_output\":true}\n", sequence);
   }
   return 0;
 }

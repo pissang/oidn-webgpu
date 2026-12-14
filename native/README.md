@@ -191,7 +191,7 @@ let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
 | `hdr` | `bool` | `true` | `false` for LDR weights |
 | `transfer` | `Transfer` | `Transfer::Pu` | `Transfer::Log` for RTLightmap HDR weights |
 | `max_memory_mb` | `u32` | `0` | Workspace limit in MiB, excluding images and shared weights. `0` uses only device limits. See [execution routes](#execution-routes). |
-| `max_tile_size` | `u32` | `0` | Deprecated. `0` selects automatic routing. A value of 16..=16384 sets the maximum tile edge in pixels, rounded down to a multiple of 16. A nonzero `max_memory_mb` overrides this field. |
+| `max_tile_size` | `u32` | `0` | Deprecated and ignored since 0.3.0. Use `max_memory_mb` to limit the workspace. |
 | `kernel` | `Kernel` | `Kernel::Auto` | AUTO selects matrix or implicit GEMM as above; `ImplicitGemm` and `Direct` select those paths explicitly |
 | `quality` | `Quality` | `Quality::High` | `High`/`Balanced` use f32 matrix accumulation; `Quality::Fast` explicitly selects f16 accumulation when supported, with lower precision |
 
@@ -373,7 +373,7 @@ A quarantined context can hold submissions whose outcome is unknown, so normal d
 | `transfer` | enum | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |
 | `quality` | enum | `OIDNW_QUALITY_HIGH` | `HIGH`/`BALANCED` use f32 matrix accumulation; `FAST` explicitly enables f16 accumulation |
 | `kernel` | enum | `OIDNW_KERNEL_AUTO` | `AUTO` uses subgroup matrix when enabled on the device, otherwise implicit GEMM. `IMPLICIT_GEMM`, `DIRECT` and `SUBGROUP_MATRIX` select a path; `SUBGROUP_MATRIX` returns `UNAVAILABLE` if not enabled |
-| `max_tile_size` | u32 | `0` | Deprecated; same as the Rust field |
+| `max_tile_size` | u32 | `0` | Deprecated and ignored |
 | `flags` | bitmask | `OIDNW_FILTER_RUNTIME_CHECKS` | `0` disables shader runtime checks, which can be faster |
 | `binding_cache_capacity` | u32 | `8` | 1..=64 cached image binding sets per workspace |
 
@@ -495,7 +495,7 @@ cmake --build .native-build/dx12-examples --config Release --target dx12_gpu
 .native-build/dx12-examples/Release/dx12_gpu.exe weights/rt_hdr_alb_nrm_small.tza .native-build/package/examples/shaders 1000 16 0 0 0 0
 ```
 
-The Windows hosts' arguments after the shader directory are frame count, image edge, tile edge, FP32 (`0`/`1`), shared queue (Vulkan; `0` on DX12) and shader runtime checks (`0`/`1`). They select the adapter whose name contains `OIDNW_INTEROP_ADAPTER` (default `RTX 4060`); on other hardware, set it to part of your GPU's name. The Vulkan host additionally needs Vulkan 1.3 and three graphics/compute queues in one family; this is an example requirement, not a library one. Set `WGPU_GPU_BASED_VALIDATION=1` to enable DX12 GPU validation. Known Naga workgroup/ArrayStride diagnostics are counted separately from other validation errors; a nonzero known count is not clean shader validation. These runs include deliberate delays and are not benchmarks.
+The Windows hosts' arguments after the shader directory are frame count, image edge, legacy tile edge (ignored), FP32 (`0`/`1`), shared queue (Vulkan; `0` on DX12) and shader runtime checks (`0`/`1`). They select the adapter whose name contains `OIDNW_INTEROP_ADAPTER` (default `RTX 4060`); on other hardware, set it to part of your GPU's name. The Vulkan host additionally needs Vulkan 1.3 and three graphics/compute queues in one family; this is an example requirement, not a library one. Set `WGPU_GPU_BASED_VALIDATION=1` to enable DX12 GPU validation. Known Naga workgroup/ArrayStride diagnostics are counted separately from other validation errors; a nonzero known count is not clean shader validation. These runs include deliberate delays and are not benchmarks.
 
 ## CUDA on Windows
 
@@ -558,7 +558,7 @@ Check every `int32_t` status (`OIDNW_OK` = 0); [`examples/denoise.c`](examples/d
 | `transfer` | enum | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |
 | `quality` | enum | `OIDNW_QUALITY_HIGH` | `FAST` uses f16 accumulation in subgroup-matrix kernels |
 | `kernel` | enum | `OIDNW_KERNEL_AUTO` | `AUTO` uses subgroup-matrix kernels with cooperative matrices, otherwise implicit GEMM. `IMPLICIT_GEMM`, `DIRECT` and `SUBGROUP_MATRIX` select a path |
-| `max_tile_size` | u32 | `0` | Deprecated; same as the Rust field |
+| `max_tile_size` | u32 | `0` | Deprecated and ignored |
 | `input_scale` | float | `1.0` | Positive finite scale applied to HDR color before the transfer; zero is rejected |
 | `flags` | bitmask | `0` | `OIDNW_FILTER_RUNTIME_CHECKS` enables shader bounds checks (off by default); unknown bits return `OIDNW_ERROR_INVALID_ARGUMENT` |
 
@@ -572,7 +572,7 @@ The denoiser tries these routes in order until the workspace fits both the devic
 2. For eligible FP16 cooperative-matrix and implicit GEMM kernels, process row strips in up to four columns. Strip workspaces have an additional 448 MiB ceiling.
 3. Use rectangular tiles. Preparation fails if no layout fits.
 
-Each concurrent workspace has its own limit. Budget separately for [full-sized images](#image-contract), shared weights, temporary uploads and driver overhead. A smaller limit can increase processing time. The deprecated [tile edge](#options) can still force rectangular tiles.
+Each concurrent workspace has its own limit. Budget separately for [full-sized images](#image-contract), shared weights, temporary uploads and driver overhead. A smaller limit can increase processing time. If you previously set a tile edge, set a memory limit to avoid a larger workspace when upgrading.
 
 In C, chain an `oidnw_memory_desc` to the CPU or GPU filter description before creating the filter.
 
@@ -690,7 +690,7 @@ cargo +stable-x86_64-pc-windows-msvc run --release --target x86_64-pc-windows-ms
 | `--matrix` | off | Require cooperative matrices; use Vulkan on Windows |
 | `--unchecked` | off | Disable shader runtime checks |
 | `--max-memory-mb N` | `0` | Workspace limit in MiB |
-| `--tile N` | `0` | Deprecated fixed rectangular tile edge |
+| `--tile N` | `0` | Deprecated and ignored |
 | `--warmup N`, `--runs N` | `5`, `21` | Warm-ups 0..=10000; measured executions 1..=10000 |
 | `--input-dir DIR` | generated | Load raw RGBA32F inputs |
 | `--inspect-model PATH` | — | Load the model without a GPU (used by CI) |
@@ -708,7 +708,7 @@ Copy-Item "$package/lib/oidn_webgpu.dll" $work
 & "$work/validate_windows.exe" weights/rt_hdr_calb_cnrm_large.tza 257 259 2 3 0 0 5 21 "$work/output.f32"
 ```
 
-Pass weights, width, height, backend (`2` Vulkan, `3` DX12), kernel (`0` auto, `1` implicit GEMM, `2` direct, `3` subgroup matrix), runtime checks (`0`/`1`), maximum tile size (`0` = automatic), warm-ups, timed samples, output path and an optional input directory, in that order. Set `OIDNW_EXPECT_ADAPTER` to a name substring such as `RTX 4060` to fail if another GPU is selected.
+Pass weights, width, height, backend (`2` Vulkan, `3` DX12), kernel (`0` auto, `1` implicit GEMM, `2` direct, `3` subgroup matrix), runtime checks (`0`/`1`), legacy tile size (ignored), warm-ups, timed samples, output path and an optional input directory, in that order. Set `OIDNW_EXPECT_ADAPTER` to a name substring such as `RTX 4060` to fail if another GPU is selected.
 
 The packaged `examples/CMakeLists.txt` also builds `denoise`, `plan` and, on Windows, `validate_windows`, and installs them with their shared library:
 

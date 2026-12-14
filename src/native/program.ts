@@ -77,14 +77,13 @@ export function recordNetwork(tza: Uint8Array, config: Uint8Array): Uint8Array {
  * the network and output processing (see `denoise.ts`). Config: the network
  * config with width and height of the image, followed after the
  * subgroup-matrix options by:
- *   hdr (0/1), HDR transfer (0 PU, 1 log), maximum tile edge (0 = whole image),
+ *   hdr (0/1), HDR transfer (0 PU, 1 log), reserved tile edge (ignored),
  *   input scale (f32 bits; 0 = 1).
  * Version 2 adds the maximum workspace in MiB (0 = device limits only),
  * maxBufferSize, maxStorageBufferBindingSize and
  * minStorageBufferOffsetAlignment in bytes (limits saturated to u32). It
- * picks the whole image, row strips or rectangular tiles to fit them. A
- * nonzero tile edge with a zero workspace limit keeps fixed rectangular
- * tiles, as version 1 does.
+ * picks the whole image, row strips or rectangular tiles to fit them.
+ * Version 1 always uses the whole image.
  * Inputs are color, then albedo and normal for auxiliary models, as RGBA f32
  * images; the external output is an RGBA f32 image (color alpha preserved).
  */
@@ -108,8 +107,7 @@ export function recordDenoise(tza: Uint8Array, config: Uint8Array): Uint8Array {
 
 // Normalizes both config versions and the deprecated tile edge.
 function denoiseTiling(words: Uint32Array, next: number): NativeTiling {
-  const maxTileSize = words[next + 2];
-  if (words[0] === 1 || (maxTileSize !== 0 && words[next + 4] === 0)) return { kind: 'grid', maxTileSize };
+  if (words[0] === 1) return { kind: 'whole' };
   if (!words[next + 5] || !words[next + 6] || !words[next + 7]) {
     throw new Error('Native denoise config requires buffer limits and storage alignment');
   }

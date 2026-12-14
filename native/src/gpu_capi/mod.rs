@@ -112,12 +112,6 @@ pub const OIDNW_ROUTE_WHOLE: u32 = 1;
 pub const OIDNW_ROUTE_STRIPS: u32 = 2;
 pub const OIDNW_ROUTE_TILES: u32 = 3;
 
-// The ABI keeps the deprecated field; it still selects fixed rectangular tiles.
-#[allow(deprecated)]
-fn set_max_tile_size(options: &mut DenoiserOptions, edge: u32) {
-    options.max_tile_size = edge;
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RouteInfo {
@@ -1053,7 +1047,6 @@ pub unsafe extern "C" fn oidnw_gpu_filter_create(
                     Transfer::Log
                 };
                 options.max_memory_mb = max_memory_mb;
-                set_max_tile_size(&mut options, desc.max_tile_size);
                 options.kernel = filter_kernel(runtime.context.device.features(), desc.kernel)?;
                 options.quality = match desc.quality {
                     OIDNW_QUALITY_FAST => crate::Quality::Fast,

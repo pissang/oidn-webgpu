@@ -1,7 +1,7 @@
 //! Full-image GPU-buffer latency; preprocessing and output conversion included.
 //! Upload/download and preparation are outside the measured executions.
 //! --weights PATH --width 512 --height 512 [--warmup 3] [--runs 7]
-//! [--max-memory-mb 0] [--tile 0 (deprecated)] [--kernel auto|implicit-gemm] [--runtime-checks] [--output image.rgba.f32]
+//! [--max-memory-mb 0] [--tile 0 (ignored)] [--kernel auto|implicit-gemm] [--runtime-checks] [--output image.rgba.f32]
 use oidn_webgpu::{DenoiseBuffers, DenoiseParams, Denoiser, DenoiserOptions, Model};
 use std::time::{Duration, Instant};
 

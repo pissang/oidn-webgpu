@@ -291,7 +291,7 @@ Construction and metadata/view getters throw on failure. Enqueue, acquire, relea
 | --- | --- | --- | --- |
 | `width`, `height` | `uint32_t` | `0` | Required image dimensions, 1..16384; device and workspace limits also apply |
 | `max_memory_mb` | `uint32_t` | `0` | Workspace limit in MiB; see [execution routes](../README.md#execution-routes) |
-| `max_tile_size` | `uint32_t` | `0` | Deprecated GPU filter tile edge |
+| `max_tile_size` | `uint32_t` | `0` | Deprecated and ignored. Use `max_memory_mb`. |
 | `slots` | `uint32_t` | `3` | Fixed pool capacity, 1..64 image sets |
 | `hdr` | `bool` | `true` | `false` for LDR weights |
 | `transfer` | `uint32_t` | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |
@@ -360,7 +360,7 @@ Tasks and image leases are move-only. Tasks expose `accepted()`, `sequence()`, `
 - `drain(timeout_ns)` waits for accepted work and recorded retirement. It returns `busy` for held shared leases. `close(timeout_ns)` additionally requires released task handles and closes the core context. Nanosecond timeout zero queries once; `UINT64_MAX` waits indefinitely. Timeout or busy preserves all resources, so release/drain and retry close. Successful close is idempotent.
 - Adapter, task and lease owners retain their common context. Destroying the outer adapter does not invalidate surviving children. Last-owner cleanup drains accepted work and can block. Failed cleanup terminates instead of freeing resources whose GPU use is uncertain. Real device-loss recovery is not implemented.
 
-Pool memory includes four shared image allocations per slot, CUDA mappings/events, per-slot fences, backend weights and the prepared tiled workspace. Allocation size can exceed logical image size because of DX12 heap alignment. Ordinary mode also needs the caller's input/output allocations. `stats()` reports shared allocation bytes and bridge copy bytes/enqueues; it excludes model/workspace memory and application copies. `info()` reports the loaded core DLL path, C ABI version, SDK version, compiler and immutable `workspace` information described in the [filter guide](../README.md#filter-options).
+Pool memory includes four shared image allocations per slot, CUDA mappings/events, per-slot fences, backend weights and the prepared workspace. Allocation size can exceed logical image size because of DX12 heap alignment. Ordinary mode also needs the caller's input/output allocations. `stats()` reports shared allocation bytes and bridge copy bytes/enqueues; it excludes model/workspace memory and application copies. `info()` reports the loaded core DLL path, C ABI version, SDK version, compiler and immutable `workspace` information described in the [filter guide](../README.md#filter-options).
 
 ## Vulkan preflight
 

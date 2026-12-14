@@ -54,7 +54,7 @@ impl fmt::Display for Error {
                 available,
             } => write!(
                 f,
-                "{resource} requires {required} bytes, {limit:?} allows {available}; request higher limits or use smaller tiles/images"
+                "{resource} requires {required} bytes, {limit:?} allows {available}; request higher limits or use smaller images"
             ),
         }
     }
@@ -173,9 +173,8 @@ pub struct DenoiserOptions {
     /// the device limits. Preparation runs the whole image when it fits, then
     /// row strips (at most 448 MiB), then the largest rectangular tiles that fit.
     pub max_memory_mb: u32,
-    /// Fixed rectangular tile edge, 16..=16384 rounded down to a multiple of
-    /// 16; 0 (default) = automatic. Ignored when `max_memory_mb` is nonzero.
-    #[deprecated(note = "use max_memory_mb; a nonzero edge disables row strips")]
+    /// Retained for compatibility. All values are ignored.
+    #[deprecated(note = "ignored since 0.3.0; use max_memory_mb to limit workspace memory")]
     pub max_tile_size: u32,
     /// AUTO selects subgroup matrix when enabled, otherwise implicit GEMM.
     /// Explicit SubgroupMatrix requires the cooperative-matrix device feature.
@@ -385,13 +384,6 @@ impl Denoiser {
         if device.adapter_info() != adapter.get_info() {
             return Err(Error::InvalidArgument("adapter must match device".into()));
         }
-        #[allow(deprecated)]
-        let max_tile_size = options.max_tile_size;
-        if options.max_memory_mb == 0 && max_tile_size != 0 && !(16..=16384).contains(&max_tile_size) {
-            return Err(Error::InvalidArgument(
-                "max_tile_size must be 0 or in 16..=16384".into(),
-            ));
-        }
         select_kernel(device.features(), options.kernel)?;
         Ok(Self {
             device: device.clone(),
@@ -428,15 +420,13 @@ impl Denoiser {
     }
     fn plan_for_size(&self, [width, height]: [u32; 2]) -> Result<crate::Program> {
         let device = &self.device;
-        #[allow(deprecated)]
-        let max_tile_size = self.options.max_tile_size;
         let config = NetworkConfig {
             kernel: select_kernel(device.features(), self.options.kernel)?,
             f16_accumulation: self.options.quality == Quality::Fast,
             denoise: Some(DenoiseConfig {
                 hdr: self.options.hdr,
                 log_transfer: self.options.transfer == Transfer::Log,
-                max_tile_size,
+                max_tile_size: 0,
                 input_scale: 1.0,
                 max_memory_mb: self.options.max_memory_mb,
             }),
@@ -1055,12 +1045,11 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
 
-        // Tiled execution uses the same transfer and preserves odd-sized
-        // image boundaries. Compare against the existing low-level executor.
-        let mut tiled_options = DenoiserOptions::default();
-        set_max_tile_size(&mut tiled_options, 16);
-        let mut tiled = Denoiser::new(&device, &adapter, &model, tiled_options).unwrap();
-        let mut tiled = tiled.prepare(size, bindings).unwrap();
+        // A legacy edge must have no effect on routing or exposure.
+        let mut legacy_options = DenoiserOptions::default();
+        set_max_tile_size(&mut legacy_options, u32::MAX);
+        let mut legacy = Denoiser::new(&device, &adapter, &model, legacy_options).unwrap();
+        let mut legacy = legacy.prepare(size, bindings).unwrap();
         let config = NetworkConfig {
             kernel: Kernel::ImplicitGemm,
             denoise: Some(DenoiseConfig {
@@ -1085,7 +1074,7 @@ mod tests {
         }
         .unwrap();
         let mut encoder = device.create_command_encoder(&Default::default());
-        tiled.encode(&mut encoder, DenoiseParams { input_scale: 0.5 }).unwrap();
+        legacy.encode(&mut encoder, DenoiseParams { input_scale: 0.5 }).unwrap();
         reference.encode(&queue, &mut encoder);
         queue.submit([encoder.finish()]);
         assert_eq!(
@@ -1119,20 +1108,20 @@ mod tests {
         let snapshot_b = image();
         let mut encoder = device.create_command_encoder(&Default::default());
         assert!(matches!(
-            tiled.encode(&mut encoder, DenoiseParams { input_scale: f32::NAN }),
+            legacy.encode(&mut encoder, DenoiseParams { input_scale: f32::NAN }),
             Err(Error::InvalidArgument(_))
         ));
-        tiled.encode(&mut encoder, DenoiseParams { input_scale: 0.5 }).unwrap();
+        legacy.encode(&mut encoder, DenoiseParams { input_scale: 0.5 }).unwrap();
         encoder.copy_buffer_to_buffer(&output, 0, &snapshot_a, 0, bytes);
-        tiled.encode(&mut encoder, DenoiseParams { input_scale: 2.0 }).unwrap();
+        legacy.encode(&mut encoder, DenoiseParams { input_scale: 2.0 }).unwrap();
         encoder.copy_buffer_to_buffer(&output, 0, &snapshot_b, 0, bytes);
         queue.submit([encoder.finish()]);
         assert_eq!(download(&device, &queue, &snapshot_a, bytes), half);
         assert_eq!(download(&device, &queue, &snapshot_b, bytes), double);
-        assert_eq!(tiled.info().precision, crate::Precision::Fp32);
-        assert_eq!((tiled.info().route, tiled.info().parts), (Route::Tiles, 4));
-        assert!(tiled.info().kernels.contains(&KernelPath::ImplicitGemm));
-        assert!(tiled.info().workspace_bytes > 0 && tiled.info().shared_weight_bytes > 0);
+        assert_eq!(legacy.info().precision, crate::Precision::Fp32);
+        assert_eq!((legacy.info().route, legacy.info().parts), (Route::Whole, 1));
+        assert!(legacy.info().kernels.contains(&KernelPath::ImplicitGemm));
+        assert!(legacy.info().workspace_bytes > 0 && legacy.info().shared_weight_bytes > 0);
 
         // A model clone on the same device reuses physical weight allocations,
         // while its prepared workspace remains independent.

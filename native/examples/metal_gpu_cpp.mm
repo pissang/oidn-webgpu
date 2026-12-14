@@ -64,7 +64,6 @@ int main(int argc, const char **argv) {
       if (oidnw_gpu_model_input_count(model.get()) != 3)
         throw std::runtime_error("three-input model required");
       auto options = oidnw::gpu::filter_options();
-      options.max_tile_size = 16;
       auto filter = oidnw::gpu::make_filter(device, model, options);
       oidnw_gpu_images images = {{imported[0].get(), offset}, {imported[1].get(), offset},
           {imported[2].get(), offset}, {imported[3].get(), offset}};
@@ -114,7 +113,7 @@ int main(int argc, const char **argv) {
         fprintf(stderr, "invalid output at pixel %lu\n", (unsigned long)i); return 1;
       }
       check(device.close(0));
-      printf("{\"api\":\"Metal C++\",\"sequence\":%" PRIu64 ",\"width\":31,\"height\":31,\"tile\":16,\"valid_output\":true}\n", submitted.sequence);
+      printf("{\"api\":\"Metal C++\",\"sequence\":%" PRIu64 ",\"width\":31,\"height\":31,\"valid_output\":true}\n", submitted.sequence);
     } catch (const std::exception &error) {
       fprintf(stderr, "%s\n", error.what());
       return 1;

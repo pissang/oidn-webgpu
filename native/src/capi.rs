@@ -374,7 +374,7 @@ fn network_config(
         denoise: Some(DenoiseConfig {
             hdr: desc.hdr != 0,
             log_transfer: desc.transfer == OIDNW_TRANSFER_LOG,
-            max_tile_size: desc.max_tile_size,
+            max_tile_size: 0,
             input_scale: desc.input_scale,
             max_memory_mb,
         }),

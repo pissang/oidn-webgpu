@@ -171,16 +171,17 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
             ..Default::default()
         }))
         .unwrap();
-        for (weights, [width, height], tile_sizes) in [
-            ("rt_hdr_alb_nrm_small", [256_u32, 71], [128_u32, 64]),
-            ("rt_hdr_alb_nrm_small", [71, 256], [128, 64]),
-            ("rt_hdr_alb_nrm", [317, 283], [128, 64]),
-            ("rt_hdr_alb_nrm", [959, 541], [432, 320]),
-            ("rt_hdr_calb_cnrm_large", [960, 540], [320, 288]),
+        let precision_factor = if features.contains(wgpu::Features::SHADER_F16) { 1 } else { 2 };
+        for (weights, [width, height], budgets) in [
+            ("rt_hdr_alb_nrm_small", [256_u32, 71], &[][..]),
+            ("rt_hdr_alb_nrm_small", [71, 256], &[]),
+            ("rt_hdr_alb_nrm", [317, 283], &[]),
+            ("rt_hdr_alb_nrm", [959, 541], &[32_u32, 64]),
+            ("rt_hdr_calb_cnrm_large", [960, 540], &[64, 96]),
         ] {
             let path = format!("{}/../weights/{weights}.tza", env!("CARGO_MANIFEST_DIR"));
             let model = Model::from_tza(&std::fs::read(path).unwrap()).unwrap();
-            let run = |size: [u32; 2], max_tile_size| {
+            let run = |size: [u32; 2], max_memory_mb| {
                 let [w, h] = size;
                 let mut images = [Vec::new(), Vec::new(), Vec::new()];
                 for y in 0..h {
@@ -209,11 +210,7 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                     wgpu::BufferUsages::COPY_SRC,
                 );
                 let mut options = DenoiserOptions::default();
-                // Fixed rectangular tiles stay available through the deprecated edge.
-                #[allow(deprecated)]
-                {
-                    options.max_tile_size = max_tile_size;
-                }
+                options.max_memory_mb = max_memory_mb;
                 let mut denoiser = Denoiser::new(&device, &adapter, &model, options).unwrap();
                 let mut prepared = denoiser
                     .prepare(
@@ -227,12 +224,12 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                     )
                     .unwrap();
                 assert_eq!(prepared.size(), size);
-                assert_eq!(
-                    prepared.info().parts,
-                    if max_tile_size == 0 { 1 } else {
-                        w.div_ceil(max_tile_size) * h.div_ceil(max_tile_size)
-                    }
-                );
+                if max_memory_mb == 0 {
+                    assert_eq!(prepared.info().route, oidn_webgpu::Route::Whole);
+                } else {
+                    assert!(prepared.info().parts > 1);
+                    assert!(prepared.info().workspace_bytes <= u64::from(max_memory_mb) << 20);
+                }
                 let mut encoder = device.create_command_encoder(&Default::default());
                 prepared
                     .encode(&mut encoder, DenoiseParams::default().with_input_scale(0.5))
@@ -242,8 +239,8 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
             };
             let aligned = [width.next_multiple_of(16), height.next_multiple_of(16)];
             let expected = run(aligned, 0);
-            for tile_size in [0, tile_sizes[0], tile_sizes[1]] {
-                let actual = run([width, height], tile_size);
+            for budget in std::iter::once(0).chain(budgets.iter().map(|mb| mb * precision_factor)) {
+                let actual = run([width, height], budget);
                 for y in 0..height {
                     for x in 0..width {
                         let i = ((y * width + x) * 4) as usize;
@@ -251,7 +248,7 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                         let pixel = &actual[i..i + 4];
                         for (channel, (a, b)) in pixel.iter().zip(&expected[j..j + 4]).enumerate() {
                             assert_eq!(a.to_bits(), b.to_bits(),
-                                "{weights} {features:?} {width}x{height} tile {tile_size} pixel ({x}, {y}) channel {channel}: {a} vs {b}"
+                                "{weights} {features:?} {width}x{height} {budget} MiB pixel ({x}, {y}) channel {channel}: {a} vs {b}"
                             );
                         }
                         assert!(pixel.iter().all(|v| v.is_finite()));

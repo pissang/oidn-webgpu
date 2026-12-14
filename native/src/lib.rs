@@ -91,8 +91,7 @@ pub struct DenoiseConfig {
     pub hdr: bool,
     /// HDR transfer: PU (false) or log (true, RTLightmap models).
     pub log_transfer: bool,
-    /// Fixed rectangular tile edge when `max_memory_mb` is 0; 0 lets the
-    /// planner choose the whole image, row strips or rectangular tiles.
+    /// Deprecated and ignored. Set to 0 and use `max_memory_mb` for a workspace limit.
     pub max_tile_size: u32,
     /// Scale applied to HDR color before the transfer (1 when 0).
     pub input_scale: f32,
@@ -449,7 +448,8 @@ fn config_words(device: &wgpu::Device, adapter: &wgpu::Adapter, config: &Network
     if let Some(denoise) = &config.denoise {
         words.extend([
             denoise.hdr as u32, denoise.log_transfer as u32,
-            denoise.max_tile_size, denoise.input_scale.to_bits(), denoise.max_memory_mb,
+            0, // Reserved tile edge in the planner config.
+            denoise.input_scale.to_bits(), denoise.max_memory_mb,
         ]);
         let limits = device.limits();
         words.push(limits.max_buffer_size.min(u32::MAX as u64) as u32);

@@ -278,7 +278,7 @@ mod metal {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|a| a == "--help") {
             println!(
-                "metal_interop [--frames N] [--size N] [--weights PATH] [--shared-queue] [--fp32] [--tile N] [--c-api] [--staged-waits] [--trace]\nDefaults: 1000 frames, 16x16, Small HDR model, dedicated queue, FP16 if available, whole image\n--c-api uses exported GPU C functions; --staged-waits disables strict gating for diagnostics; --trace prints CPU submission timestamps"
+                "metal_interop [--frames N] [--size N] [--weights PATH] [--shared-queue] [--fp32] [--tile N (ignored)] [--c-api] [--staged-waits] [--trace]\nDefaults: 1000 frames, 16x16, Small HDR model, dedicated queue, FP16 if available, whole image\n--c-api uses exported GPU C functions; --staged-waits disables strict gating for diagnostics; --trace prints CPU submission timestamps"
             );
             return Ok(());
         }
@@ -380,7 +380,6 @@ mod metal {
         // Validation flags only; image allocations are private and never CPU mapped.
         unsafe { checks.contents().as_ptr().write_bytes(0xff, report_bytes) };
         let mut options = DenoiserOptions::default();
-        // Fixed rectangular tiles exercise the multi-part schedule at small sizes.
         #[allow(deprecated)]
         {
             options.max_tile_size = tile;

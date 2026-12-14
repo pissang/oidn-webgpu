@@ -101,10 +101,8 @@ typedef struct oidnw_filter_desc {
   uint32_t quality;
   /* oidnw_kernel (default auto). */
   uint32_t kernel;
-  /* Deprecated since 3.1: chain an oidnw_memory_desc instead. A nonzero
-   * value (16..16384, rounded down to a multiple of 16) runs fixed
-   * rectangular tiles of that output edge; ignored when the memory
-   * extension sets a nonzero max_memory_mb. 0 (default) = automatic. */
+  /* Deprecated and ignored since 3.1. Chain an oidnw_memory_desc to
+   * limit the workspace. Existing callers may leave this field unchanged. */
   uint32_t max_tile_size;
   /* Positive finite scale applied to HDR color before the transfer (default 1). */
   float input_scale;

@@ -61,11 +61,10 @@ impl Options {
         }
         if !(1..=100_000).contains(&result.frames)
             || !(1..=1024).contains(&result.size)
-            || (result.tile != 0 && !(16..=16384).contains(&result.tile))
             || result.frames as u64 * result.size as u64 * result.size as u64 * 16
                 > 256 * 1024 * 1024
         {
-            return Err("invalid frames/size/tile or validation flags exceed 256 MiB".into());
+            return Err("invalid frames/size or validation flags exceed 256 MiB".into());
         }
         Ok(result)
     }
