@@ -10,8 +10,9 @@ import { hdrForwardWGSL, hdrInverseWGSL, type HDRTransfer } from '../hdrTransfer
 import { sanitizeWGSL } from '../sanitize.js';
 import type { ValidatedUNetModel } from '../modelSpec.js';
 import type { NativeUNetPrecision } from '../nativeUNetCore.js';
-import { OIDN_TILE_ALIGNMENT, planTileGrid, tileOverlap } from '../tileScheduler.js';
-import type { RecordingUNet, StripLimits } from './strips.js';
+import { tileOverlap, type TilePlan } from '../tileScheduler.js';
+import { selectNativeRoute, type NativeTiling } from './route.js';
+import type { RecordingUNet } from './strips.js';
 import type { RecordedBuffer, RecordingDevice } from './recordingDevice.js';
 
 export interface NativeDenoiseOptions {
@@ -19,10 +20,8 @@ export interface NativeDenoiseOptions {
   height: number;
   hdr: boolean;
   transfer: HDRTransfer;
-  /** Maximum output tile edge; 0 denoises the whole image as one tile. */
-  maxTileSize: number;
   inputScale: number;
-  limits?: StripLimits;
+  tiling: NativeTiling;
 }
 
 function alignUp(value: number, alignment: number) {
@@ -237,31 +236,26 @@ export function recordDenoiseExecution(
   }
   const output = storageBuffer(device, 'oidn/external/output', imageBytes) as RecordedBuffer;
 
-  const overlap = tileOverlap(model.spec.receptiveField);
-  const plan = planTileGrid(
-    width,
-    height,
-    options.maxTileSize > 0 ? options.maxTileSize : alignUp(Math.max(width, height), OIDN_TILE_ALIGNMENT),
-    overlap
-  );
-
   const scaleWord = new Int32Array(new Float32Array([options.inputScale]).buffer)[0];
 
   const frame = uniformBuffer(device, 'oidn/native/frame', new Int32Array([scaleWord, 0, 0, 0])) as RecordedBuffer;
 
   const passes = imagePasses(device, options, executor.precision, inputs, output, frame);
-  const strips = options.limits && executor.planStrips(width, height, plan, options.limits);
-  if (strips) {
+  const selected = selectNativeRoute(executor, width, height, tileOverlap(model.spec.receptiveField), options.tiling);
+  let parts: number;
+  if (selected.route === 'strips') {
     device.operations = [];
-    executor.recordStrips(device, strips, passes);
+    executor.recordStrips(device, selected.strips, passes);
+    parts = selected.strips.plan.jobs.filter(({ kind }) => kind === 'output').length;
   } else {
-    recordTiles(device, executor, plan, passes);
+    recordTiles(device, executor, selected.grid, passes);
+    parts = selected.grid.tiles.length;
   }
-  return { inputs, output, tiles: plan.tiles.length, frame };
+  return { inputs, output, route: selected.route, parts, frame };
 }
 
 function recordTiles(
-  device: RecordingDevice, executor: RecordingUNet, plan: ReturnType<typeof planTileGrid>, passes: ImagePasses
+  device: RecordingDevice, executor: RecordingUNet, plan: TilePlan, passes: ImagePasses
 ) {
   // Network inputs are per tile shape; tiles run in order on one queue.
   const tileInputs = new Map<string, OIDNGPUBuffer>();

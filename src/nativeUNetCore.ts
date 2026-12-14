@@ -20,6 +20,7 @@ import { OIDNResourceTracker, type OIDNResourceSnapshot } from './resourceTracke
 import { KernelSelection, resolveNativeUNetPrecision } from './kernelSelection.js';
 import { layeredNetwork } from './layeredNetwork.js';
 import type { LayeredPlan } from './layeredPlan.js';
+import { tileFootprint, type TileKernels } from './tileFootprint.js';
 import { planActivationSlots } from './activationPlan.js';
 import { blocksForChannels, roundUp, WORKGROUP_SIZE } from './kernels/common.js';
 import { createInputPackShader } from './kernels/inputPack.js';
@@ -311,6 +312,12 @@ export class NativeUNetCore {
         weights: packed?.weights, bias: packed?.bias
       };
     }, (node, layout, fragments) => this._nodePipelineSpec(node, node.id === output, fragments, layout));
+  }
+
+  protected _tileFootprint(width: number, height: number, kernels: TileKernels) {
+    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
+    return tileFootprint(plan, this._planActivationSlots(plan), kernels, (node, shape, kernel, quad) =>
+      this._nodeDispatchGroups(node, shape, kernel, quad, kernel === 'subgroup-matrix' ? this._kernels.fragmentsFor(shape) : 0));
   }
 
   protected _planActivationSlots(plan: ModelExecutionPlan) {

@@ -209,7 +209,9 @@ struct state {
     fp16 = (enabled & OIDNW_FEATURE_SHADER_F16) != 0;
     require(opts.fp32 || fp16, code::unsupported, "requested FP16 is unavailable");
     model = gpu::load_model(weights, bytes);
+    auto memory = gpu::memory_options(opts.max_memory_mb);
     auto filter_options = gpu::filter_options();
+    filter_options.next = &memory;
     filter_options.hdr = opts.hdr ? 1 : 0;
     filter_options.transfer = opts.transfer;
     filter_options.flags = opts.runtime_checks ? OIDNW_FILTER_RUNTIME_CHECKS : 0;

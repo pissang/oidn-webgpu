@@ -2,88 +2,88 @@ use crate::{Kernel, Program, record};
 use std::collections::BTreeSet;
 
 const MIB: u32 = 1024 * 1024;
+const DEFAULT_LIMITS: [u32; 2] = [256 * MIB, 128 * MIB];
+const WHOLE: u32 = 1;
+const STRIPS: u32 = 2;
+const TILES: u32 = 3;
 
-fn plan(
-    name: &str,
-    size: [u32; 2],
-    edge: u32,
-    kernel: Kernel,
-    version: u32,
-    limits: [u32; 2],
-) -> Program {
-    plan_with_storage(name, size, edge, kernel, version, limits, 32768)
+#[derive(Clone, Copy)]
+enum Tiling {
+    /// Config version 1 with a fixed tile edge.
+    V1(u32),
+    /// Config version 2: deprecated tile edge and workspace limit in MiB.
+    V2 { edge: u32, memory: u32 },
+}
+use Tiling::*;
+
+const AUTO: Tiling = V2 { edge: 0, memory: 0 };
+const fn memory(mib: u32) -> Tiling {
+    V2 { edge: 0, memory: mib }
 }
 
-fn plan_with_storage(
-    name: &str,
-    size: [u32; 2],
-    edge: u32,
-    kernel: Kernel,
-    version: u32,
-    [max_buffer, max_binding]: [u32; 2],
-    workgroup_storage: u32,
-) -> Program {
-    let weights = std::fs::read(format!(
-        "{}/../weights/{name}.tza",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
+fn config(size: [u32; 2], kernel: Kernel, tiling: Tiling, [max_buffer, max_binding]: [u32; 2], storage: u32) -> Vec<u32> {
+    let (version, edge) = match tiling {
+        V1(edge) => (1, edge),
+        V2 { edge, .. } => (2, edge),
+    };
     let mut config = vec![version, size[0], size[1], 0, kernel as u32];
-    config.extend([11, workgroup_storage, 256, 256, 256, 65535, 32, 32]);
+    config.extend([11, storage, 256, 256, 256, 65535, 32, 32]);
     config.extend([1, 1, 0, 8, 8, 8]); // one f16/f32 cooperative matrix
     config.extend([0, 0, 0, 1, 0, edge, 0]);
-    if version == 2 {
-        config.extend([max_buffer, max_binding, 256]);
+    if let V2 { memory, .. } = tiling {
+        config.extend([memory, max_buffer, max_binding, 256]);
     }
-    Program::parse(&record(&weights, &config, true).unwrap()).unwrap()
+    config
 }
 
+fn weights(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/../weights/{name}.tza", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+fn plan_with(name: &str, size: [u32; 2], kernel: Kernel, tiling: Tiling, limits: [u32; 2], storage: u32) -> Program {
+    let config = config(size, kernel, tiling, limits, storage);
+    Program::parse(&record(&weights(name), &config, true).unwrap()).unwrap()
+}
+
+fn plan(name: &str, size: [u32; 2], kernel: Kernel, tiling: Tiling, limits: [u32; 2]) -> Program {
+    plan_with(name, size, kernel, tiling, limits, 32768)
+}
+
+fn route(program: &Program) -> (u32, u32) {
+    let meta = program.metadata.as_ref().unwrap();
+    (meta.route, meta.parts)
+}
+
+/// Bytes the Rust API reports as `workspace_bytes`.
 fn workspace(program: &Program) -> u64 {
     let weights = &program.metadata.as_ref().unwrap().weights;
     program
         .buffers
         .iter()
         .enumerate()
-        .filter(|(id, _)| {
-            !program.inputs.contains(id) && *id != program.output && !weights.contains(id)
-        })
+        .filter(|(id, _)| !program.inputs.contains(id) && *id != program.output && !weights.contains(id))
         .map(|(_, buffer)| buffer.size)
         .sum()
 }
 
-fn check_strips(program: &Program, edge: u32, expected_columns: usize, limits: [u32; 2]) {
+fn word(data: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(data[4 * index..4 * index + 4].try_into().unwrap())
+}
+
+/// Every output pixel is written exactly once; returns the input column origins.
+fn check_output(program: &Program) -> BTreeSet<u32> {
     let mut columns = BTreeSet::new();
     let mut covered = vec![0_u8; (program.width * program.height) as usize];
-    let mut arenas = BTreeSet::new();
     for group in &program.bind_groups {
-        for &[_binding, id, offset, size] in &group.entries {
+        for &[_, id, _, _] in &group.entries {
             let buffer = &program.buffers[id as usize];
-            if buffer.label == "oidn/rows/activations" {
-                arenas.insert(id);
-                assert_eq!(offset % 256, 0);
-                assert!((1..=limits[1]).contains(&size));
-                assert!(buffer.size <= u64::from(limits[0]));
-                assert!(u64::from(offset) + u64::from(size) <= buffer.size);
-            }
-            let word = |index: usize| {
-                let i = 4 * index;
-                u32::from_le_bytes(buffer.data[i..i + 4].try_into().unwrap())
-            };
             match buffer.label.as_str() {
                 "oidn/native/input/params" => {
-                    columns.insert(word(4));
-                    if expected_columns == 1 {
-                        assert_eq!(word(2), program.width.next_multiple_of(16));
-                    } else {
-                        assert!(word(2) < program.width);
-                    }
-                    assert!(word(3) < program.height);
+                    columns.insert(word(&buffer.data, 4));
                 }
                 "oidn/native/output/params" => {
-                    let (x, y, w, h) = (word(2), word(3), word(4), word(5));
-                    assert!(
-                        w <= edge && h <= edge && x + w <= program.width && y + h <= program.height
-                    );
+                    let (x, y, w, h) = (word(&buffer.data, 2), word(&buffer.data, 3), word(&buffer.data, 4), word(&buffer.data, 5));
+                    assert!(x + w <= program.width && y + h <= program.height);
                     for row in y..y + h {
                         let start = (row * program.width + x) as usize;
                         for pixel in &mut covered[start..start + w as usize] {
@@ -95,54 +95,64 @@ fn check_strips(program: &Program, edge: u32, expected_columns: usize, limits: [
             }
         }
     }
-    assert_eq!(columns.len(), expected_columns);
-    assert_eq!(columns.first(), Some(&0));
-    assert_eq!(arenas.len(), 1);
-    assert!(workspace(program) <= u64::from(448 * MIB));
     assert!(covered.iter().all(|&writes| writes == 1));
+    columns
+}
+
+fn arena_count(program: &Program) -> usize {
+    program.buffers.iter().filter(|b| b.label == "oidn/rows/activations").count()
+}
+
+fn check_strips(program: &Program, columns_range: std::ops::RangeInclusive<usize>, limits: [u32; 2], budget: u64) {
+    assert_eq!(route(program).0, STRIPS);
+    for group in &program.bind_groups {
+        for &[_, id, offset, size] in &group.entries {
+            let buffer = &program.buffers[id as usize];
+            if buffer.label == "oidn/rows/activations" {
+                assert_eq!(offset % 256, 0);
+                assert!((1..=limits[1]).contains(&size));
+                assert!(buffer.size <= u64::from(limits[0]));
+                assert!(u64::from(offset) + u64::from(size) <= buffer.size);
+            }
+        }
+    }
+    let columns = check_output(program);
+    assert!(columns_range.contains(&columns.len()), "{} columns", columns.len());
+    assert_eq!(columns.first(), Some(&0));
+    assert_eq!(arena_count(program), 1);
+    assert!(workspace(program) <= budget);
+    assert!(program.shaders.iter().any(|s| s.contains("firstRow")));
 }
 
 #[test]
-fn native_strips_respect_device_limits_and_preserve_output_tiles() {
-    let limits = [256 * MIB, 128 * MIB];
-    for (name, size, kernel, columns) in [
-        ("rt_hdr_alb_nrm", [1920, 1080], Kernel::SubgroupMatrix, 1),
-        (
-            "rt_hdr_alb_nrm_small",
-            [1920, 1080],
-            Kernel::SubgroupMatrix,
-            1,
-        ),
-        ("rt_hdr_alb_nrm", [431, 959], Kernel::ImplicitGemm, 1),
-        ("rt_hdr_alb_nrm", [959, 431], Kernel::ImplicitGemm, 1),
-        ("rt_hdr_alb_nrm", [3840, 2160], Kernel::ImplicitGemm, 3),
-        (
-            "rt_hdr_alb_nrm_small",
-            [3841, 2161],
-            Kernel::ImplicitGemm,
-            2,
-        ),
-        (
-            "rt_hdr_calb_cnrm_large",
-            [3840, 2160],
-            Kernel::SubgroupMatrix,
-            4,
-        ),
+fn automatic_tiling_runs_the_whole_image_when_it_fits_the_device() {
+    for (name, size, kernel) in [
+        ("rt_hdr_alb_nrm", [1920, 1080], Kernel::SubgroupMatrix),
+        ("rt_hdr_alb_nrm_small", [1920, 1080], Kernel::ImplicitGemm),
+        ("rt_hdr_alb_nrm", [431, 959], Kernel::ImplicitGemm),
     ] {
-        let strips = plan(name, size, 439, kernel, 2, limits);
-        let tiled = plan(name, size, 439, kernel, 1, limits);
-        check_strips(&strips, 432, columns, limits);
-        assert_eq!(
-            strips.metadata.as_ref().unwrap().tile_count,
-            tiled.metadata.as_ref().unwrap().tile_count
-        );
-        assert!(strips.shaders.iter().any(|s| s.contains("firstRow")));
-        assert!(!tiled.shaders.iter().any(|s| s.contains("firstRow")));
+        let program = plan(name, size, kernel, AUTO, [1024 * MIB, 1024 * MIB]);
+        assert_eq!(route(&program), (WHOLE, 1));
+        assert_eq!(arena_count(&program), 0);
+        check_output(&program);
     }
 }
 
 #[test]
-fn strip_workspace_budget_excludes_images_and_weights() {
+fn automatic_tiling_uses_strips_when_the_whole_image_exceeds_device_limits() {
+    for (name, size, kernel, columns) in [
+        ("rt_hdr_alb_nrm", [3840, 2160], Kernel::ImplicitGemm, 3),
+        ("rt_hdr_alb_nrm_small", [3841, 2161], Kernel::ImplicitGemm, 2),
+        ("rt_hdr_calb_cnrm_large", [3840, 2160], Kernel::SubgroupMatrix, 4),
+    ] {
+        let program = plan(name, size, kernel, AUTO, DEFAULT_LIMITS);
+        check_strips(&program, columns..=columns, DEFAULT_LIMITS, u64::from(448 * MIB));
+        assert_eq!(route(&program).1 % columns as u32, 0);
+    }
+}
+
+#[test]
+fn memory_limit_excludes_images_and_weights() {
     let limits = [1024 * MIB, 512 * MIB];
     for (name, size, columns) in [
         ("rt_hdr_calb_cnrm_large", [1920, 1080], 1),
@@ -151,76 +161,79 @@ fn strip_workspace_budget_excludes_images_and_weights() {
         ("rt_hdr_calb_cnrm_large", [3840, 2160], 2),
         ("rt_hdr_calb_cnrm_large", [4096, 2304], 3),
     ] {
-        let strips = plan(name, size, 432, Kernel::SubgroupMatrix, 2, limits);
-        check_strips(&strips, 432, columns, limits);
+        let program = plan(name, size, Kernel::SubgroupMatrix, memory(448), limits);
+        check_strips(&program, columns..=columns, limits, u64::from(448 * MIB));
     }
 }
 
 #[test]
-fn missing_rgb_row_kernel_falls_back_to_the_rectangular_program() {
-    // GEMM fits in 8 KiB, but Large's final RGB convolution needs more.
-    let render = |version| {
-        plan_with_storage(
-            "rt_hdr_calb_cnrm_large",
-            [960, 540],
-            432,
-            Kernel::ImplicitGemm,
-            version,
-            [256 * MIB, 128 * MIB],
-            8192,
-        )
-    };
-    let tiled = render(1);
-    let fallback = render(2);
-    assert_eq!(fallback.metadata.as_ref().unwrap().tile_count, 6);
-    assert_eq!(workspace(&fallback), workspace(&tiled));
-    assert_eq!(fallback.shaders, tiled.shaders);
+fn memory_limit_selects_the_cheapest_route_that_fits() {
+    let limits = [1024 * MIB, 1024 * MIB];
+    let name = "rt_hdr_alb_nrm";
+    let size = [1920, 1080];
+    let whole = plan(name, size, Kernel::ImplicitGemm, AUTO, limits);
+    assert_eq!(route(&whole), (WHOLE, 1));
+    let whole_mib = workspace(&whole).div_ceil(u64::from(MIB)) as u32;
+    assert_eq!(route(&plan(name, size, Kernel::ImplicitGemm, memory(whole_mib), limits)), (WHOLE, 1));
+
+    // Narrower row windows trade work for memory before tiles do.
+    for mib in [whole_mib - 1, 96, 48] {
+        let strips = plan(name, size, Kernel::ImplicitGemm, memory(mib), limits);
+        check_strips(&strips, 1..=4, limits, u64::from(mib * MIB));
+    }
+    // Below the smallest strip workspace, the largest rectangular tiles that fit.
+    for mib in [40, 32] {
+        let tiles = plan(name, size, Kernel::ImplicitGemm, memory(mib), limits);
+        assert_eq!(route(&tiles).0, TILES);
+        assert!(workspace(&tiles) <= u64::from(mib * MIB));
+        assert_eq!(arena_count(&tiles), 0);
+        check_output(&tiles);
+    }
+    let error = record(&weights(name), &config(size, Kernel::ImplicitGemm, memory(1), limits, 32768), true)
+        .and_then(|bytes| Program::parse(&bytes).map(|_| ()))
+        .unwrap_err();
+    assert!(error.contains("max_memory_mb"), "{error}");
+}
+
+#[test]
+fn deprecated_tile_edge_keeps_rectangular_tiles_unless_memory_is_set() {
+    let name = "rt_hdr_alb_nrm";
+    let size = [3840, 2160];
+    let v1 = plan(name, size, Kernel::SubgroupMatrix, V1(432), DEFAULT_LIMITS);
+    let v2 = plan(name, size, Kernel::SubgroupMatrix, V2 { edge: 432, memory: 0 }, DEFAULT_LIMITS);
+    assert_eq!(route(&v1), (TILES, 45));
+    assert_eq!(route(&v2), (TILES, 45));
+    assert_eq!((workspace(&v1), &v1.shaders), (workspace(&v2), &v2.shaders));
+    assert!(!v2.shaders.iter().any(|s| s.contains("firstRow")));
+    check_output(&v2);
+
+    let ignored = plan(name, size, Kernel::SubgroupMatrix, V2 { edge: 432, memory: 448 }, DEFAULT_LIMITS);
+    let automatic = plan(name, size, Kernel::SubgroupMatrix, memory(448), DEFAULT_LIMITS);
+    assert_eq!(route(&ignored), route(&automatic));
+    assert_eq!((workspace(&ignored), &ignored.shaders), (workspace(&automatic), &automatic.shaders));
+    assert_eq!(route(&plan(name, [960, 540], Kernel::ImplicitGemm, V1(0), DEFAULT_LIMITS)), (WHOLE, 1));
+}
+
+#[test]
+fn kernels_without_row_support_fall_back_to_tiles() {
+    // Direct kernels have no row addressing. Large's final RGB convolution
+    // needs more than 8 KiB of workgroup storage, leaving it without a row kernel.
+    for (name, kernel, storage) in [
+        ("rt_hdr_alb_nrm", Kernel::Direct, 32768),
+        ("rt_hdr_calb_cnrm_large", Kernel::ImplicitGemm, 8192),
+    ] {
+        let program = plan_with(name, [3840, 2160], kernel, AUTO, DEFAULT_LIMITS, storage);
+        assert_eq!(route(&program).0, TILES);
+        assert_eq!(arena_count(&program), 0);
+        check_output(&program);
+    }
 }
 
 #[test]
 fn strips_that_would_need_more_than_four_columns_use_tiles() {
-    let program = plan(
-        "rt_hdr_calb_cnrm_large",
-        [3840, 2160],
-        432,
-        Kernel::SubgroupMatrix,
-        2,
-        [160 * MIB, 128 * MIB],
-    );
-    assert_eq!(program.metadata.unwrap().tile_count, 45);
-    assert!(
-        !program
-            .buffers
-            .iter()
-            .any(|b| b.label == "oidn/rows/activations")
-    );
+    let program = plan("rt_hdr_calb_cnrm_large", [3840, 2160], Kernel::SubgroupMatrix, AUTO, [160 * MIB, 128 * MIB]);
+    assert_eq!(route(&program).0, TILES);
+    assert_eq!(arena_count(&program), 0);
 }
 
-#[test]
-fn whole_image_direct_and_infeasible_strips_keep_rectangular_execution() {
-    for (edge, kernel, limit) in [
-        (0, Kernel::ImplicitGemm, 1024),
-        (432, Kernel::Direct, 256),
-        (432, Kernel::ImplicitGemm, 128),
-    ] {
-        // Two tall columns need more saved features than the device can hold.
-        let program = plan(
-            "rt_hdr_alb_nrm",
-            [864, 4320],
-            edge,
-            kernel,
-            2,
-            [limit * MIB, 128 * MIB],
-        );
-        assert_eq!(
-            program.metadata.unwrap().tile_count,
-            if edge == 0 { 1 } else { 20 }
-        );
-        assert!(
-            !program
-                .buffers
-                .iter()
-                .any(|b| b.label == "oidn/rows/activations")
-        );
-    }
-}
+

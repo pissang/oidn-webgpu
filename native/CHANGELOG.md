@@ -4,10 +4,21 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+### Added
+
+- `max_memory_mb` (Rust `DenoiserOptions`, C `oidnw_memory_desc` extension, C++ `oidnw::gpu::memory_options`, CUDA adapter `options`) limits each workspace in MiB, excluding images and shared weights. See [Execution routes](README.md#execution-routes).
+- Rust `DenoiseInfo::route` and `parts`, and the C `oidnw_gpu_route_info` extension (C++ `workspace.route()`), report whether a workspace runs the whole image, row strips or rectangular tiles.
+- C ABI 3.1.0: `next` chains on filter descriptions and `oidnw_gpu_prepared_info` accept the extension structures above. Existing layouts are unchanged.
+
 ### Changed
 
-- Tiled FP16 denoising with cooperative matrices or implicit GEMM now prefers full-width row strips to reduce repeated work at tile boundaries. Strips can span up to four columns and use up to 448 MiB per workspace, excluding images and shared weights. This can increase memory use compared with rectangular tiles. Unsupported strip layouts fall back to rectangular tiles. The default `max_tile_size = 0` still processes the whole image.
-- The standalone planner accepts config version 2 with device buffer limits and storage alignment. Version 1 remains supported with rectangular tiles.
+- With the default options, images whose workspace exceeds the device limits no longer fail preparation. FP16 cooperative-matrix and implicit GEMM runs use full-width row strips, which repeat no work at horizontal seams and can span up to four columns within 448 MiB; other runs, or runs without a fitting strip layout, use the largest rectangular tiles that fit.
+- The standalone planner's config version 2 adds the workspace limit, device buffer limits and storage alignment. Version 1 remains supported with rectangular tiles. Program metadata is version 2 and reports the route and number of parts in place of the tile count.
+
+### Deprecated
+
+- `max_tile_size` (Rust, C, CUDA adapter) is superseded by `max_memory_mb`. A nonzero edge still runs rectangular tiles of that size when `max_memory_mb` is 0. It will be removed in C ABI 4.0.
+- Rust `DenoiseInfo::tile_count` and C `oidnw_gpu_prepared_info.tile_count` equal `parts`.
 
 ## [0.2.3] - 2026-12-10
 

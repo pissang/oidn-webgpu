@@ -30,7 +30,8 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
   const uint8_t **result, size_t *result_size);
 
 /*
- * Records the whole denoising of one image: tiles, input processing (HDR
+ * Records the whole denoising of one image: the whole image, row strips or
+ * tiles, input processing (HDR
  * transfer), the U-Net and output processing (color alpha preserved).
  *   weights: OIDN TZA file.
  *   config:  little-endian u32 words (config_size bytes):
@@ -49,9 +50,12 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
  *        2 on), accumulation (0 f32, 1 f16), sub-pixel decoders (0 on, 1 off),
  *     then 4 denoising words: hdr (0/1), transfer (0 PU, 1 log),
  *        maximum tile edge (0 = whole image), input scale (f32 bits, 0 = 1).
- *     Version 2 adds maxBufferSize, maxStorageBufferBindingSize and
- *     minStorageBufferOffsetAlignment in bytes (saturate to UINT32_MAX).
- *     Version 1 keeps rectangular tiling.
+ *     Version 2 adds the workspace limit in MiB (0 = device limits only),
+ *     maxBufferSize, maxStorageBufferBindingSize and
+ *     minStorageBufferOffsetAlignment in bytes (saturate to UINT32_MAX). It
+ *     runs the whole image when it fits, then row strips, then the largest
+ *     rectangular tiles that fit. A nonzero tile edge with a zero workspace
+ *     limit, and every version 1 config, run fixed rectangular tiles.
  *   program/program_size: receives the program, valid until oidnw_core_reset.
  *
  * Program: little-endian u32 words; strings and byte blobs are a u32 length
@@ -71,7 +75,9 @@ void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
  *         1 copy: source, source offset, destination, destination offset, size
  *     1 write:  buffer, offset, data blob
  * Optional trailing metadata (older replayers may ignore it):
- *   magic 0x4154454d (META), version 1, precision (1 f32, 2 f16), tile count,
+ *   magic 0x4154454d (META), version 2, precision (1 f32, 2 f16),
+ *   route (0 network only, 1 whole image, 2 row strips, 3 rectangular tiles),
+ *   parts (strips or tiles; 1 for the whole image),
  *   convolution kernel bits (1 direct, 2 implicit GEMM, 4 matrix, 8 spatial,
  *   16 subgroup), frame uniform buffer id (0xffffffff for none), immutable
  *   weight/bias buffer count and ids. A frame uniform stores inputScale as

@@ -1,4 +1,4 @@
-import { optimizeModelGraph, planModelExecution } from './graphOptimizer.js';
+import { optimizeModelGraph } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
   LAYERED_BANDS, LAYERED_BUDGET, LAYERED_MAX_COLUMNS, LAYERED_MIN_PREFERRED_BAND, LAYERED_PARAM_ALLOWANCE,
@@ -6,6 +6,7 @@ import {
   splitLayeredDispatches, type LayeredPlan
 } from './layeredPlan.js';
 import { layeredWindows, type LayeredWindows } from './layeredWindows.js';
+import { tileKernels, type TileKernels } from './tileFootprint.js';
 import type { HDRTransfer } from './hdrTransfer.js';
 import {
   BufferUsage,
@@ -27,7 +28,6 @@ import {
   type CachedExecution,
   type NativeSubgroupMatrixConfig,
   type NativeUNetExecutionProfile,
-  type NativeUNetKernel,
   type NativeUNetOptions,
   type NativeUNetPrecision,
   type NativeUNetPrecisionSetting,
@@ -92,7 +92,7 @@ export interface CPURunControl {
  */
 export class NativeUNetExecutor extends NativeUNetCore {
   private _lastExecutionProfile?: Promise<NativeUNetExecutionProfile>;
-  private _tileKernels?: Map<string, { kernel: NativeUNetKernel; quad: boolean }>;
+  private _tileKernels?: TileKernels;
   private _layered?: LayeredExecution;
   private _layeredMiss?: { width: number; height: number; band?: number };
   private _tileWorkspaceVersion = 0;
@@ -204,27 +204,7 @@ export class NativeUNetExecutor extends NativeUNetCore {
 
   /** @internal Calculates the workspace and dispatches without GPU allocations. */
   tileFootprint(width: number, height: number) {
-    const kernels = this._tileKernels;
-    if (!kernels) return undefined;
-    const plan = planModelExecution(this._model, width, height, this._convPoolOptions());
-    const slots = this._planActivationSlots(plan);
-    // The input uniform has four words. Each node uniform aligns to eight.
-    let bytes = 16 + 32 * plan.plannedNodes.length;
-    let largestStorageBuffer = 0;
-    let maxWorkgroups = 0;
-    for (const { capacity } of slots) {
-      bytes += capacity;
-      largestStorageBuffer = Math.max(largestStorageBuffer, capacity);
-    }
-    for (const { node, outputShape } of plan.plannedNodes) {
-      const selected = kernels.get(node.id);
-      if (!selected) return undefined;
-      const { kernel, quad } = selected;
-      const fragments = kernel === 'subgroup-matrix' ? this._kernels.fragmentsFor(outputShape) : 0;
-      const [x, y, z] = this._nodeDispatchGroups(node, outputShape, kernel, quad, fragments);
-      maxWorkgroups = Math.max(maxWorkgroups, x, y, z);
-    }
-    return { bytes, largestStorageBuffer, maxWorkgroups };
+    return this._tileKernels && this._tileFootprint(width, height, this._tileKernels);
   }
 
   /** @internal Returns the resident strip workspace for the requested image. */
@@ -490,13 +470,8 @@ export class NativeUNetExecutor extends NativeUNetCore {
     // Footprints follow the graph that executions run, which can fuse
     // convolution and pooling differently from the subgroup-matrix compile graph.
     const tileGraph = this.subgroupMatrix ? optimizeModelGraph(this._model, this._convPoolOptions()) : graph;
-    const tileSpecs = tileGraph === graph
-      ? nodeSpecs
-      : tileGraph.nodes.map((node) => this._nodePipelineSpec(node, node.id === tileGraph.spec.output));
-    this._tileKernels = new Map(tileGraph.nodes.map(({ id }, index) => {
-      const { kernel, quad } = tileSpecs[index];
-      return [id, { kernel: kernel ?? 'direct', quad: quad ?? false }];
-    }));
+    this._tileKernels = tileKernels(tileGraph, (node, isFinal) => tileGraph === graph
+      ? nodeSpecs[graph.nodes.indexOf(node)] : this._nodePipelineSpec(node, isFinal));
   }
 
   protected override _readProfile(

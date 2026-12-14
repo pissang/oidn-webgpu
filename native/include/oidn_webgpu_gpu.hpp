@@ -250,6 +250,16 @@ public:
     require(oidnw_gpu_prepared_get_info(get(), &result, message.data(), message.size()), message.data());
     return result;
   }
+  /* API 3.1: the route (oidnw_route) and number of strips or tiles. */
+  oidnw_gpu_route_info route() const {
+    oidnw_gpu_route_info result{nullptr, OIDNW_STRUCTURE_TYPE_ROUTE_INFO, 0, 0};
+    oidnw_gpu_prepared_info info{};
+    info.next = &result;
+    std::array<char, 1024> message{};
+    require(oidnw_gpu_prepared_get_info(get(), &info, message.data(), message.size()), message.data());
+    result.next = nullptr;
+    return result;
+  }
   submission submit(const oidnw_gpu_submit_desc &desc) const noexcept {
     submission result;
     result.code = oidnw_gpu_submit(get(), &desc, &result.sequence,
@@ -274,6 +284,13 @@ public:
 inline oidnw_gpu_filter_desc filter_options() noexcept {
   oidnw_gpu_filter_desc result;
   oidnw_gpu_filter_desc_default(&result);
+  return result;
+}
+/* API 3.1: chain the result to filter_options().next; it must outlive make_filter. */
+inline oidnw_memory_desc memory_options(uint32_t max_memory_mb) noexcept {
+  oidnw_memory_desc result;
+  oidnw_memory_desc_default(&result);
+  result.max_memory_mb = max_memory_mb;
   return result;
 }
 inline oidnw_gpu_submit_desc submit_options() noexcept {

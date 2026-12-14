@@ -115,9 +115,12 @@ int32_t prepare_denoiser(oidnw_gpu_device *device,
       &model, error, capacity);
   if (status != OIDNW_OK) goto cleanup;
 
+  oidnw_memory_desc memory;
+  oidnw_memory_desc_default(&memory);
+  memory.max_memory_mb = 256; /* optional workspace limit */
   oidnw_gpu_filter_desc options;
   oidnw_gpu_filter_desc_default(&options);
-  options.max_tile_size = 128;
+  options.next = &memory;
   status = oidnw_gpu_filter_create(device, model, &options,
       &filter, error, capacity);
   if (status != OIDNW_OK) goto cleanup;
@@ -194,8 +197,9 @@ Create the context and imports with the C descriptions from step 1 and the funct
 
 ```cpp
 auto model = oidnw::gpu::load_model(weights, weights_size);
+auto memory = oidnw::gpu::memory_options(256); // optional workspace limit
 auto options = oidnw::gpu::filter_options();
-options.max_tile_size = 128;
+options.next = &memory;
 auto filter = oidnw::gpu::make_filter(context, model, options);
 auto prepared = oidnw::gpu::prepare(filter, width, height, images);
 
@@ -226,7 +230,7 @@ Initialize every descriptor with its default function and leave `next` NULL. Que
 
 ## Windows CUDA adapter
 
-[`oidn_webgpu_cuda.hpp`](../include/oidn_webgpu_cuda.hpp) and `oidn_webgpu::cuda` provide an optional C++17 adapter for CUDA renderers. The adapter owns the DX12 devices, shared committed buffers, external-memory mappings, fences, NT handles and Agility SDK factory. Applications supply CUDA streams and image descriptions. Denoising uses the existing DX12 backend and C ABI 3.0.0; there is no CUDA denoising backend. Use matching adapter headers, adapter library and core DLL.
+[`oidn_webgpu_cuda.hpp`](../include/oidn_webgpu_cuda.hpp) and `oidn_webgpu::cuda` provide an optional C++17 adapter for CUDA renderers. The adapter owns the DX12 devices, shared committed buffers, external-memory mappings, fences, NT handles and Agility SDK factory. Applications supply CUDA streams and image descriptions. Denoising uses the existing DX12 backend and C ABI 3.1.0; there is no CUDA denoising backend. Use matching adapter headers, adapter library and core DLL.
 
 | Entry point | Input/output storage | Bridge image copies |
 | --- | --- | --- |
@@ -286,7 +290,8 @@ Construction and metadata/view getters throw on failure. Enqueue, acquire, relea
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `width`, `height` | `uint32_t` | `0` | Required image dimensions, 1..16384; device and workspace limits also apply |
-| `max_tile_size` | `uint32_t` | `0` | Existing GPU filter tiling option |
+| `max_memory_mb` | `uint32_t` | `0` | Workspace limit in MiB; see [execution routes](../README.md#execution-routes) |
+| `max_tile_size` | `uint32_t` | `0` | Deprecated GPU filter tile edge |
 | `slots` | `uint32_t` | `3` | Fixed pool capacity, 1..64 image sets |
 | `hdr` | `bool` | `true` | `false` for LDR weights |
 | `transfer` | `uint32_t` | `OIDNW_TRANSFER_PU` | `OIDNW_TRANSFER_LOG` for RTLightmap HDR weights |

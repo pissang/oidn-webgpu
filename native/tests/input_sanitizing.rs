@@ -209,7 +209,11 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                     wgpu::BufferUsages::COPY_SRC,
                 );
                 let mut options = DenoiserOptions::default();
-                options.max_tile_size = max_tile_size;
+                // Fixed rectangular tiles stay available through the deprecated edge.
+                #[allow(deprecated)]
+                {
+                    options.max_tile_size = max_tile_size;
+                }
                 let mut denoiser = Denoiser::new(&device, &adapter, &model, options).unwrap();
                 let mut prepared = denoiser
                     .prepare(
@@ -224,7 +228,7 @@ fn tiles_match_whole_image_with_implicit_or_explicit_zero_padding() {
                     .unwrap();
                 assert_eq!(prepared.size(), size);
                 assert_eq!(
-                    prepared.info().tile_count,
+                    prepared.info().parts,
                     if max_tile_size == 0 { 1 } else {
                         w.div_ceil(max_tile_size) * h.div_ceil(max_tile_size)
                     }

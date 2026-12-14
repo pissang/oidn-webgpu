@@ -168,7 +168,14 @@ pub struct DenoiserOptions {
     pub hdr: bool,
     /// PU for RT HDR, Log for RTLightmap HDR models.
     pub transfer: Transfer,
-    /// Output tile edge rounded down to a multiple of 16; 0 = whole image.
+    /// Workspace limit in MiB (2^20 bytes), excluding host images and shared
+    /// weights, like `DenoiseInfo::workspace_bytes`. 0 (default) leaves only
+    /// the device limits. Preparation runs the whole image when it fits, then
+    /// row strips (at most 448 MiB), then the largest rectangular tiles that fit.
+    pub max_memory_mb: u32,
+    /// Fixed rectangular tile edge, 16..=16384 rounded down to a multiple of
+    /// 16; 0 (default) = automatic. Ignored when `max_memory_mb` is nonzero.
+    #[deprecated(note = "use max_memory_mb; a nonzero edge disables row strips")]
     pub max_tile_size: u32,
     /// AUTO selects subgroup matrix when enabled, otherwise implicit GEMM.
     /// Explicit SubgroupMatrix requires the cooperative-matrix device feature.
@@ -179,10 +186,12 @@ pub struct DenoiserOptions {
     pub quality: Quality,
 }
 impl Default for DenoiserOptions {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             hdr: true,
             transfer: Transfer::Pu,
+            max_memory_mb: 0,
             max_tile_size: 0,
             kernel: Kernel::Auto,
             quality: Quality::High,
@@ -297,6 +306,17 @@ pub enum KernelPath {
     Spatial,
     Subgroup,
 }
+/// How a prepared instance splits the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Route {
+    /// The whole image as one network input.
+    Whole,
+    /// Row strips through up to four column windows.
+    Strips,
+    /// Rectangular tiles.
+    Tiles,
+}
 /// Resource sizes and selected execution paths for this prepared instance.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -305,7 +325,10 @@ pub struct DenoiseInfo {
     /// Activation/weight storage; image buffers and output remain f32.
     pub precision: crate::Precision,
     pub kernels: Vec<KernelPath>,
-    /// Logical output tiles, including those processed together in strips.
+    pub route: Route,
+    /// 1 for the whole image, otherwise the number of strips or tiles.
+    pub parts: u32,
+    #[deprecated(note = "use parts")]
     pub tile_count: u32,
     /// Per-instance GPU buffers, excluding host images and shared weights.
     /// Small transient parameter-upload buffers and driver overhead are excluded.
@@ -362,7 +385,9 @@ impl Denoiser {
         if device.adapter_info() != adapter.get_info() {
             return Err(Error::InvalidArgument("adapter must match device".into()));
         }
-        if options.max_tile_size != 0 && !(16..=16384).contains(&options.max_tile_size) {
+        #[allow(deprecated)]
+        let max_tile_size = options.max_tile_size;
+        if max_tile_size != 0 && !(16..=16384).contains(&max_tile_size) {
             return Err(Error::InvalidArgument(
                 "max_tile_size must be 0 or in 16..=16384".into(),
             ));
@@ -403,14 +428,17 @@ impl Denoiser {
     }
     fn plan_for_size(&self, [width, height]: [u32; 2]) -> Result<crate::Program> {
         let device = &self.device;
+        #[allow(deprecated)]
+        let max_tile_size = self.options.max_tile_size;
         let config = NetworkConfig {
             kernel: select_kernel(device.features(), self.options.kernel)?,
             f16_accumulation: self.options.quality == Quality::Fast,
             denoise: Some(DenoiseConfig {
                 hdr: self.options.hdr,
                 log_transfer: self.options.transfer == Transfer::Log,
-                max_tile_size: self.options.max_tile_size,
+                max_tile_size,
                 input_scale: 1.0,
+                max_memory_mb: self.options.max_memory_mb,
             }),
             ..NetworkConfig::new(width, height)
         };
@@ -464,8 +492,17 @@ impl Denoiser {
         let meta = program.metadata.as_ref().ok_or_else(|| {
             Error::Model("core archive lacks execution metadata; rebuild it for this source revision".into())
         })?;
+        let route = match meta.route {
+            1 => Route::Whole,
+            2 => Route::Strips,
+            3 => Route::Tiles,
+            other => return Err(Error::Model(format!("unknown execution route {other}"))),
+        };
+        #[allow(deprecated)]
         let info = DenoiseInfo {
             size,
+            route,
+            parts: meta.parts,
             precision: if meta.precision == 2 {
                 crate::Precision::Fp16
             } else {
@@ -482,7 +519,7 @@ impl Denoiser {
             .enumerate()
             .filter_map(|(i, k)| (meta.kernels & (1 << i) != 0).then_some(k))
             .collect(),
-            tile_count: meta.tile_count,
+            tile_count: meta.parts,
             workspace_bytes: 0,
             shared_weight_bytes: 0,
             planning_ms: started.elapsed().as_secs_f64() * 1e3,
@@ -703,6 +740,11 @@ mod tests {
     use super::*;
     use crate::Program;
     use std::time::Duration;
+
+    #[allow(deprecated)]
+    fn set_max_tile_size(options: &mut DenoiserOptions, edge: u32) {
+        options.max_tile_size = edge;
+    }
 
     fn weights() -> Vec<u8> {
         std::fs::read(concat!(
@@ -1016,7 +1058,7 @@ mod tests {
         // Tiled execution uses the same transfer and preserves odd-sized
         // image boundaries. Compare against the existing low-level executor.
         let mut tiled_options = DenoiserOptions::default();
-        tiled_options.max_tile_size = 16;
+        set_max_tile_size(&mut tiled_options, 16);
         let mut tiled = Denoiser::new(&device, &adapter, &model, tiled_options).unwrap();
         let mut tiled = tiled.prepare(size, bindings).unwrap();
         let config = NetworkConfig {
@@ -1026,6 +1068,7 @@ mod tests {
                 log_transfer: false,
                 max_tile_size: 16,
                 input_scale: 0.5,
+                max_memory_mb: 0,
             }),
             ..NetworkConfig::new(size[0], size[1])
         };
@@ -1087,7 +1130,7 @@ mod tests {
         assert_eq!(download(&device, &queue, &snapshot_a, bytes), half);
         assert_eq!(download(&device, &queue, &snapshot_b, bytes), double);
         assert_eq!(tiled.info().precision, crate::Precision::Fp32);
-        assert_eq!(tiled.info().tile_count, 4);
+        assert_eq!((tiled.info().route, tiled.info().parts), (Route::Tiles, 4));
         assert!(tiled.info().kernels.contains(&KernelPath::ImplicitGemm));
         assert!(tiled.info().workspace_bytes > 0 && tiled.info().shared_weight_bytes > 0);
 

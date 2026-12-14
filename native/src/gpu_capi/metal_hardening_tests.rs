@@ -230,6 +230,14 @@ fn metal_matrix_defaults_info_scale_and_cpu_equivalence() {
             assert_eq!(info.kernels & 4 != 0, matrix);
             assert_eq!(info.runtime_checks != 0, checks);
             assert!(info.workspace_bytes > 0 && info.shared_weight_bytes > 0);
+            let mut route: RouteInfo = std::mem::zeroed();
+            route.ty = OIDNW_STRUCTURE_TYPE_ROUTE_INFO;
+            let mut chained: PreparedInfo = std::mem::zeroed();
+            chained.next = (&raw const route).cast();
+            ok(oidnw_gpu_prepared_get_info(prepared, &mut chained, std::ptr::null_mut(), 0));
+            assert_eq!(chained.next, (&raw const route).cast());
+            assert!((OIDNW_ROUTE_WHOLE..=OIDNW_ROUTE_TILES).contains(&route.route));
+            assert_eq!((route.parts, chained.workspace_bytes), (info.tile_count, info.workspace_bytes));
             let mut cpu_desc: OidnwFilterDesc = std::mem::zeroed();
             oidnw_filter_desc_default(&mut cpu_desc);
             cpu_desc.kernel = if kernel != OIDNW_KERNEL_AUTO {
