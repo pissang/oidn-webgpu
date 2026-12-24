@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 include(CMakePackageConfigHelpers)
 
-foreach(variable OIDNW_PACKAGE_DIR OIDNW_VERSION OIDNW_PLATFORM)
+foreach(variable OIDNW_PACKAGE_DIR OIDNW_VERSION OIDNW_CMAKE_VERSION OIDNW_PLATFORM)
   if(NOT DEFINED ${variable})
     message(FATAL_ERROR "${variable} is required")
   endif()
@@ -26,6 +26,6 @@ configure_package_config_file(
 )
 write_basic_package_version_file(
   "${config_dir}/oidn_webgpuConfigVersion.cmake"
-  VERSION "${OIDNW_VERSION}"
+  VERSION "${OIDNW_CMAKE_VERSION}"
   COMPATIBILITY SameMinorVersion
 )

@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { archivePackage, packageContext, writeManifest } from './native-package.mjs';
+import { archivePackage, cmakePackageVersion, packageContext, writeManifest } from './native-package.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -80,6 +80,7 @@ copy(path.join(root, 'native/NOTICE'), path.join(output, 'NOTICE'));
 cpSync(path.join(root, 'native/licenses'), path.join(output, 'licenses'), { recursive: true });
 run('cmake', [
   `-DOIDNW_PACKAGE_DIR=${output}`, `-DOIDNW_VERSION=${context.crate_version}`,
+  `-DOIDNW_CMAKE_VERSION=${cmakePackageVersion(context.crate_version)}`,
   `-DOIDNW_PLATFORM=${context.platform}`, '-P', path.join(root, 'native/cmake/package.cmake')
 ]);
 if (args.includes('--require-clean')) {

@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameS
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { packageContext, sha256 } from './native-package.mjs';
+import { cmakePackageVersion, packageContext, sha256 } from './native-package.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const archive = path.resolve(process.argv[2] ?? '');
@@ -130,7 +130,10 @@ find_package(oidn_webgpu 999 CONFIG QUIET)
 if(oidn_webgpu_FOUND)
   message(FATAL_ERROR "An incompatible package version was accepted")
 endif()
-find_package(oidn_webgpu ${manifest.crate_version} EXACT CONFIG REQUIRED)
+find_package(oidn_webgpu ${cmakePackageVersion(manifest.crate_version)} EXACT CONFIG REQUIRED)
+if(NOT oidn_webgpu_VERSION STREQUAL "${manifest.crate_version}")
+  message(FATAL_ERROR "CMake package lost its full native crate version")
+endif()
 add_subdirectory(${cmakePath(path.join(directory, 'examples'))} examples)
 add_executable(cmake_abi ${cmakePath(path.join(root, 'native/tests/abi.c'))})
 target_compile_features(cmake_abi PRIVATE c_std_11)

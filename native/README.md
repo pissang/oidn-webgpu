@@ -4,7 +4,7 @@ Native GPU denoising with the Open Image Denoise U-Net. It runs the same WGSL ke
 
 **Status:** experimental; APIs and results may change between versions. See [Tested configurations](#tested-configurations). CI builds and checks packages but does not run them on a GPU.
 
-**Native 0.3.0** uses C ABI 3.1.0. See the [migration notes](https://github.com/pissang/oidn-webgpu/blob/main/native/CHANGELOG.md#030---2026-12-14) and [C ABI compatibility](#versioning).
+**Native 0.4.0-alpha.0** uses C ABI 3.2.0 and adds [OIDN 3 Viewport](#oidn-3-viewport). See [C ABI compatibility](#versioning).
 
 - [Choose an API](#choose-an-api)
 - [Get the library](#get-the-library)
@@ -65,7 +65,7 @@ target_link_libraries(my_renderer PRIVATE oidn_webgpu::cpp)
 
 C hosts link `oidn_webgpu::oidn_webgpu` and set `project(... LANGUAGES C)`.
 
-- The package can be moved without regenerating its CMake files. An optional `find_package` version uses the native crate version; patch versions with the same major and minor are compatible.
+- The package can be moved without regenerating its CMake files. An optional `find_package` version compares the numeric part of the native crate version. Patch versions with the same major and minor are compatible. For prereleases, check `oidn_webgpu_VERSION` for the full version, including the suffix.
 - Headers and libraries must match the application's OS and CPU architecture and satisfy [version compatibility](#versioning).
 - Ship the shared library and your TZA weights with the application. On Windows, use the DLL CRT (`/MD`) and place `oidn_webgpu.dll` beside the executable or on `PATH`:
 
@@ -97,7 +97,7 @@ For Rust renderers on wgpu: the denoiser records into your command encoder and r
 
 ```toml
 [dependencies]
-oidn-webgpu = { package = "oidn-webgpu-native", version = "0.3.0" }
+oidn-webgpu = { package = "oidn-webgpu-native", version = "0.4.0-alpha.0" }
 # Or a Git source:
 # oidn-webgpu = { package = "oidn-webgpu-native", git = "https://github.com/pissang/oidn-webgpu.git", rev = "<commit>" }
 ```
@@ -693,7 +693,7 @@ Windows GNU, Linux musl and other architectures are not provided, and Windows GN
 | `bin/oidn-webgpu-bench` | Network benchmark |
 | `manifest.json`, `SHA256SUMS` | Source commit, target, compiler versions, file hashes |
 
-Release package names contain the crate version and target triple, for example `oidn-webgpu-native-0.3.0-aarch64-apple-darwin.tar.gz`.
+Release package names contain the crate version and target triple, for example `oidn-webgpu-native-0.4.0-alpha.0-aarch64-apple-darwin.tar.gz`.
 
 To use a package's core from Rust, pin the Cargo `rev` to `source.commit` and set `OIDN_WEBGPU_CORE_ARCHIVE` to its core library. Cargo still compiles the Rust layer; precompiled `rlib`s are not provided.
 

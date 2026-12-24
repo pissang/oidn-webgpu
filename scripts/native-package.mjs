@@ -16,6 +16,11 @@ export const targets = {
 const capture = (root, command, args) => execFileSync(command, args, { cwd: root, encoding: 'utf8' }).trim();
 export const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
+// CMake's find_package version argument accepts only numeric components.
+export function cmakePackageVersion(crateVersion) {
+  return crateVersion.split(/[-+]/, 1)[0];
+}
+
 export function packageContext(root, { target, requireClean = false } = {}) {
   const rustc = capture(root, 'rustc', ['--version', '--verbose']);
   const host = /^host: (.+)$/m.exec(rustc)?.[1];

@@ -7,7 +7,7 @@ on:
         description: 'Native crate version (must match native/Cargo.toml)'
         type: string
         required: true
-        default: '0.3.0'
+        default: '0.4.0-alpha.0'
       publish:
         description: 'Publish GitHub Release assets and upload the crate to crates.io'
         type: boolean
