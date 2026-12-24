@@ -5,7 +5,7 @@ import { withViewportChrome } from './viewportChrome.mjs';
 const experimental = process.argv.includes('--experimental-matrix');
 await withViewportChrome(async (page, chrome) => {
   const results = await page.evaluate(async ({ large, experimental }) => {
-    const { loadDenoiser, loadViewportDenoiser } = await import('/dist/oidn.js');
+    const { loadDenoiser, loadTemporalDenoiser } = await import('/dist/oidn.js');
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter || adapter.info.isFallbackAdapter) throw new Error('Hardware WebGPU required');
     if (adapter.features.has('chromium-experimental-subgroup-matrix') !== experimental) {
@@ -41,10 +41,44 @@ await withViewportChrome(async (page, chrome) => {
         depth: one(2), motion: rgb((_, c) => c === 0 ? 1 : 0)
       };
     };
+    const load = (name, options) => name === 'temporal'
+      ? loadTemporalDenoiser('/' + name, { device, priority: 'throughput', ...options })
+      : loadDenoiser('/' + name, { device, ...options });
+    const prepare = async (denoiser, temporal, description) => {
+      const { inputSize, outputSize = inputSize, pixels = {} } = description;
+      const [width, height] = inputSize;
+      const upscale = { width: outputSize[0], height: outputSize[1] };
+      const channels = role => pixels[role]?.channels ?? (role === 'output' ? channels('color') :
+        ['roughness', 'depth', 'exposure'].includes(role) ? 1 : 3);
+      const pixel = role => ({ channels: channels(role), ...pixels[role] });
+      const opts = { priority: 'throughput', upscale, pixels: { color: pixel('color'), output: pixel('output'), ...pixels } };
+      await denoiser.prepareForImage(width, height, opts);
+      const descriptor = (role, image, size = inputSize) => ({
+        data: image?.buffer instanceof GPUBuffer ? image.buffer : image?.texture ?? image,
+        width: size[0], height: size[1], ...pixel(role), offset: image?.offset
+      });
+      return {
+        reset: () => denoiser.reset(),
+        get memory() { return denoiser.getRuntimeInfo().memory; },
+        async run({ images, exposureView, ...frame }) {
+          const roles = temporal ? ['color', 'diffuseAlbedo', 'specularAlbedo', 'normal', 'roughness', 'depth', 'motion'] : ['color', 'albedo', 'normal'];
+          const inputs = Object.fromEntries(roles.map(role => [role, descriptor(role, images[role])]));
+          const outputPixel = pixel('output');
+          const half = outputPixel.format === 'float16';
+          const rowStride = outputPixel.rowStride ?? Math.ceil(outputSize[0] * outputPixel.channels * (half ? 2 : 4) / 4) * 4;
+          const host = half ? new Uint16Array(rowStride * outputSize[1] / 2) : new Float32Array(rowStride * outputSize[1] / 4);
+          const output = descriptor('output', images.output ?? host, outputSize);
+          const result = await denoiser.denoise(inputs, { priority: 'throughput', ...frame, output,
+            ...(temporal ? { upscale } : {}), exposureView: exposureView && descriptor('exposure', exposureView, [1, 1]) });
+          return { ...result, output: result.output.data, regions: result.stats.parts, durationMs: result.stats.durationMs,
+            longestSubmitMs: result.stats.submitMs.max };
+        }
+      };
+    };
     const open = async (name, options, description) => {
-      const weights = await loadViewportDenoiser('/' + name, { device, priority: 'throughput', ...options });
+      const weights = await load(name, options);
       const started = performance.now();
-      const workspace = weights.kind === 'temporal' ? await weights.createSequence(description) : await weights.prepare(description);
+      const workspace = await prepare(weights, name === 'temporal', description);
       return { weights, workspace, prepareMs: performance.now() - started };
     };
     const diagnostics = {};
@@ -72,7 +106,7 @@ await withViewportChrome(async (page, chrome) => {
           return compile(description);
         } });
         try {
-          const failed = await weights.createSequence({ inputSize: [33, 7], pixels: { color: { format: 'float16' } } }).then(() => false, () => true);
+          const failed = await weights.prepareForImage(33, 7, { pixels: { color: { channels: 3, format: 'float16' } } }).then(() => false, () => true);
           check(failed, 'A validation failure did not reject Viewport preparation');
         } finally {
           delete device.createComputePipelineAsync;
@@ -165,6 +199,125 @@ await withViewportChrome(async (page, chrome) => {
       check(r.output.length === 27 * 21 * 2 && r.output.every(x => Number.isFinite(x) && x >= 0), '3× two-channel frame failed');
       weights.dispose();
     }
+    // Exercise the public renderer integration without a workspace adapter.
+    {
+      const net = await loadTemporalDenoiser('/temporal', { device, priority: 'throughput' });
+      const instance = net.createInstance();
+      let compilations = 0;
+      const compile = device.createComputePipelineAsync.bind(device);
+      device.createComputePipelineAsync = description => { ++compilations; return compile(description); };
+      const owned = [];
+      const makeFrame = (w, h, ow, oh, shift = 0, storage = true) => {
+        const source = fixture([w, h], 4, shift);
+        const color = device.createTexture({ size: [w, h], format: 'rgba32float',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        owned.push(color);
+        device.queue.writeTexture({ texture: color }, source.color, { bytesPerRow: w * 16 }, [w, h]);
+        const inputs = { color };
+        for (const role of ['diffuseAlbedo', 'specularAlbedo', 'normal', 'roughness', 'depth', 'motion']) {
+          const data = source[role];
+          const buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+          owned.push(buffer);
+          device.queue.writeBuffer(buffer, 0, data);
+          inputs[role] = { data: buffer, width: w, height: h, channels: ['roughness', 'depth'].includes(role) ? 1 : 3 };
+        }
+        const output = device.createTexture({ size: [ow, oh], format: 'rgba32float', usage: GPUTextureUsage.COPY_SRC |
+          (storage ? GPUTextureUsage.STORAGE_BINDING : GPUTextureUsage.COPY_DST) });
+        owned.push(output);
+        return { inputs, output };
+      };
+      const readTexture = async texture => {
+        const { width, height } = texture;
+        const bytesPerRow = Math.ceil(width * 16 / 256) * 256;
+        const buffer = device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [width, height]);
+        device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const view = new Float32Array(buffer.getMappedRange());
+        const pixels = new Float32Array(width * height * 4);
+        for (let y = 0; y < height; ++y) pixels.set(view.subarray(y * bytesPerRow / 4, y * bytesPerRow / 4 + width * 4), y * width * 4);
+        buffer.destroy();
+        return pixels;
+      };
+      try {
+        const first = makeFrame(11, 9, 17, 13);
+        await net.prepareForImage(11, 9, { upscale: { width: 17, height: 13 } });
+        const warm = compilations;
+        const opts = { exposure: .375, jitter: [.25, -.25], frameId: 1 };
+        const a = await net.denoise(first.inputs, { ...opts, output: first.output });
+        check(a.output === first.output, 'Caller texture was not returned');
+        const pixels = await readTexture(first.output);
+        check(pixels.every(Number.isFinite), 'Non-finite texture output');
+        const host = { data: new Float32Array(17 * 13 * 4), width: 17, height: 13, channels: 4 };
+        await instance.denoise(first.inputs, { ...opts, output: host });
+        check(compare(pixels, host.data).different === 0, 'Texture output differs from CPU output');
+        check(compilations === warm, 'First frame or second instance compiled additional pipelines');
+        const next = makeFrame(11, 9, 17, 13, 2, false);
+        const second = { ...opts, frameId: 2, previousFrameId: 1, output: next.output };
+        await net.denoise(next.inputs, second);
+        const history = await readTexture(next.output);
+        check(compare(history, pixels).different > 0, 'History did not advance');
+        check(await net.denoise(next.inputs, { ...second, previousFrameId: 11 }).then(() => false, error => /last successful/.test(error.message)), 'Wrong previousFrameId accepted');
+        net.reset();
+        await net.denoise(first.inputs, { ...opts, output: first.output });
+        check(compare(pixels, await readTexture(first.output)).different === 0, 'Camera cut did not reset history');
+        await Promise.all([net.denoise(first.inputs, { ...opts, output: first.output, reset: true }),
+          instance.denoise(first.inputs, { ...opts, output: host, reset: true })]);
+        check(compare(await readTexture(first.output), host.data).different === 0, 'Independent concurrent histories differ');
+        instance.dispose();
+        const changes = [[13, 7, 13, 7], [15, 11, 30, 22], [9, 7, 27, 21], [11, 9, 17, 13]];
+        for (const [w, h, ow, oh] of changes) {
+          const { inputs, output } = makeFrame(w, h, ow, oh);
+          await net.denoise(inputs, { ...opts, output, previousFrameId: 99 });
+          check(compilations === warm, 'Texture output resize compiled pipelines');
+        }
+        const implicit = await net.denoise(first.inputs, { ...opts, upscale: { width: 17, height: 13 } });
+        check(implicit.output.data instanceof GPUBuffer && implicit.output.width === 17 && implicit.output.height === 13, 'GPU default output left device');
+        check(await net.denoise(first.inputs, { output: first.output, upscale: 2 }).then(() => false, error => /conflict/.test(error.message)), 'Conflicting upscale accepted');
+        check(await net.denoise(first.inputs, { upscale: 3.1 }).then(() => false, error => /between/.test(error.message)), 'Invalid scale accepted');
+        check(await loadDenoiser('/temporal', { device }).then(() => false, error => /loadTemporalDenoiser/.test(error.message)), 'Temporal wrong loader accepted');
+        check(await loadTemporalDenoiser('/spatial', { device }).then(() => false, error => /loadDenoiser/.test(error.message)), 'Spatial wrong loader accepted');
+        check(await loadTemporalDenoiser('/small', { device }).then(() => false, error => /Temporal/.test(error.message)), 'OIDN 2 wrong loader accepted');
+        const survivor = net.createInstance();
+        net.dispose();
+        try {
+          await survivor.denoise(first.inputs, { ...opts, output: host });
+          check(compare(pixels, host.data).different === 0 && compilations === warm, 'Disposing parent invalidated the instance');
+        } finally {
+          survivor.dispose();
+        }
+        const resizePipelines = compilations - warm;
+        const spatial = await loadDenoiser('/spatial', { device });
+        try {
+          const { inputs } = first;
+          const guides = { color: inputs.color, albedo: inputs.diffuseAlbedo, normal: inputs.normal };
+          await spatial.prepareForImage(11, 9);
+          const target = device.createTexture({ size: [11, 9], format: 'rgba32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+          owned.push(target);
+          const result = await spatial.denoise(guides, { ...opts, priority: 'throughput', output: target });
+          const hostOutput = { data: new Float32Array(11 * 9 * 4), width: 11, height: 9, channels: 4 };
+          await spatial.denoise(guides, { ...opts, priority: 'throughput', output: hostOutput });
+          check(result.output === target && compare(await readTexture(target), hostOutput.data).different === 0, 'Spatial GPU texture output differs');
+          const rgb = { ...guides, color: { data: inputs.color, width: 11, height: 9, channels: 3 } };
+          const packedRGB = { data: new Float32Array(11 * 9 * 3), width: 11, height: 9, channels: 3 };
+          await spatial.denoise(rgb, { ...opts, output: target });
+          await spatial.denoise(rgb, { ...opts, output: packedRGB });
+          const pixels = await readTexture(target);
+          check(pixels.every((v, i) => i % 4 === 3 ? v === 1 : v === packedRGB.data[(i >> 2) * 3 + i % 4]), 'RGB texture output differs');
+          check(spatial.getRuntimeInfo().lastExecution.width === 11, 'Spatial runtime info missing');
+        } finally {
+          spatial.dispose();
+        }
+        diagnostics.publicAPI = { textureOutput: 'bit-identical to CPU output', resizePipelines, sharedInstance: true,
+          cameraCut: true, historyValidation: true, gpuDefault: true, wrongLoaders: true };
+      } finally {
+        net.dispose();
+        instance.dispose();
+        for (const resource of owned) resource.destroy();
+        delete device.createComputePipelineAsync;
+      }
+    }
     diagnostics.resizePipelines = {};
     for (const name of ['spatial', 'temporal']) {
       const temporal = name === 'temporal';
@@ -180,13 +333,13 @@ await withViewportChrome(async (page, chrome) => {
           return compile(description);
         } });
       }
-      const denoiser = await loadViewportDenoiser('/' + name, { device, tileSize: [96, 96], priority: 'throughput' });
+      const denoiser = await load(name, { tileSize: [96, 96] });
       try {
         const records = [];
         for (const [index, [inputSize, outputSize]] of requests.entries()) {
           const before = [...counts];
           const layout = { inputSize, outputSize };
-          const workspace = temporal ? await denoiser.createSequence(layout) : await denoiser.prepare(layout);
+          const workspace = await prepare(denoiser, temporal, layout);
           const prepared = counts.map((count, i) => count - before[i]);
           const source = fixture(inputSize);
           const color = device.createTexture({
@@ -226,7 +379,6 @@ await withViewportChrome(async (page, chrome) => {
           } finally {
             color.destroy();
             for (const { buffer } of Object.values(resident)) buffer.destroy();
-            workspace.dispose();
           }
         }
         diagnostics.resizePipelines[name] = records;
@@ -316,7 +468,7 @@ await withViewportChrome(async (page, chrome) => {
           times.push(run.durationMs);
         }
         (diagnostics.sizes ??= []).push({ inputSize, outputSize, prepareMs: bench.prepareMs,
-          durationMs: times, memory: bench.workspace.memory });
+          durationMs: times, memory: bench.weights.getRuntimeInfo().memory });
         bench.weights.dispose();
       }
     }

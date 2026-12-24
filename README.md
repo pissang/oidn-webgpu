@@ -61,7 +61,7 @@ For the models above, pass `hdr` to match the weights. The library detects the m
 | [`rtvsd_col_alb_nrm_i8.tza`](https://github.com/RenderKit/oidn-weights/blob/8dbb37d77409ddc85afe581898600b2d6e175358/rtvsd_col_alb_nrm_i8.tza) | Spatial, same-size output | Color, albedo, normal |
 | [`rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza`](https://github.com/RenderKit/oidn-weights/blob/8dbb37d77409ddc85afe581898600b2d6e175358/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza) | Temporal, 1× to 3× output | Color, diffuse and specular albedo, normal, roughness, depth, motion |
 
-Use [the Browser Viewport API](docs/web.md#oidn-3-viewport) or [the Native Viewport API](native/README.md#oidn-3-viewport) with these weights.
+In browsers, load Spatial weights with `loadDenoiser` and Temporal weights with `loadTemporalDenoiser`. See the [Browser Viewport API](docs/web.md#oidn-3-viewport) and [Native Viewport API](native/README.md#oidn-3-viewport).
 
 ## Documentation
 

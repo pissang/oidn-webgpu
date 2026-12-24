@@ -29,6 +29,10 @@ import {
 } from './denoiserConfig.js';
 import { warnDeprecated } from './deprecation.js';
 import { DenoiseRun, type RunComplete, type RunParams } from './denoiseRun.js';
+import type { SpatialRuntime } from './viewport/spatial.js';
+import type { SpatialPrepareOptions, ViewportDenoiseOptions, ViewportDenoiseResult } from './viewport/api.js';
+import type { FloatImage, SpatialDenoiseInputs, ViewportImageSource } from './viewport/images.js';
+import type { ViewportOptions } from './viewport/browser.js';
 import { DenoiseSession, DeviceLossMonitor, type DenoiserBackend } from './denoiseSession.js';
 
 export type EngineSetting = 'auto' | 'wgsl' | 'webnn';
@@ -57,7 +61,7 @@ export interface ExperimentalOptions {
 /** @deprecated Use `DenoiserOptions`. */
 export type UNetOptions = DenoiserOptions;
 
-export interface DenoiserOptions {
+export interface DenoiserOptions extends Pick<ViewportOptions, 'maxMemoryBytes' | 'tileSize' | 'dot'> {
   /**
    * Device to run on. Without one, `loadDenoiser` requests a high-performance
    * adapter with every optional feature the library can use.
@@ -348,6 +352,7 @@ export type DenoiserBackendFactory = (
 
 /** @internal Construction hooks for the library's tests and GPU checks; not covered by semver. */
 export interface DenoiserInternals {
+  viewport?: SpatialRuntime;
   /** Replaces the executors. */
   backend?: DenoiserBackendFactory;
   /**
@@ -389,7 +394,8 @@ function kernelInfo(native: NativeUNetExecutor): KernelInfo {
 class Denoiser {
   private _device: GPUDevice;
   private _engine: EngineSetting;
-  private _session: DenoiseSession;
+  private _session!: DenoiseSession;
+  private _viewport?: SpatialRuntime;
 
   /**
    * Prefer `loadDenoiser`, which also parses the weights and compiles the
@@ -402,6 +408,12 @@ class Denoiser {
     opts: DenoiserOptions = {},
     internals: DenoiserInternals = {}
   ) {
+    this._device = device;
+    if (internals.viewport) {
+      this._viewport = internals.viewport;
+      this._engine = 'wgsl';
+      return;
+    }
     const config = normalizeDenoiserOptions(opts);
     this._engine = config.engine;
     const modelSpec = config.modelSpec ?? detectUNetModelSpec(hostTensors);
@@ -417,7 +429,6 @@ class Denoiser {
       );
     }
 
-    this._device = device;
     const deviceLoss = new DeviceLossMonitor(device);
     const backend = (internals.backend ?? createBackend)(device, validatedModel, config);
     const native = backend.native;
@@ -438,6 +449,7 @@ class Denoiser {
 
   /** Completes backend compilation before first interactive use. */
   async prepare() {
+    if (this._viewport) return;
     const session = this._session;
     if (session.webnn) {
       await session.webnn.prepare();
@@ -462,7 +474,7 @@ class Denoiser {
   async prepareForImage(
     width: number,
     height: number,
-    options: {
+    options: SpatialPrepareOptions & {
       /** Defaults to `'responsive'`. */
       priority?: Priority;
       /** @deprecated Use `priority`: `true` is `'throughput'`, `false` is `'responsive'`. */
@@ -471,6 +483,7 @@ class Denoiser {
       tileOverlap?: number;
     } = {}
   ) {
+    if (this._viewport) return this._viewport.prepareForImage(width, height, options);
     const session = this._session;
     const priority = normalizePriority(options as PriorityOptions, session.defaultPriority);
     const route = session.resolveRoute(width, height, priority);
@@ -509,6 +522,7 @@ class Denoiser {
    * `debug` holds diagnostics that may change in any release.
    */
   getRuntimeInfo(): DenoiserRuntimeInfo {
+    if (this._viewport) return this._viewport.getRuntimeInfo();
     const session = this._session;
     const native = session.native;
     const executor = session.webnn ?? native!;
@@ -544,6 +558,7 @@ class Denoiser {
    */
   profileNextExecution() {
     warnDeprecated('profileNextExecution');
+    if (this._viewport) return false;
     if (!this._session.canProfile()) return false;
     this._session.profileNextImage = true;
     return true;
@@ -552,6 +567,7 @@ class Denoiser {
   /** @deprecated Pass `profile: true` to `denoise`; the profile is in its result. */
   getLastExecutionProfile() {
     warnDeprecated('getLastExecutionProfile');
+    if (this._viewport) return undefined;
     const profile = this._session.lastImageProfile;
     return profile ? Promise.resolve(profile) : undefined;
   }
@@ -563,10 +579,21 @@ class Denoiser {
    * promise. Aborting `signal` rejects with a DOMException named `AbortError`;
    * an already-aborted signal rejects without submitting work.
    */
-  denoise<T extends DenoiseImage>(
-    inputs: DenoiseInputs<T>,
-    options: DenoiseOptions<T> = {}
-  ): Promise<DenoiseResult<T>> {
+  denoise<T extends DenoiseImage>(inputs: DenoiseInputs<T>, options?: DenoiseOptions<T> & { output?: never }): Promise<DenoiseResult<T>>;
+  denoise<O extends ViewportImageSource>(inputs: SpatialDenoiseInputs, options: ViewportDenoiseOptions & { output: O }): Promise<ViewportDenoiseResult<O>>;
+  denoise(inputs: SpatialDenoiseInputs & { color: GPUTexture }, options?: ViewportDenoiseOptions & { output?: undefined }): Promise<ViewportDenoiseResult<FloatImage<GPUBuffer>>>;
+  denoise(inputs: SpatialDenoiseInputs, options?: ViewportDenoiseOptions & { output?: undefined }): Promise<ViewportDenoiseResult>;
+  denoise(inputs: SpatialDenoiseInputs, options?: ViewportDenoiseOptions): Promise<ViewportDenoiseResult<ViewportImageSource>>;
+  denoise<T extends DenoiseImage>(inputs: DenoiseInputs<T> | SpatialDenoiseInputs,
+    options: DenoiseOptions<T> & ViewportDenoiseOptions = {}): Promise<DenoiseResult<T> | ViewportDenoiseResult<ViewportImageSource>> {
+    if (this._viewport) return this._viewport.denoise(inputs, options);
+    if (options.output !== undefined || !('data' in inputs.color)) {
+      return Promise.reject(new Error('This image or output requires OIDN 3 Spatial weights'));
+    }
+    return this.denoiseUNet(inputs as DenoiseInputs<T>, options);
+  }
+
+  private denoiseUNet<T extends DenoiseImage>(inputs: DenoiseInputs<T>, options: DenoiseOptions<T>): Promise<DenoiseResult<T>> {
     const { signal, profile, progress, scheduling, denoiseAlpha } = options;
     return new Promise<DenoiseResult<T>>((resolve, reject) => {
       if (signal?.aborted) {
@@ -615,6 +642,15 @@ class Denoiser {
    */
   tileExecute<T extends DenoiseImage>(params: TileExecuteParams<T>): () => void {
     warnDeprecated('tileExecute');
+    if (this._viewport) {
+      const abort = new AbortController();
+      const { color, albedo, normal, done, error, progress, ...options } = params;
+      void this.denoise({ color, albedo, normal }, { ...options, priority: normalizePriority(params, 'responsive'), signal: abort.signal,
+        progress: progress && (({ output, data, region, index, count }) =>
+          progress(output, data as DenoiseOutput<T> | undefined, new Tile(region.x, region.y, region.width, region.height), index, count)) })
+        .then(({ output }) => done(output), reason => { if (!abort.signal.aborted) return error?.(reason); });
+      return () => abort.abort();
+    }
     const { color, albedo, normal, denoiseAlpha, scheduling, progress, done, error } = params;
     return this._createRun<T>({
       color, albedo, normal, denoiseAlpha, scheduling, error,
@@ -633,7 +669,8 @@ class Denoiser {
   }
 
   dispose() {
-    this._session.dispose();
+    if (this._viewport) this._viewport.dispose();
+    else this._session.dispose();
   }
 }
 

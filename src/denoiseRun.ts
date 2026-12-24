@@ -59,7 +59,7 @@ export function isGPUImageData(
 const now = () =>
   typeof performance === 'undefined' ? Date.now() : performance.now();
 
-function summarizeTimes(times: readonly number[]): SubmitTimes {
+export function summarizeTimes(times: readonly number[]): SubmitTimes {
   const sorted = [...times].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
   return {

@@ -176,3 +176,31 @@ async function denoiseWithFloatGuides() {
 new NativeUNetExecutor({}, model);
 
 export { executor, output, precision, matrix, plan, unet, legacy, legacyTwo, legacyUndefined, sameClass, asDenoiser, legacyOptions, legacyEngine, fromLib, deprecatedExecutor, denoiseWithFloatGuides };
+
+// OIDN 3 uses the same Spatial Denoiser type and a separate Temporal type.
+import { loadTemporalDenoiser, type TemporalDenoiser, type TemporalDenoiseInputs } from 'oidn-webgpu';
+async function viewportAPI(device: GPUDevice, color: GPUTexture, output: GPUTexture, data: GPUBuffer) {
+  const temporal: TemporalDenoiser = await loadTemporalDenoiser(tza, { device, priority: 'throughput' });
+  const rgb = { data, width: 64, height: 64, channels: 3 };
+  const scalar = { ...rgb, channels: 1 };
+  const inputs: TemporalDenoiseInputs = { color, diffuseAlbedo: rgb, specularAlbedo: rgb, normal: rgb,
+    roughness: scalar, depth: scalar, motion: rgb };
+  await temporal.prepareForImage(64, 64, { upscale: { width: 96, height: 96 } });
+  const a = await temporal.denoise({ ...inputs, color }, { output, jitter: [.25, -.25] });
+  const exactTexture: GPUTexture = a.output;
+  const b = await temporal.denoise({ ...inputs, color }, { upscale: 1.5 });
+  const gpuBuffer: GPUBuffer = b.output.data;
+  const independent = temporal.createInstance();
+  temporal.reset();
+  temporal.dispose();
+  independent.getRuntimeInfo();
+  independent.dispose();
+  const spatial: Denoiser = await loadDenoiser(tza, { device });
+  const c = await spatial.denoise({ color, albedo: rgb, normal: rgb }, { output });
+  const spatialTexture: GPUTexture = c.output;
+  // @ts-expect-error Temporal requires both material albedos, normal, depth, roughness and motion.
+  void temporal.denoise({ color, normal: rgb });
+  // @ts-expect-error A boolean is not an upscale factor.
+  void temporal.prepareForImage(64, 64, { upscale: true });
+  void [exactTexture, gpuBuffer, spatialTexture];
+}

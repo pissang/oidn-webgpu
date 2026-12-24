@@ -107,13 +107,30 @@ await withViewportChrome(async (page, chrome) => {
           const { model, precision, gpuEngine, kernel, lastExecution } = net.getRuntimeInfo();
           Object.assign(info, { model, precision, gpuEngine, kernel, route: lastExecution.route });
         } else {
-          const net = await (original ? reference : api).loadViewportDenoiser('/' + kind,
-            { device, priority, dot: original && !baseline ? 'unpack' : undefined });
-          const layout = { inputSize: size, outputSize: size };
-          const work = kind === 'temporal' ? await net.createSequence(layout) : await net.prepare(layout);
-          const images = { ...inputs, color: source === 'texture' ? { texture } : inputs.color, output: { buffer: output } };
-          run = (i, reset = false) => work.run({ images, reset, exposure, jitter: [i % 2 ? -.25 : .25, 0] });
-          dispose = () => net.dispose();
+          const provider = original ? reference : api;
+          const options = { device, dot: original && !baseline ? 'unpack' : undefined };
+          if (provider.loadTemporalDenoiser) {
+            const net = kind === 'temporal' ? await provider.loadTemporalDenoiser('/' + kind, { ...options, priority })
+              : await provider.loadDenoiser('/' + kind, options);
+            const descriptor = ({ buffer }) => ({ data: buffer, width, height, channels: 3 });
+            const images = Object.fromEntries(Object.entries(inputs).map(([role, value]) => [role,
+              { ...descriptor(value), channels: ['depth', 'roughness'].includes(role) ? 1 : 3 }]));
+            if (source === 'texture') images.color = { data: texture, width, height, channels: 3 };
+            await net.prepareForImage(width, height, { priority, pixels: { color: { channels: 3 } } });
+            run = async (i, reset = false) => {
+              const result = await net.denoise(images, { priority, reset, exposure, jitter: [i % 2 ? -.25 : .25, 0], output: descriptor({ buffer: output }) });
+              return { ...result, regions: result.stats.parts };
+            };
+            dispose = () => net.dispose();
+          } else {
+            // Compare with bundles built before the public API was introduced.
+            const net = await provider.loadViewportDenoiser('/' + kind, { ...options, priority });
+            const layout = { inputSize: size, outputSize: size };
+            const work = kind === 'temporal' ? await net.createSequence(layout) : await net.prepare(layout);
+            const images = { ...inputs, color: source === 'texture' ? { texture } : inputs.color, output: { buffer: output } };
+            run = (i, reset = false) => work.run({ images, reset, exposure, jitter: [i % 2 ? -.25 : .25, 0] });
+            dispose = () => net.dispose();
+          }
           const { regions, submits, memory } = await run(0);
           Object.assign(info, { regions, submits, memory });
         }

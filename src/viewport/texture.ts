@@ -65,8 +65,13 @@ export class ViewportTextureCopies {
       variants.set(textureCopyKey(false, layout), { depth: false, layout });
       if (layout.channels === 1) variants.set(textureCopyKey(true, layout), { depth: true, layout });
     }
-    return Promise.all([...variants].filter(([key]) => !this.pipelines.has(key))
-      .map(async ([key, { depth, layout }]) => [key, await this.compile(depth, layout, frame.input)] as const));
+    const output = frame.pixels.output;
+    const writes = (['rgba32float', 'rgba16float'] as const).map(format => {
+      const key = this.outputKey(format, output);
+      return this.pipelines.has(key) ? undefined : this.compileOutput(format, output, frame.output).then(pipeline => [key, pipeline] as const);
+    }).filter(item => item !== undefined);
+    return Promise.all([...writes, ...[...variants].filter(([key]) => !this.pipelines.has(key))
+      .map(async ([key, { depth, layout }]) => [key, await this.compile(depth, layout, frame.input)] as const)]);
   }
 
   remember(built: readonly (readonly [string, GPUComputePipeline])[]) {
@@ -143,6 +148,48 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ] });
     return { pipeline, bindings, groups: staging.groups };
   }
+
+  private outputKey(format: GPUTextureFormat, layout: PixelLayout) {
+    return `output/${format}/${layout.format}/${layout.channels}`;
+  }
+
+  private compileOutput(format: 'rgba32float' | 'rgba16float', layout: PixelLayout, size: ViewportSize) {
+    const { declaration } = textureCopyUniform(size, layout).description;
+    const half = layout.format === 'float16';
+    const module = this.device.createShaderModule({ label: 'viewport/output-texture', code: /* wgsl */ `
+@group(0) @binding(0) var dst: texture_storage_2d<${format}, write>;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+${declaration}
+@compute @workgroup_size(${workgroupX}, ${workgroupY})
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= params.samples / ${layout.channels}u || id.y >= params.height) { return; }
+  let value = vec4f(sample(id.xy, 0u), sample(id.xy, 1u), sample(id.xy, 2u), ${layout.channels === 4 ? 'sample(id.xy, 3u)' : '1.0'});
+  textureStore(dst, vec2i(id.xy), value);
+}
+fn sample(p: vec2u, c: u32) -> f32 {
+  let s = p.x * ${layout.channels}u + min(c, ${layout.channels - 1}u);
+  let row = p.y * params.rowWords;
+  return ${half ? 'unpack2x16float(src[row + s / 2u])[s % 2u]' : 'bitcast<f32>(src[row + s])'};
+}` });
+    return this.device.createComputePipelineAsync({ label: 'viewport/output-texture', layout: 'auto', compute: { module } });
+  }
+
+  bindOutput(texture: GPUTexture, staging: ViewportTextureStaging, layout: PixelLayout, size: ViewportSize): TextureCopy {
+    if (texture.dimension !== '2d' || texture.depthOrArrayLayers !== 1 || texture.sampleCount !== 1 ||
+        texture.width !== size[0] || texture.height !== size[1] || !(texture.usage & GPUTextureUsage.STORAGE_BINDING) ||
+        (texture.format !== 'rgba32float' && texture.format !== 'rgba16float')) {
+      throw new Error('Viewport output texture requires matching dimensions, rgba32float or rgba16float and STORAGE_BINDING usage');
+    }
+    const pipeline = this.pipelines.get(this.outputKey(texture.format, layout))!;
+    const bindings = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: texture.createView({ dimension: '2d', mipLevelCount: 1 }) },
+      { binding: 1, resource: { buffer: staging.buffer } },
+      { binding: 2, resource: { buffer: staging.params } }
+    ] });
+    return { pipeline, bindings, groups: [Math.ceil(size[0] / workgroupX), Math.ceil(size[1] / workgroupY)] };
+  }
+
+  get size() { return this.pipelines.size; }
 
   clear() { this.pipelines.clear(); }
 }

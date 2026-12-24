@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Denoiser, loadDenoiser, loadTemporalDenoiser, TemporalDenoiser } from '../lib/main.js';
 import test from 'node:test';
 import { HostTensor, parseTZA, TensorDesc } from '../lib/tza.js';
 import {
@@ -98,6 +99,35 @@ function tensorsFor(spec) {
   return weights;
 }
 
+// A valid archive with the complete tensor table and independent data ranges.
+function modelArchive(tensors) {
+  const typeCode = { Float16: 'h', Float32: 'f', Int8: 'b', UInt8: 'B' };
+  const entries = [...tensors].map(([name, tensor]) => ({ name: Buffer.from(name), tensor }));
+  const tableSize = entries.reduce((total, { name, tensor: { desc } }) => total + 2 + name.length + 1 +
+    4 * desc.dims.length + desc.layout.length + 2 + 16, 4);
+  const dataSize = entries.reduce((total, { tensor }) => total + tensor.data.byteLength, 0);
+  const bytes = Buffer.alloc(12 + tableSize + dataSize);
+  bytes.writeUInt16LE(0x41d7, 0);
+  bytes.writeUInt8(3, 2);
+  bytes.writeBigUInt64LE(12n, 4);
+  bytes.writeUInt32LE(entries.length, 12);
+  let at = 16;
+  let dataOffset = 12 + tableSize;
+  for (const { name, tensor: { desc, data } } of entries) {
+    bytes.writeUInt16LE(name.length, at); at += 2;
+    name.copy(bytes, at); at += name.length;
+    bytes.writeUInt8(desc.dims.length, at++);
+    for (const dim of desc.dims) { bytes.writeUInt32LE(dim, at); at += 4; }
+    at += bytes.write(desc.layout, at);
+    at += bytes.write(typeCode[desc.dataType], at);
+    at++; // uncompressed
+    bytes.writeBigUInt64LE(BigInt(dataOffset), at); at += 8;
+    bytes.writeBigUInt64LE(BigInt(data.byteLength), at); at += 8;
+    bytes.set(data, dataOffset); dataOffset += data.byteLength;
+  }
+  return bytes;
+}
+
 const limits = {
   maxBufferSize: 512 * 1024 ** 2,
   maxStorageBufferBindingSize: 128 * 1024 ** 2,
@@ -108,6 +138,40 @@ const limits = {
   maxComputeWorkgroupStorageSize: 16384,
   maxComputeWorkgroupSizeY: 256
 };
+
+test('public loaders classify complete Viewport archives and reject unknown or wrong models before using a device', async () => {
+  const device = { features: new Set(), limits, lost: new Promise(() => {}) };
+  const spatial = modelArchive(tensorsFor(VIEWPORT_SPATIAL));
+  const temporal = modelArchive(tensorsFor(VIEWPORT_TEMPORAL));
+  const denoiser = await loadDenoiser(spatial, { device });
+  assert.ok(denoiser instanceof Denoiser);
+  assert.equal(denoiser.getRuntimeInfo().modelFamily, 'oidn-3-viewport-spatial');
+  denoiser.dispose();
+  const net = await loadTemporalDenoiser(temporal, { device });
+  assert.ok(net instanceof TemporalDenoiser);
+  const instance = net.createInstance();
+  net.dispose();
+  assert.equal(instance.getDevice(), device);
+  instance.dispose();
+  assert.throws(() => instance.createInstance(), /disposed/);
+  await assert.rejects(loadDenoiser(temporal), /loadTemporalDenoiser/);
+  await assert.rejects(loadTemporalDenoiser(spatial), /loadDenoiser/);
+  await assert.rejects(loadTemporalDenoiser(archive([{ name: 'other', type: 'f' }], 2)), /Temporal weights/);
+  for (const kind of [VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL]) {
+    const load = kind === VIEWPORT_SPATIAL ? loadDenoiser : loadTemporalDenoiser;
+    const corrupt = tensorsFor(kind);
+    corrupt.set('extra.weight', corrupt.get('embed.conv_a.weight'));
+    await assert.rejects(load(modelArchive(corrupt)), /Unexpected Viewport tensor/);
+    corrupt.delete('extra.weight');
+    corrupt.delete('dec0.fe_conv.scale');
+    await assert.rejects(load(modelArchive(corrupt)), /dec0.fe_conv.scale/);
+    const wrong = tensorsFor(kind);
+    const tensor = wrong.get('embed.conv_a.weight');
+    tensor.desc.dataType = 'Int8';
+    tensor.data = tensor.data.subarray(0, tensor.desc.getByteSize());
+    await assert.rejects(load(modelArchive(wrong)), /embed.conv_a.weight/);
+  }
+});
 
 test('Viewport validates both model topologies and accounts for persistent and reusable storage', () => {
   for (const [spec, count] of [[VIEWPORT_SPATIAL, 109], [VIEWPORT_TEMPORAL, 111]]) {

@@ -56,6 +56,16 @@ export interface ViewportMemory {
   largestBinding: number;
 }
 
+export interface ViewportGrid {
+  columns: number;
+  rows: number;
+  overlap: number;
+  inputPixelCount: number;
+  inputShapeCount: number;
+  tileWidth: number;
+  tileHeight: number;
+}
+
 export interface ViewportPlan {
   layout: FrameLayout;
   jobs: ShaderJob[];
@@ -64,6 +74,7 @@ export interface ViewportPlan {
   slots: { capacity: number; values: string[] }[];
   memory: ViewportMemory;
   regions: number;
+  grid: ViewportGrid;
   dot: ViewportDot | 'tiled';
 }
 
@@ -311,7 +322,13 @@ export function planViewportFrame(
     const dispatchFits = jobs.every(job => job.groupX <= limits.maxComputeWorkgroupsPerDimension &&
       job.groupY <= limits.maxComputeWorkgroupsPerDimension);
     if (total <= budget && largestBinding <= bound && dispatchFits) {
-      return { layout, jobs, slots, persistent, uniforms, regions: regions.length, dot, memory: {
+      const grid: ViewportGrid = {
+        columns: Math.ceil(w / candidate[0]), rows: Math.ceil(h / candidate[1]), overlap: halo,
+        inputPixelCount: regions.reduce((sum, region) => sum + region.width * region.height, 0),
+        inputShapeCount: new Set(regions.map(region => `${region.width}x${region.height}`)).size,
+        tileWidth: candidate[0], tileHeight: candidate[1]
+      };
+      return { layout, jobs, slots, persistent, uniforms, regions: regions.length, grid, dot, memory: {
         weights: weightBytes,
         history: persistent.reduce((n, item) => n + (item.history ? item.bytes : 0), 0),
         scratch: total - persistent.reduce((n, item) => n + (item.data || item.history ? item.bytes : 0), 0),

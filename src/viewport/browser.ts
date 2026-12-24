@@ -1,6 +1,6 @@
 import { compileBrowserPipeline } from '../browserPipeline.js';
-import { initWebGPUBackend } from '../backend.js';
 import { DeviceLossMonitor } from '../denoiseSession.js';
+import { summarizeTimes } from '../denoiseRun.js';
 import { normalizePriority } from '../denoiserConfig.js';
 import { scopedGPUWork } from '../gpuErrorScope.js';
 import type { OIDNGPUAsyncDevice, OIDNGPUBuffer, OIDNGPUComputePassEncoder, OIDNGPUComputePipeline, OIDNGPUDevice } from '../gpuTypes.js';
@@ -8,15 +8,14 @@ import { selectSubgroupMatrixConfig } from '../kernels/subgroupMatrix.js';
 import { LayeredPacing } from '../layeredPacing.js';
 import type { DenoiserSource } from '../main.js';
 import { OIDNResourceTracker } from '../resourceTracker.js';
-import { parseTZA, tzaVersion } from '../tza.js';
-import type { Priority } from '../UNet.js';
+import type { Priority, SubmitTimes } from '../UNet.js';
 import { encodeViewportPass, ViewportWorkspace, type ViewportBinding } from './execution.js';
 import {
-  initialViewportHistory, normalizeFrameLayout, viewportFrameConstants, type FrameLayout,
-  type ViewportFrameLayout, type ViewportFrameParams, type ViewportRole
+  initialViewportHistory, viewportFrameConstants, type FrameLayout,
+  type ViewportFrameParams, type ViewportRole
 } from './frame.js';
-import { validateViewportModel, type ViewportModel } from './model.js';
-import { planViewportFrame, viewportWeights, type ViewportMemory, type ViewportPlan, type ViewportPlanOptions } from './plan.js';
+import type { ViewportModel } from './model.js';
+import { planViewportFrame, viewportWeights, type ViewportGrid, type ViewportMemory, type ViewportPlan, type ViewportPlanOptions } from './plan.js';
 import { ViewportProfile } from './profile.js';
 import {
   allocateViewportTextureStaging, encodeViewportTextureCopies, releaseViewportTextureStaging, ViewportTextureCopies,
@@ -32,7 +31,7 @@ export interface ViewportOptions extends Omit<ViewportPlanOptions, 'matrix' | 's
 export type ViewportImage = Float32Array | Uint16Array | { buffer: GPUBuffer; offset?: number };
 export type ViewportInputImage = ViewportImage | ViewportTextureImage;
 type ImageRoles = Partial<Record<Exclude<ViewportRole, 'exposure' | 'output'>, ViewportInputImage>> &
-  { output?: ViewportImage };
+  { output?: ViewportImage | ViewportTextureImage };
 
 export interface ViewportFrame extends ViewportFrameParams {
   images: ImageRoles;
@@ -43,7 +42,8 @@ export interface ViewportFrame extends ViewportFrameParams {
 }
 
 export interface ViewportResult {
-  output: ViewportImage;
+  output: ViewportImage | ViewportTextureImage;
+  submitMs: SubmitTimes;
   memory: ViewportMemory;
   regions: number;
   submits: number;
@@ -54,29 +54,11 @@ export interface ViewportResult {
 
 export interface PreparedViewport {
   readonly memory: ViewportMemory;
+  readonly grid: ViewportGrid;
   run(frame: ViewportFrame): Promise<ViewportResult>;
-  dispose(): void;
-}
-
-export interface ViewportSequence extends PreparedViewport {
   reset(): void;
-}
-
-export interface SpatialViewportDenoiser {
-  readonly kind: 'spatial';
-  readonly device: GPUDevice;
-  prepare(layout: ViewportFrameLayout): Promise<PreparedViewport>;
   dispose(): void;
 }
-
-export interface TemporalViewportDenoiser {
-  readonly kind: 'temporal';
-  readonly device: GPUDevice;
-  createSequence(layout: ViewportFrameLayout): Promise<ViewportSequence>;
-  dispose(): void;
-}
-
-export type ViewportDenoiser = SpatialViewportDenoiser | TemporalViewportDenoiser;
 
 class ViewportCancelled extends Error {
   override name = 'AbortError';
@@ -102,7 +84,7 @@ async function checkedGPU<T>(device: GPUDevice, work: () => T) {
   }
 }
 
-class BrowserViewport {
+export class BrowserViewport {
   private readonly tracker = new OIDNResourceTracker();
   private readonly weights = new Map<string, ViewportBinding>();
   private readonly pipelines = new Map<string, OIDNGPUComputePipeline>();
@@ -113,6 +95,7 @@ class BrowserViewport {
   readonly priority: Priority;
   readonly target: number;
   private disposed = false;
+  private instances = 0;
   private building = 0;
   private preparation: Promise<unknown> = Promise.resolve();
 
@@ -132,10 +115,40 @@ class BrowserViewport {
     observeViewportDevice(device, new WeakRef(this));
   }
 
-  async prepare(description: ViewportFrameLayout) {
+  retain() {
+    if (this.disposed) throw new Error('Viewport denoiser is disposed');
+    this.instances++;
+  }
+
+  release() {
+    if (--this.instances === 0) this.dispose();
+  }
+
+  async allocateOutput(bytes: number) {
+    let buffer: GPUBuffer | undefined;
+    try {
+      await checkedGPU(this.device, () => {
+        buffer = this.device.createBuffer({ label: 'viewport/output', size: bytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+      });
+      return this.tracker.track('gpu-buffer', buffer!);
+    } catch (error) {
+      buffer?.destroy();
+      throw error;
+    }
+  }
+
+  releaseOutput(buffer: GPUBuffer) {
+    this.tracker.release('gpu-buffer', buffer, () => buffer.destroy());
+  }
+
+  getRuntimeInfo() {
+    return { priority: this.priority, targetSubmitMs: this.target, resources: this.tracker.snapshot(),
+      pipelines: this.pipelines.size + this.textures.size, dot: this.packed.dot };
+  }
+
+  async prepare(layout: FrameLayout) {
     if (!this.model || this.disposed) throw new Error('Viewport denoiser is disposed');
-    const layout = normalizeFrameLayout(this.model.spec.kind, description.inputSize,
-      description.outputSize ?? description.inputSize, new Map(Object.entries(description.pixels ?? {})));
     const preparation = this.preparation.then(() => this.prepareWorkspace(layout));
     this.preparation = preparation.then(() => undefined, () => undefined);
     return preparation;
@@ -218,7 +231,7 @@ function observeViewportDevice(device: GPUDevice, viewport: WeakRef<BrowserViewp
   void device.lost.then(dispose, dispose);
 }
 
-class BrowserPrepared implements ViewportSequence {
+class BrowserPrepared implements PreparedViewport {
   private history = initialViewportHistory();
   private generation = 0;
   private disposed = false;
@@ -237,6 +250,7 @@ class BrowserPrepared implements ViewportSequence {
   ) {}
 
   get memory() { return this.workspace.plan.memory; }
+  get grid() { return this.workspace.plan.grid; }
 
   reset() {
     ++this.generation;
@@ -266,6 +280,8 @@ class BrowserPrepared implements ViewportSequence {
     const { device } = this.owner;
     const start = performance.now();
     const staging: GPUBuffer[] = [];
+    let temporaryOutput: GPUTexture | undefined;
+    let outputDestination: GPUTexture | undefined;
     const textureBuffers = new Map<ViewportRole, ViewportTextureStaging>();
     let submitted = false;
     let profile: ViewportProfile | undefined;
@@ -287,6 +303,7 @@ class BrowserPrepared implements ViewportSequence {
         ? new Uint16Array(this.layout.pixels.output.bytes / 2) : new Float32Array(this.layout.pixels.output.bytes / 4));
       const binding = new Map<string, ViewportBinding>();
 
+      let outputCopy: ReturnType<ViewportTextureCopies['bindOutput']> | undefined;
       const copies: ReturnType<ViewportTextureCopies['bind']>[] = [];
       const dispatches = await checkedGPU(device, () => {
         if (frame.profile && device.features.has('timestamp-query')) {
@@ -294,7 +311,26 @@ class BrowserPrepared implements ViewportSequence {
         }
         for (const role of this.layout.roles) {
           const image = role === 'output' ? resultImage : role === 'exposure' ? frame.exposureView : frame.images[role];
-          binding.set(role, this.bindImage(role, image, staging, copies, textureBuffers));
+          if (role === 'output' && isTextureImage(image)) {
+            const layout = this.layout.pixels.output;
+            let staged = this.textureBuffers.get(role);
+            if (!staged) {
+              staged = allocateViewportTextureStaging(device, role, layout, this.layout.output);
+              textureBuffers.set(role, staged);
+            }
+            const texture = image.texture;
+            if (!(texture.usage & GPUTextureUsage.STORAGE_BINDING) && texture.usage & GPUTextureUsage.COPY_DST) {
+              if (texture.dimension !== '2d' || texture.depthOrArrayLayers !== 1 || texture.sampleCount !== 1 ||
+                  texture.width !== this.layout.output[0] || texture.height !== this.layout.output[1]) {
+                throw new Error('Invalid Viewport output texture');
+              }
+              temporaryOutput = device.createTexture({ label: 'viewport/output-copy', size: [texture.width, texture.height],
+                format: texture.format, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+              outputDestination = texture;
+            }
+            outputCopy = this.owner.textures.bindOutput(temporaryOutput ?? texture, staged, layout, this.layout.output);
+            binding.set(role, { buffer: staged.buffer as unknown as OIDNGPUBuffer, size: layout.bytes });
+          } else binding.set(role, this.bindImage(role, image, staging, copies, textureBuffers));
         }
         const parity = temporal ? state.parity : 0;
         const cached = !staging.length ? this.bindings.get(parity) : undefined;
@@ -312,6 +348,7 @@ class BrowserPrepared implements ViewportSequence {
       let first = 0;
       let submits = 0;
       let longestSubmitMs = 0;
+      const times: number[] = [];
       let readback: GPUBuffer | undefined;
       while (first < jobs.length) {
         check();
@@ -329,7 +366,12 @@ class BrowserPrepared implements ViewportSequence {
           encodeViewportPass(pass as unknown as OIDNGPUComputePassEncoder, dispatches, first, end);
           pass.end();
           profile?.encode(encoder, submits);
-          if (end === jobs.length && !isGPUImage(resultImage)) {
+          if (end === jobs.length && outputCopy) {
+            encodeViewportTextureCopies(encoder, [outputCopy]);
+            if (temporaryOutput && outputDestination) encoder.copyTextureToTexture({ texture: temporaryOutput },
+              { texture: outputDestination }, [this.layout.output[0], this.layout.output[1]]);
+          }
+          if (end === jobs.length && ArrayBuffer.isView(resultImage)) {
             const size = this.layout.pixels.output.bytes;
             readback = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
             staging.push(readback);
@@ -342,6 +384,7 @@ class BrowserPrepared implements ViewportSequence {
         check();
         const elapsed = performance.now() - batchStart;
         longestSubmitMs = Math.max(longestSubmitMs, elapsed);
+        times.push(elapsed);
         if (paced) {
           this.pacing.observe(end === paced.end ? paced : this.pacing.next(jobs.slice(0, end), first, this.owner.target), elapsed);
           if (end === jobs.length) this.cold = false;
@@ -350,7 +393,7 @@ class BrowserPrepared implements ViewportSequence {
         first = end;
         submits++;
       }
-      if (readback && !isGPUImage(resultImage)) {
+      if (readback && ArrayBuffer.isView(resultImage)) {
         await readback.mapAsync(GPUMapMode.READ);
         check();
         new Uint8Array(resultImage.buffer, resultImage.byteOffset, this.layout.pixels.output.bytes)
@@ -360,7 +403,7 @@ class BrowserPrepared implements ViewportSequence {
       const gpuSubmitMs = await profile?.milliseconds(submits);
       check();
       if (temporal) this.history = constants.next;
-      return { output: resultImage, memory: this.memory, regions, submits, longestSubmitMs,
+      return { output: resultImage, submitMs: summarizeTimes(times), memory: this.memory, regions, submits, longestSubmitMs,
         durationMs: performance.now() - start, gpuSubmitMs };
     } catch (error) {
       if (submitted) await device.queue.onSubmittedWorkDone().catch(() => {});
@@ -370,6 +413,7 @@ class BrowserPrepared implements ViewportSequence {
       deregister();
       profile?.dispose();
       for (const buffer of staging) buffer.destroy();
+      temporaryOutput?.destroy();
       for (const staging of textureBuffers.values()) releaseViewportTextureStaging(staging);
       this.busy = false;
       if (this.disposed) this.release();
@@ -435,17 +479,4 @@ export async function readDenoiserWeights(source: DenoiserSource): Promise<Array
     return new Uint8Array(source).buffer;
   }
   return source;
-}
-
-export async function loadViewportDenoiser(source: DenoiserSource, options: ViewportOptions = {}): Promise<ViewportDenoiser> {
-  const weights = await readDenoiserWeights(source);
-  if (tzaVersion(weights) !== 3) throw new Error('Viewport requires OIDN 3 TZA weights');
-  const model = validateViewportModel(parseTZA(weights));
-  const device = options.device ?? await initWebGPUBackend();
-  const tileSize: ViewportOptions['tileSize'] = options.tileSize ? [options.tileSize[0], options.tileSize[1]] : undefined;
-  const runtime = new BrowserViewport(device, model, { ...options, tileSize });
-  const dispose = () => runtime.dispose();
-  return model.spec.kind === 'temporal'
-    ? { kind: 'temporal', device, createSequence: layout => runtime.prepare(layout), dispose }
-    : { kind: 'spatial', device, prepare: layout => runtime.prepare(layout), dispose };
 }

@@ -200,7 +200,7 @@ When one case is slower in every column, OIDN Metal included, remeasure only tha
 
 ### OIDN 3 Viewport checks
 
-Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares automatic, unpacked and packed convolution. It also checks both priorities, GPU buffers and textures, binary16 and frame reset. Add `--large` for whole-frame and tiled Temporal comparisons. Browser and native checks require pipeline reuse on resize and upscale changes. The browser check defaults to standard WebGPU. The optional `--experimental-matrix` flag enables unsafe WebGPU and requires the experimental matrix feature.
+Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares automatic, unpacked and packed convolution. It also checks both priorities, GPU buffer and texture inputs and outputs, binary16, cancellation, frame reset, and independent Temporal instances. Add `--large` for whole-frame and tiled Temporal comparisons. Browser and native checks require pipeline reuse on resize and upscale changes. The browser check defaults to standard WebGPU. The optional `--experimental-matrix` flag enables unsafe WebGPU and requires the experimental matrix feature.
 
 The latency benchmark runs in a clean headless Chrome profile and rejects experimental matrices. It alternates GPU-resident runs of Spatial, Temporal, OIDN 2 Small and OIDN 2 Base at 1280×720 with throughput priority. It checks the first two Viewport outputs against the reference before timing. Each sample spans the call through GPU completion, with continuous Temporal history and no readback. Buffer peaks include library allocations and texture staging, excluding caller-owned images.
 
@@ -401,7 +401,7 @@ Windows builds use PowerShell to keep Git Bash's `link.exe` out of the MSVC link
 | File | Audience | Keep in sync with |
 | --- | --- | --- |
 | `README.md` | Everyone; npm package page | Runtimes, weights table, doc index |
-| `docs/web.md` | Browser API users | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseRun.ts`, `src/tileScheduler.ts`, `src/viewport/browser.ts`, `package.json` `exports` |
+| `docs/web.md` | Browser API users | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseRun.ts`, `src/tileScheduler.ts`, `src/viewport/api.ts`, `src/viewport/images.ts`, `src/viewport/spatial.ts`, `src/viewport/browser.ts`, `package.json` `exports` |
 | `docs/migration-0.7.md` | Browser users upgrading from 0.6 | Deprecated forms in `src/main.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`; `src/deprecation.ts`; `CHANGELOG.md` `[Unreleased]` |
 | `native/README.md` | Rust, C and C++ users; also shipped as the package README | `native/src/denoiser.rs`, `native/src/viewport.rs`, `native/src/gpu_capi/`, `native/include/`, `scripts/native-build.mjs` |
 | `native/examples/gpu-integration.md` | C API hosts adapting an existing renderer; shipped with native examples | `native/include/oidn_webgpu_gpu.h`, platform headers and native host examples |

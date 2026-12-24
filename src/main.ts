@@ -5,17 +5,17 @@ import * as advanced from './advanced.js';
 import { warnDeprecated } from './deprecation.js';
 import { readDenoiserWeights } from './viewport/browser.js';
 import { tzaVersion } from './tza.js';
+import { createViewportInstance } from './viewport/api.js';
+import { SpatialRuntime } from './viewport/spatial.js';
+import { validateViewportModel } from './viewport/model.js';
 
-export { loadViewportDenoiser } from './viewport/browser.js';
+export { loadTemporalDenoiser, TemporalDenoiser } from './viewport/api.js';
 export type {
-  PreparedViewport, SpatialViewportDenoiser, TemporalViewportDenoiser, ViewportDenoiser,
-  ViewportFrame, ViewportImage, ViewportInputImage, ViewportOptions, ViewportResult, ViewportSequence
-} from './viewport/browser.js';
-export type { ViewportTextureImage } from './viewport/texture.js';
-export type {
-  ViewportAOV, ViewportDepth, ViewportFormat, ViewportFrameLayout, ViewportFrameParams,
-  ViewportPixelLayout, ViewportRole, ViewportSize
-} from './viewport/frame.js';
+  TemporalDenoiserOptions, TemporalDenoiserRuntimeInfo, TemporalDenoiseOptions, TemporalDenoiseResult,
+  TemporalPrepareOptions, SpatialPrepareOptions, ViewportDenoiseOptions, ViewportDenoiseResult
+} from './viewport/api.js';
+export type { FloatImage, SpatialDenoiseInputs, TemporalDenoiseInputs, Upscale, ViewportImageSource } from './viewport/images.js';
+export type { ViewportDepth, ViewportFormat, ViewportPixelLayout, ViewportRole } from './viewport/frame.js';
 
 export { Denoiser };
 export type {
@@ -75,10 +75,18 @@ export type UNet = Denoiser;
 export type DenoiserSource = string | URL | ArrayBuffer | Uint8Array;
 
 async function createDenoiser(tzaBuffer: ArrayBuffer, options: DenoiserOptions = {}) {
-  if (tzaVersion(tzaBuffer) === 3) throw new Error('OIDN 3 Viewport weights require loadViewportDenoiser');
-  const { device: sharedDevice, ...rest } = options;
-  const device = sharedDevice ?? await initWebGPUBackend();
+  const version = tzaVersion(tzaBuffer);
   const tensors = advanced.parseTZA(tzaBuffer);
+  const { device: sharedDevice, ...rest } = options;
+  if (version === 3 && !options.modelSpec) {
+    const model = validateViewportModel(tensors);
+    if (model.spec.kind !== 'spatial') throw new Error('Temporal weights require loadTemporalDenoiser');
+    if (options.aux === false) throw new Error('Spatial weights require auxiliary inputs');
+    const device = sharedDevice ?? await initWebGPUBackend();
+    const viewport = new SpatialRuntime(createViewportInstance(device, model, options), options);
+    return new Denoiser(tensors, device, rest, { viewport });
+  }
+  const device = sharedDevice ?? await initWebGPUBackend();
   const denoiser = new Denoiser(tensors, device, rest);
   await denoiser.prepare();
   return denoiser;

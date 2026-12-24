@@ -61,7 +61,7 @@ function checkedSize([w, h]: ViewportSize): ViewportSize {
 }
 
 export function normalizeFrameLayout(
-  kind: ViewportModelKind, inputSize: ViewportSize, outputSize: ViewportSize, layouts: ReadonlyMap<string, ViewportPixelLayout>
+  kind: ViewportModelKind, inputSize: ViewportSize, outputSize: ViewportSize, layouts: ReadonlyMap<string, ViewportPixelLayout>, rgbaGuides = false
 ): FrameLayout {
   const input = checkedSize(inputSize);
   const output = checkedSize(outputSize);
@@ -83,7 +83,8 @@ export function normalizeFrameLayout(
     const channels = lay?.channels ?? (role === 'output' ? pixels.color.channels : defaultChannels);
     const format = lay?.format ?? 'float32';
     if (!Number.isInteger(channels) || channels < 1 ||
-        (variable ? channels > (color ? 4 : 3) : channels !== defaultChannels)) {
+        (variable ? channels > (color || rgbaGuides ? 4 : 3) :
+          channels !== defaultChannels && !(rgbaGuides && role === 'normal' && channels === 4))) {
       throw new Error(`Invalid Viewport channel count for ${role}`);
     }
     if (role === 'output' && channels !== pixels.color.channels) {

@@ -22,7 +22,7 @@ interface Dispatch {
 export class ViewportWorkspace {
   readonly buffers = new Map<string, ViewportBinding>();
   private owned = new Set<OIDNGPUBuffer>();
-  readonly plan: Pick<ViewportPlan, 'jobs' | 'memory' | 'regions'>;
+  readonly plan: Pick<ViewportPlan, 'jobs' | 'memory' | 'regions' | 'grid'>;
   private pipelines = new Map<number, OIDNGPUComputePipeline>();
 
   constructor(
@@ -32,7 +32,7 @@ export class ViewportWorkspace {
     weights: Map<string, ViewportBinding>,
     shaderCache = new Map<string, OIDNGPUComputePipeline>()
   ) {
-    this.plan = { jobs: plan.jobs, memory: plan.memory, regions: plan.regions };
+    this.plan = { jobs: plan.jobs, memory: plan.memory, regions: plan.regions, grid: plan.grid };
     try {
       for (const item of plan.persistent) {
         if (item.data) {

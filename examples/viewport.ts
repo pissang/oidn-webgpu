@@ -1,7 +1,8 @@
 import {
-  loadViewportDenoiser, type PreparedViewport, type ViewportDenoiser, type ViewportSequence
+  loadDenoiser, loadTemporalDenoiser, type Denoiser, type TemporalDenoiser
 } from '../src/main.js';
 
+const modelType = document.querySelector<HTMLSelectElement>('#model-type')!;
 const file = document.querySelector<HTMLInputElement>('#weights')!;
 const scale = document.querySelector<HTMLSelectElement>('#scale')!;
 const next = document.querySelector<HTMLButtonElement>('#next')!;
@@ -12,15 +13,16 @@ const output = document.querySelector<HTMLCanvasElement>('#output')!;
 const width = 160;
 const height = 100;
 
-let denoiser: ViewportDenoiser | undefined;
-let prepared: PreparedViewport | ViewportSequence | undefined;
+let denoiser: Denoiser | TemporalDenoiser | undefined;
+let temporal = false;
 let index = 0;
 
 function lock(busy: boolean) {
   file.disabled = busy;
-  next.disabled = busy || !prepared;
-  scale.disabled = busy || denoiser?.kind !== 'temporal';
-  reset.disabled = busy || denoiser?.kind !== 'temporal' || !prepared;
+  modelType.disabled = busy;
+  next.disabled = busy || !denoiser;
+  scale.disabled = busy || !temporal;
+  reset.disabled = busy || !temporal || !denoiser;
 }
 
 async function operation(work: () => Promise<void>) {
@@ -88,46 +90,55 @@ function frameImages(frame: number, jitter: readonly [number, number]) {
 }
 
 async function render() {
-  if (!prepared || !denoiser) return;
-  const temporal = denoiser.kind === 'temporal';
+  if (!denoiser) return;
   const jitter: [number, number] = temporal ? [index % 2 ? -.25 : .25, index % 3 / 3 - .33] : [0, 0];
   const images = frameImages(index, jitter);
   display(input, images.color);
-  const result = await prepared.run({ images, jitter, exposure: 1, frameId: index,
-    previousFrameId: index ? index - 1 : undefined });
-  if (!(result.output instanceof Float32Array)) throw new Error('Expected RGB32F output');
-  display(output, result.output);
-  status.textContent = `${output.width} × ${output.height} · ${result.durationMs.toFixed(1)} ms · frame ${index + 1}`;
+  const describe = (data: Float32Array, channels = 3) => ({ data, width, height, channels });
+  const views = { color: describe(images.color), albedo: describe(images.albedo), normal: describe(images.normal) };
+  const destination = { data: new Float32Array(output.width * output.height * 3), width: output.width, height: output.height, channels: 3 };
+  const options = { priority: 'throughput' as const, output: destination, exposure: 1 };
+  const result = 'reset' in denoiser
+    ? await denoiser.denoise({ ...views, diffuseAlbedo: describe(images.diffuseAlbedo), specularAlbedo: describe(images.specularAlbedo),
+      roughness: describe(images.roughness, 1), depth: describe(images.depth, 1), motion: describe(images.motion) },
+      { ...options, jitter, frameId: index, previousFrameId: index ? index - 1 : undefined })
+    : await denoiser.denoise(views, options);
+  display(output, destination.data);
+  status.textContent = `${output.width} × ${output.height} · ${result.stats.durationMs.toFixed(1)} ms · frame ${index + 1}`;
   ++index;
 }
 
 async function prepare() {
   if (!denoiser) return;
-  prepared?.dispose();
-  prepared = undefined;
-  const factor = denoiser.kind === 'temporal' ? Number(scale.value) : 1;
+  const factor = temporal ? Number(scale.value) : 1;
   output.width = Math.round(width * factor);
   output.height = Math.round(height * factor);
-  const layout = { inputSize: [width, height] as const, outputSize: [output.width, output.height] as const };
-  status.textContent = 'Preparing workspace…';
-  prepared = denoiser.kind === 'temporal' ? await denoiser.createSequence(layout) : await denoiser.prepare(layout);
+  const pixels = { color: { channels: 3 } };
+  status.textContent = 'Preparing denoiser…';
+  if ('reset' in denoiser) {
+    denoiser.reset();
+    await denoiser.prepareForImage(width, height, { upscale: { width: output.width, height: output.height }, pixels });
+  } else await denoiser.prepareForImage(width, height, { priority: 'throughput', pixels });
   index = 0;
   await render();
 }
 
-file.onchange = () => void operation(async () => {
+const load = () => void operation(async () => {
   const model = file.files?.[0];
   if (!model) return;
   denoiser?.dispose();
   denoiser = undefined;
-  prepared = undefined;
-  denoiser = await loadViewportDenoiser(await model.arrayBuffer(), { priority: 'throughput', dot: 'packed' });
+  temporal = modelType.value === 'temporal';
+  const bytes = await model.arrayBuffer();
+  denoiser = temporal ? await loadTemporalDenoiser(bytes, { priority: 'throughput' }) : await loadDenoiser(bytes);
   await prepare();
 });
+file.onchange = load;
+modelType.onchange = load;
 scale.onchange = () => void operation(prepare);
 next.onclick = () => void operation(render);
 reset.onclick = () => void operation(async () => {
-  if (prepared && 'reset' in prepared) prepared.reset();
+  if (denoiser && 'reset' in denoiser) denoiser.reset();
   index = 0;
   await render();
 });
