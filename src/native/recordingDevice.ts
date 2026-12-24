@@ -16,6 +16,42 @@ import type {
   OIDNGPUShaderModule
 } from '../gpuTypes.js';
 
+/** Decodes the capability block shared by native convolution planners. */
+export function readRecordingCapabilities(words: Uint32Array, start: number) {
+  const features: string[] = [];
+  if (words[start] & 1) features.push('shader-f16');
+  if (words[start] & 2) features.push('subgroups');
+  if (words[start] & 4) features.push('chromium-experimental-subgroup-matrix');
+  if (words[start] & 8) features.push('wgpu-cooperative-matrix');
+  const configs: { componentType: string; resultComponentType: string; M: number; N: number; K: number }[] = [];
+  for (let index = 0; index < words[start + 8]; index++) {
+    const base = start + 9 + index * 5;
+    configs.push({
+      componentType: words[base] === 1 ? 'f16' : 'f32',
+      resultComponentType: words[base + 1] === 1 ? 'f16' : 'f32',
+      M: words[base + 2],
+      N: words[base + 3],
+      K: words[base + 4]
+    });
+  }
+  return {
+    features,
+    limits: {
+      maxComputeWorkgroupStorageSize: words[start + 1],
+      maxComputeInvocationsPerWorkgroup: words[start + 2],
+      maxComputeWorkgroupSizeX: words[start + 3],
+      maxComputeWorkgroupSizeY: words[start + 4],
+      maxComputeWorkgroupsPerDimension: words[start + 5]
+    },
+    adapterInfo: {
+      subgroupMinSize: words[start + 6],
+      subgroupMaxSize: words[start + 7],
+      subgroupMatrixConfigs: configs
+    }
+  };
+
+}
+
 /**
  * An OIDNGPUDevice that executes nothing: it records every resource and queue
  * operation so that a native host can create the same resources once and

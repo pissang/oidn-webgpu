@@ -1,5 +1,5 @@
 use oidn_webgpu::{
-    ViewportDepth, ViewportLayout, ViewportModel, ViewportOptions, ViewportParams, wgpu,
+    Denoiser, ViewportDepth, ViewportLayout, ViewportModel, ViewportOptions, ViewportParams, wgpu,
 };
 
 fn read(
@@ -36,6 +36,23 @@ fn read(
         .collect()
 }
 
+fn viewport_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
+    let experimental = Denoiser::experimental_features(adapter);
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: Denoiser::recommended_features(adapter)
+            | experimental
+            | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY),
+        required_limits: adapter.limits(),
+        experimental_features: if experimental.is_empty() {
+            wgpu::ExperimentalFeatures::disabled()
+        } else {
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        },
+        ..Default::default()
+    }))
+    .unwrap()
+}
+
 #[test]
 #[ignore = "requires a real GPU and OIDN 3 TZA files (OIDN_VIEWPORT_SPATIAL and OIDN_VIEWPORT_TEMPORAL)"]
 fn viewport_gpu_frames() {
@@ -44,8 +61,7 @@ fn viewport_gpu_frames() {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .unwrap();
     eprintln!("Adapter: {:?}", adapter.get_info());
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let (device, queue) = viewport_device(&adapter);
     let mut samples = serde_json::Map::new();
     for temporal in [false, true] {
         let file = std::env::var(if temporal {
@@ -61,7 +77,7 @@ fn viewport_gpu_frames() {
             if temporal { [19, 15] } else { [9, 7] },
         );
         let mut prepared = model
-            .prepare(&device, &layout, ViewportOptions::default(), None)
+            .prepare_with_adapter(&device, &adapter, &layout, ViewportOptions::default(), None)
             .unwrap();
         upload(&queue, &prepared, temporal);
         let mut packed = model
@@ -186,62 +202,139 @@ fn viewport_gpu_sizes() {
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: wgpu::Limits {
-            max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
-            max_buffer_size: adapter.limits().max_buffer_size,
-            ..Default::default()
-        },
-        ..Default::default()
-    }))
-    .unwrap();
+    let (device, queue) = viewport_device(&adapter);
+    eprintln!(
+        "Adapter: {:?}, matrix configurations: {:?}",
+        adapter.get_info(),
+        adapter.cooperative_matrix_properties()
+    );
     let model = ViewportModel::from_tza(
         &std::fs::read(std::env::var("OIDN_VIEWPORT_TEMPORAL").unwrap()).unwrap(),
     )
     .unwrap();
-    for output_size in [[1280, 720], [1920, 1080]] {
-        let layout = ViewportLayout::new(model.kind(), [1280, 720], output_size);
-        let start = std::time::Instant::now();
-        let mut prepared = model
-            .prepare(
-                &device,
-                &layout,
-                ViewportOptions {
-                    packed_dot: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .unwrap();
-        let preparation = start.elapsed();
-        upload(&queue, &prepared, true);
-        let mut samples = Vec::new();
-        for _ in 0..4 {
+    let mut expected = Vec::new();
+    for packed_dot in [true, false] {
+        let mut last = None;
+        for (case, output_size) in [[1280, 720], [1920, 1080], [1280, 720]]
+            .into_iter()
+            .enumerate()
+        {
+            let layout = ViewportLayout::new(model.kind(), [1280, 720], output_size);
             let start = std::time::Instant::now();
-            let index = prepared
-                .submit(
-                    &queue,
-                    ViewportParams {
-                        exposure: Some(0.375),
+            let prepared = model
+                .prepare_with_adapter(
+                    &device,
+                    &adapter,
+                    &layout,
+                    ViewportOptions {
+                        packed_dot,
                         ..Default::default()
                     },
+                    None,
                 )
                 .unwrap();
+            let preparation = start.elapsed();
+            last = Some(prepared);
+            let prepared = last.as_mut().unwrap();
+            upload(&queue, prepared, true);
+            let samples = timed_frames(&device, &queue, prepared);
+            let result = read(&device, &queue, prepared);
+            assert!(result.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(result.iter().any(|&v| v > 0.1));
+            if packed_dot {
+                expected.push(result);
+            } else {
+                assert!(
+                    result == expected[case],
+                    "Convolution variants differ at {output_size:?}"
+                );
+            }
+            eprintln!(
+                "packed={packed_dot} {:?} prepare_ms={:.1} (wall, encode and submit, GPU) ms={samples:?}",
+                prepared.info(),
+                preparation.as_secs_f64() * 1000.0
+            );
+        }
+        drop(last);
+    }
+}
+
+fn timed_frames(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    prepared: &mut oidn_webgpu::PreparedViewport,
+) -> Vec<(f64, f64, Option<f64>)> {
+    let queries = device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+        .then(|| {
+            device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            })
+        });
+    let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    (0..12)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let params = ViewportParams {
+                exposure: Some(0.375),
+                ..Default::default()
+            };
+            let token = if let Some(queries) = &queries {
+                let token = prepared
+                    .encode_with_timestamps(&mut encoder, params, queries, Some(0), Some(1))
+                    .unwrap();
+                encoder.resolve_query_set(queries, 0..2, &resolve, 0);
+                encoder.copy_buffer_to_buffer(&resolve, 0, &staging, 0, 16);
+                token
+            } else {
+                prepared.encode(&mut encoder, params).unwrap()
+            };
+            let index = queue.submit([encoder.finish()]);
+            let encode = start.elapsed().as_secs_f64() * 1000.0;
+            prepared.confirm(&token).unwrap();
+            let result = queries.as_ref().map(|_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+                rx
+            });
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(index),
                     timeout: Some(std::time::Duration::from_secs(60)),
                 })
                 .unwrap();
-            samples.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        let result = read(&device, &queue, &prepared);
-        assert!(result.iter().all(|v| v.is_finite() && *v >= 0.0));
-        assert!(result.iter().any(|&v| v > 0.1));
-        eprintln!(
-            "{:?} prepare_ms={:.1} submit_ms={samples:?}",
-            prepared.info(),
-            preparation.as_secs_f64() * 1000.0
-        );
-    }
+            let wall = start.elapsed().as_secs_f64() * 1000.0;
+            let gpu = result.and_then(|rx| {
+                rx.recv().unwrap().unwrap();
+                let elapsed = {
+                    let range = staging.get_mapped_range(..).unwrap();
+                    let read_tick =
+                        |start| u64::from_le_bytes(range[start..start + 8].try_into().unwrap());
+                    let (begin, end) = (read_tick(0), read_tick(8));
+                    end.checked_sub(begin)
+                        .filter(|&ticks| ticks > 0 && end != u64::MAX)
+                };
+                staging.unmap();
+                elapsed.map(|ticks| ticks as f64 * queue.get_timestamp_period() as f64 / 1e6)
+            });
+            (wall, encode, gpu)
+        })
+        .collect()
 }

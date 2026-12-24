@@ -1,9 +1,10 @@
 import type { ViewportConv, ViewportModel } from './model.js';
-import { e3m4WGSL, read, shader, write, workgroupY, type ShaderJob } from './shader.js';
+import { e3m4WGSL, read, shader, write, workgroupY, type ShaderJob, type ViewportShaderOptions } from './shader.js';
 
-export type ViewportDot = 'unpack' | 'packed';
+export type ViewportDot = 'unpack' | 'packed' | 'matrix';
+export type ViewportScalarDot = Exclude<ViewportDot, 'matrix'>;
 
-export function packViewportConv(model: ViewportModel, conv: ViewportConv): Uint8Array {
+export function packViewportConv(model: ViewportModel, conv: ViewportConv) {
   const raw = model.tensors.get(conv.name + '.weight')!.data;
   const bias = model.tensors.get(conv.name + '.bias')!.data;
   if (conv.dtype === 'Float16') {
@@ -13,27 +14,35 @@ export function packViewportConv(model: ViewportModel, conv: ViewportConv): Uint
       result.set(raw.subarray(o * conv.input * 2, (o + 1) * conv.input * 2), o * halfRowBytes);
     }
     result.set(bias, conv.output * halfRowBytes);
-    return result;
+    return { data: result, matrixExact: false };
   }
 
   // Each input word's weights for consecutive outputs are adjacent.
   const weights = new Uint8Array(raw.length + conv.output * 12);
   const taps = conv.kernel * conv.kernel;
+  let maxAbsoluteSum = 0;
+  const constants = new DataView(weights.buffer);
   for (let o = 0; o < conv.output; ++o) {
     let sum = 0;
+    let absoluteSum = 0;
     for (let tap = 0; tap < taps; ++tap) {
       for (let i = 0; i < conv.input; ++i) {
         const byte = raw[(o * conv.input + i) * taps + tap];
         const offset = ((tap * (conv.input / 4) + (i >> 2)) * conv.output + o) * 4 + (i & 3);
         weights[offset] = byte;
-        sum += (byte << 24) >> 24;
+        const signed = (byte << 24) >> 24;
+        sum += signed;
+        absoluteSum += Math.abs(signed);
       }
     }
-    new DataView(weights.buffer).setInt32(raw.length + conv.output * 8 + o * 4, sum * 128, true);
+    constants.setInt32(raw.length + conv.output * 8 + o * 4, sum * 128, true);
+    maxAbsoluteSum = Math.max(maxAbsoluteSum, absoluteSum);
   }
   weights.set(model.tensors.get(conv.name + '.scale')!.data, raw.length);
   weights.set(bias, raw.length + conv.output * 4);
-  return weights;
+  // Centered activations have magnitude at most 128. This bound covers
+  // every partial sum, independent of how a matrix unit groups its terms.
+  return { data: weights, matrixExact: maxAbsoluteSum * 128 <= 2 ** 24 };
 }
 
 export function floatEmbedWGSL(conv: ViewportConv, weights: string, fn: string) {
@@ -44,14 +53,14 @@ fn ${fn}Bias(out: u32) -> f32 { return bitcast<f32>(${weights}[${row * conv.outp
 `;
 }
 
-interface Shape { width: number; height: number }
-interface ConvOptions {
+export interface ConvShape { width: number; height: number }
+export interface ConvOptions {
   residual?: { value: string; scale: number };
   headChannels?: number;
-  dot: ViewportDot;
+  dot: ViewportScalarDot;
 }
 
-function dotProduct(mode: ViewportDot) {
+function dotProduct(mode: ViewportScalarDot) {
   return mode === 'packed' ? /* wgsl */ `
 fn product(a: u32, w: u32) -> i32 { return dot4I8Packed(a ^ 0x80808080u, w); }
 ` : /* wgsl */ `
@@ -61,7 +70,27 @@ fn product(a: u32, w: u32) -> i32 {
 }`;
 }
 
-export function quantConvJobs(conv: ViewportConv, input: string, shape: Shape, options: ConvOptions): ShaderJob[] {
+export function convBindings(conv: ViewportConv, input: string, options: ConvOptions) {
+  const bindings = [read('src', input), read('weights', conv.name), write('dst', conv.name + '/out')];
+  if (options.residual) bindings.push(read('res', options.residual.value));
+  return bindings;
+}
+
+export function quantizeWGSL(conv: ViewportConv, options: ConvOptions, centered: boolean) {
+  const weightsWords = conv.input * conv.output * conv.kernel * conv.kernel / 4;
+  const residual = options.residual
+    ? `value = fma(f32(codeAt(res[(sy * tensorWidth + sx) * ${conv.output / 4}u + o / 4u], o % 4u)), params.residualScale, value);`
+    : '';
+  return /* wgsl */ `
+fn quantize(accum: i32, o: u32, sx: u32, sy: u32, tensorWidth: u32) -> u32 {
+  let total = accum ${centered ? `+ bitcast<i32>(weights[${weightsWords + conv.output * 2}u + o])` : ''};
+  var value = fma(f32(total), bitcast<f32>(weights[${weightsWords}u + o]), bitcast<f32>(weights[${weightsWords + conv.output}u + o]));
+  ${residual}
+  return ${options.headChannels !== undefined ? 'e3m4Encode(value)' : 'u32(round(clamp(value, 0.0, 255.0)))'};
+}`;
+}
+
+export function quantConvJobs(conv: ViewportConv, input: string, shape: ConvShape, options: ConvOptions): ShaderJob[] {
   const head = options.headChannels;
   const outWords = Math.ceil((head ?? conv.output) / 4);
   const outWidth = head === undefined ? shape.width : shape.width * 2;
@@ -69,60 +98,68 @@ export function quantConvJobs(conv: ViewportConv, input: string, shape: Shape, o
   const inWords = conv.input / 4;
   const kernel = conv.kernel;
   const radius = kernel >> 1;
-  const weightsWords = conv.input * conv.output * kernel * kernel / 4;
-  const bindings = [read('src', input), read('weights', conv.name), write('dst', conv.name + '/out')];
-  if (options.residual) bindings.push(read('res', options.residual.value));
-  const samples = kernel === 1 ? `let si = (sy * ${shape.width}u + sx) * ${inWords}u;` : `
+  const bindings = convBindings(conv, input, options);
+  const samples = kernel === 1 ? `let si = (sy * tensorWidth + sx) * ${inWords}u;` : `
     let tx = i32(sx) + i32(tap % ${kernel}u) - ${radius};
     let ty = i32(sy) + i32(tap / ${kernel}u) - ${radius};
-    let valid = tx >= 0 && tx < ${shape.width} && ty >= 0 && ty < ${shape.height};
-    let si = (u32(ty) * ${shape.width}u + u32(tx)) * ${inWords}u;`;
+    let valid = tx >= 0 && tx < i32(tensorWidth) && ty >= 0 && ty < i32(tensorHeight);
+    let si = (u32(max(ty, 0)) * tensorWidth + u32(max(tx, 0))) * ${inWords}u;`;
   // The centered packed path includes zero-padding as centered -128 so the
   // same precomputed correction applies to every pixel.
-  const inputWord = kernel === 1 ? 'src[si + i]' : 'select(0u, src[si + i], valid)';
-  const oc = head === undefined ? 'word * 4u + lane' : '(word * 4u + lane) * 4u + phase';
-  const finish = head !== undefined ? 'e3m4Encode(value)' : 'u32(round(clamp(value, 0.0, 255.0)))';
-  const residual = options.residual
-    ? `value += f32(codeAt(res[(sy * ${shape.width}u + sx) * ${outWords}u + word], lane)) * ${options.residual.scale};`
-    : '';
+  const inputWord = kernel === 1 ? 'let a = src[si + i];' : 'var a = 0u; if (valid) { a = src[si + i]; }';
+  const stride = head === undefined ? 1 : 4;
+  const firstOutput = head === undefined ? 'word * 4u' : 'word * 16u + phase';
+  const validOutput = (lane: number) => head !== undefined && head % 4 !== 0 && lane >= head % 4;
+  const products = Array.from({ length: 4 }, (_, lane) => {
+    const output = `o + ${lane * stride}u`;
+    const add = `accum${lane} += product(a, weights[base + ${output}]);`;
+    return validOutput(lane) ? `if (${output} < ${conv.output}u) { ${add} }` : add;
+  }).join('\n      ');
+  const codes = Array.from({ length: 4 }, (_, lane) => {
+    const output = `o + ${lane * stride}u`;
+    const store = `codes[${lane}u] = quantize(accum${lane}, ${output}, sx, sy, tensorWidth);`;
+    return validOutput(lane) ? `if (${output} < ${conv.output}u) { ${store} }` : store;
+  }).join('\n  ');
   const body = /* wgsl */ `
+  let tensorWidth = params.tensorWidth;
+  let tensorHeight = params.tensorHeight;
   let x = px / ${outWords}u;
   let word = px % ${outWords}u;
   let sx = ${head === undefined ? 'x' : 'x / 2u'};
   let sy = ${head === undefined ? 'py' : 'py / 2u'};
   let phase = 2u * (py % 2u) + x % 2u;
-  var accum = vec4i(0);
+  let o = ${firstOutput};
+  var accum0 = 0i;
+  var accum1 = 0i;
+  var accum2 = 0i;
+  var accum3 = 0i;
   for (var tap = 0u; tap < ${kernel * kernel}u; tap++) {
     ${samples}
     for (var i = 0u; i < ${inWords}u; i++) {
-      let a = ${inputWord};
+      ${inputWord}
       let base = (tap * ${inWords}u + i) * ${conv.output}u;
-      for (var lane = 0u; lane < 4u; lane++) {
-        let o = ${oc};
-        if (o < ${conv.output}u) { accum[lane] += product(a, weights[base + o]); }
-      }
+      ${products}
     }
   }
   var codes = vec4u(0);
-  for (var lane = 0u; lane < 4u; lane++) {
-    let o = ${oc};
-    if (o < ${conv.output}u) {
-      let total = accum[lane] ${options.dot === 'packed' ? `+ bitcast<i32>(weights[${weightsWords + conv.output * 2}u + o])` : ''};
-      var value = f32(total) * bitcast<f32>(weights[${weightsWords}u + o]) + bitcast<f32>(weights[${weightsWords + conv.output}u + o]);
-      ${residual}
-      codes[lane] = ${finish};
-    }
-  }
-  dst[(py * ${outWidth}u + x) * ${outWords}u + word] = packCodes(codes); `;
+  ${codes}
+  dst[(py * ${head === undefined ? 'tensorWidth' : '(tensorWidth * 2u)'} + x) * ${outWords}u + word] = packCodes(codes); `;
   const work = 4 * conv.input * kernel * kernel;
   // Bound expensive dispatches while keeping row starts workgroup-aligned.
   const rows = Math.max(workgroupY, Math.floor(32e6 / (outWidth * outWords * work) / workgroupY) * workgroupY);
   const jobs: ShaderJob[] = [];
   for (let start = 0; start < outHeight; start += rows) {
     jobs.push(shader(conv.name, bindings, outWidth * outWords, Math.min(rows, outHeight - start),
-      kernel === 1 ? 3 : 2, work, body, e3m4WGSL + dotProduct(options.dot), { firstRow: start }));
+      kernel === 1 ? 3 : 2, work, body, e3m4WGSL + dotProduct(options.dot) + quantizeWGSL(conv, options, options.dot === 'packed'),
+      convolutionUniform(shape, options, start)));
   }
   return jobs;
+}
+
+export function convolutionUniform(shape: ConvShape, options: ConvOptions, firstRow: number): ViewportShaderOptions {
+  const dispatch: ViewportShaderOptions = { firstRow, words: { tensorWidth: shape.width, tensorHeight: shape.height } };
+  if (options.residual !== undefined) dispatch.floats = { residualScale: options.residual.scale };
+  return dispatch;
 }
 
 export function poolingJob(source: string, dest: string, width: number, height: number, channels: number) {
@@ -130,11 +167,11 @@ export function poolingJob(source: string, dest: string, width: number, height: 
   return shader(dest, [read('src', source), write('dst', dest)], width * words, height, 4, 16, /* wgsl */ `
   let word = px % ${words}u;
   let x = px / ${words}u;
-  let i = ((py * ${width * 2}u + x) * 2u) * ${words}u + word;
+  let i = ((py * (params.tensorWidth * 2u) + x) * 2u) * ${words}u + word;
   let upper = max(unpack4xU8(src[i]), unpack4xU8(src[i + ${words}u]));
-  let lower = max(unpack4xU8(src[i + ${width * 2 * words}u]), unpack4xU8(src[i + ${(width * 2 + 1) * words}u]));
-  dst[py * ${width * words}u + px] = pack4xU8(max(upper, lower));
-`);
+  let lower = max(unpack4xU8(src[i + (params.tensorWidth * ${2 * words}u)]), unpack4xU8(src[i + (params.tensorWidth * ${2 * words}u + ${words}u)]));
+  dst[py * (params.tensorWidth * ${words}u) + px] = pack4xU8(max(upper, lower));
+`, '', { words: { tensorWidth: width } });
 }
 
 export function skipJob(up: string, skip: string, dest: string, width: number, height: number, channels: number) {
@@ -142,8 +179,8 @@ export function skipJob(up: string, skip: string, dest: string, width: number, h
   return shader(dest, [read('up', up), read('skip', skip), write('dst', dest)], width * words, height, 4, 4, /* wgsl */ `
   let word = px % ${words}u;
   let x = px / ${words}u;
-  let i = py * ${width * words}u + px;
-  let j = ((py / 2u) * ${width / 2}u + x / 2u) * ${words}u + word;
+  let i = py * (params.tensorWidth * ${words}u) + px;
+  let j = ((py / 2u) * (params.tensorWidth / 2u) + x / 2u) * ${words}u + word;
   dst[i] = pack4xU8(min(unpack4xU8(up[j]) + unpack4xU8(skip[i]), vec4u(255u)));
-`);
+`, '', { words: { tensorWidth: width } });
 }

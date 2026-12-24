@@ -1,21 +1,27 @@
 import { allocateActivationSlots, type ActivationInterval } from '../activationPlan.js';
+import { uniformBufferBytes } from '../kernels/weights.js';
+import { roundUp } from '../kernels/common.js';
 import type { FrameLayout } from './frame.js';
 import { viewportFrameBytes } from './frame.js';
 import {
-  embedJob, exposureBinEdge, exposureJobs, featureJob, geometryJob, materialJob, warpJob, type ViewportRegion
+  embedJob, exposureBinEdge, exposureJobs, featureJob, geometryJob, materialJob, materialWords, warpJob, type ViewportRegion
 } from './input.js';
 import {
-  viewportAlignment, viewportLevels, viewportMinWidth, viewportScalar, type ViewportConv, type ViewportModel
+  viewportAlignment, viewportLevels, viewportScalar, type ViewportConv, type ViewportModel
 } from './model.js';
-import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot } from './network.js';
+import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
+import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot, type ViewportScalarDot } from './network.js';
+import { matrixConvJobs, viewportMatrixFits } from './matrix.js';
 import { downsampleJob, filterJob, firstPyramidJob, outputJob } from './reconstruct.js';
-import { workgroupX, workgroupY, type ShaderJob } from './shader.js';
+import { regionCandidates, regionsFor, windowHalo } from './regions.js';
+import { workgroupX, workgroupY, type DispatchUniform, type ShaderJob } from './shader.js';
 
 interface Persistent {
   name: string;
   bytes: number;
   history?: string;
   data?: Uint8Array;
+  matrixExact?: boolean;
 }
 
 export interface ViewportLimits {
@@ -26,6 +32,7 @@ export interface ViewportLimits {
   maxComputeInvocationsPerWorkgroup: number;
   maxComputeWorkgroupSizeX: number;
   maxComputeWorkgroupSizeY: number;
+  maxComputeWorkgroupStorageSize: number;
 }
 
 export interface ViewportPlanOptions {
@@ -33,6 +40,7 @@ export interface ViewportPlanOptions {
   /** Maximum size of each nonoverlapping output region, in pixels. */
   tileSize?: readonly [number, number];
   dot?: ViewportDot;
+  matrix?: NativeSubgroupMatrixConfig;
 }
 
 export interface ViewportMemory {
@@ -48,61 +56,18 @@ export interface ViewportPlan {
   layout: FrameLayout;
   jobs: ShaderJob[];
   persistent: Persistent[];
+  uniforms: DispatchUniform[];
   slots: { capacity: number; values: string[] }[];
   memory: ViewportMemory;
   regions: number;
   dot: ViewportDot;
 }
 
-function roundUp(n: number, alignment: number) {
-  return Math.ceil(n / alignment) * alignment;
-}
-
-// Walk the encoder and decoder footprint on the output lattice. Include the
-// widest pyramid filter on the coarsest lattice plus every learned upsample.
-function windowHalo(model: ViewportModel) {
-  let jump = 2;
-  let radius = 1; // unshuffle
-  for (const block of model.spec.blocks) {
-    if (block.skip) {
-      radius += jump / 2; // nearest-neighbor phase
-      jump /= 2;
-    }
-    radius += jump * (block.spatial.kernel >> 1);
-    if (block.pool) {
-      radius += jump; // second sample in pool
-      jump *= 2;
-    }
-  }
-  const coarsestStep = 1 << (viewportLevels - 1);
-  const filter = (model.spec.kernel >> 1) * coarsestStep;
-  return roundUp(radius + filter + (coarsestStep * 2 - 1), viewportAlignment);
-}
-
-function regionsFor(layout: FrameLayout, core: readonly [number, number], halo: number): ViewportRegion[] {
-  const [w, h] = layout.output;
-  const pw = Math.max(viewportMinWidth, roundUp(w, viewportAlignment));
-  const ph = roundUp(h, viewportAlignment);
-  const regions: ViewportRegion[] = [];
-  for (let top = 0; top < h; top += core[1]) {
-    const bottom = Math.min(h, top + core[1]);
-    const y = Math.max(0, top - halo);
-    const endY = Math.min(ph, roundUp(bottom + halo, viewportAlignment));
-    for (let left = 0; left < w; left += core[0]) {
-      const right = Math.min(w, left + core[0]);
-      const x = Math.max(0, left - halo);
-      const endX = Math.min(pw, Math.max(x + viewportMinWidth, roundUp(right + halo, viewportAlignment)));
-      regions.push({ x, y, width: endX - x, height: endY - y, left, top, right, bottom });
-    }
-  }
-  return regions;
-}
-
 export function viewportWeights(model: ViewportModel): Persistent[] {
   const weights: Persistent[] = [];
   const add = (conv: ViewportConv) => {
-    const data = packViewportConv(model, conv);
-    weights.push({ name: conv.name, bytes: data.length, data });
+    const { data, matrixExact } = packViewportConv(model, conv);
+    weights.push({ name: conv.name, bytes: data.length, data, matrixExact });
   };
   for (const conv of model.spec.embed) add(conv);
   for (const block of model.spec.blocks) {
@@ -132,7 +97,13 @@ function viewportPersistent(layout: FrameLayout) {
   return persistent;
 }
 
-function regionalJobs(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, dot: ViewportDot) {
+interface ConvKernels {
+  dot: ViewportScalarDot;
+  matrix?: NativeSubgroupMatrixConfig;
+  exact: ReadonlySet<string>;
+}
+
+function regionalJobs(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, kernels: ConvKernels) {
   const temporal = layout.kind === 'temporal';
   const { width, height } = region;
   const scratch = new Map<string, number>();
@@ -157,11 +128,17 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     start(output, headChannels === undefined
       ? w * h * layer.output
       : w * h * 16 * Math.ceil(headChannels / 4));
-    jobs.push(...quantConvJobs(layer, src, { width: w, height: h }, {
-      dot, headChannels, residual: residual === undefined ? undefined : {
+    const options = {
+      dot: kernels.dot, headChannels, residual: residual === undefined ? undefined : {
         value: residual, scale: viewportScalar(model.tensors.get(layer.name + '.residual_scale')!)
       }
-    }));
+    };
+    const shape = { width: w, height: h };
+    const matrix = kernels.matrix;
+    const scheduled = matrix && kernels.exact.has(layer.name)
+      ? matrixConvJobs(layer, src, shape, options, matrix)
+      : quantConvJobs(layer, src, shape, options);
+    jobs.push(...scheduled);
     return output;
   };
   for (const block of model.spec.blocks) {
@@ -206,23 +183,25 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
 }
 
 function graph(
-  model: ViewportModel, layout: FrameLayout, regions: ViewportRegion[], dot: ViewportDot
+  model: ViewportModel, layout: FrameLayout, regions: ViewportRegion[], kernels: ConvKernels
 ) {
   const temporal = layout.kind === 'temporal';
   const inputPixels = layout.input[0] * layout.input[1];
+  const material = materialWords(temporal);
   const scratch = new Map<string, number>([
     ['exposureBins', Math.ceil(layout.input[0] / exposureBinEdge) *
       Math.ceil(layout.input[1] / exposureBinEdge) * 4],
-    ['material', inputPixels * (temporal ? 24 : 16)]
+    ['material', inputPixels * material.base * 4]
   ]);
   const jobs = exposureJobs(layout);
   jobs.push(materialJob(layout));
   if (temporal) {
+    scratch.set('materialExtra', inputPixels * material.temporal * 4);
     scratch.set('geometry', inputPixels * 8);
     jobs.push(geometryJob(model, layout));
   }
   regions.forEach((region, index) => {
-    const local = regionalJobs(model, layout, region, dot);
+    const local = regionalJobs(model, layout, region, kernels);
     const prefix = `region${index}/`;
     for (const [name, bytes] of local.scratch) scratch.set(prefix + name, bytes);
     for (const job of local.jobs) {
@@ -244,22 +223,21 @@ function graph(
   return { jobs, slots: allocateActivationSlots([...intervals.values()], true) };
 }
 
-function smallerCore(core: [number, number], halo: number): [number, number] {
-  const next = (edge: number) => Math.max(viewportAlignment, Math.floor(edge / 2 / viewportAlignment) * viewportAlignment);
-  // Prefer row strips. Once a row core is smaller than the repeated boundary,
-  // reduce the larger axis to keep the window area and overlap balanced.
-  if (core[1] > halo || (core[1] > viewportAlignment && core[1] >= core[0])) return [core[0], next(core[1])];
-  return [next(core[0]), core[1]];
-}
-
 export function planViewportFrame(
   model: ViewportModel, layout: FrameLayout, limits: ViewportLimits, options: ViewportPlanOptions = {},
   weights = viewportWeights(model)
 ): ViewportPlan {
   const budget = options.maxMemoryBytes ?? Infinity;
   if (!(budget > 0)) throw new Error('Viewport memory budget must be positive');
-  const dot = options.dot ?? 'unpack';
-  if (dot !== 'packed' && dot !== 'unpack') throw new Error('Unknown Viewport integer dot product mode');
+  const matrix = options.matrix && viewportMatrixFits(options.matrix, limits) ? options.matrix : undefined;
+  const dot = options.dot ?? (matrix ? 'matrix' : 'unpack');
+  if (dot !== 'matrix' && dot !== 'packed' && dot !== 'unpack') throw new Error('Unknown Viewport integer dot product mode');
+  if (dot === 'matrix' && !matrix) throw new Error('Exact Viewport matrix convolution requires subgroup matrices with float32 accumulation and sufficient workgroup limits');
+  const kernels: ConvKernels = {
+    dot: dot === 'matrix' ? 'packed' : dot,
+    matrix: dot === 'matrix' ? matrix : undefined,
+    exact: new Set(weights.filter(weight => weight.matrixExact).map(weight => weight.name))
+  };
   const persistent = [...viewportPersistent(layout), ...weights];
   const bound = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize, 0xffffffff);
   const permanent = persistent.reduce((total, item) => total + item.bytes, 0);
@@ -270,7 +248,7 @@ export function planViewportFrame(
   if (fixedLargest > bound || permanent > budget) {
     throw new Error(`Viewport persistent resources need ${permanent} bytes and a ${fixedLargest}-byte binding (limits ${budget} and ${bound})`);
   }
-  const minBindings = layout.kind === 'temporal' ? 7 : 4;
+  const minBindings = layout.kind === 'temporal' ? 8 : 4;
   if (limits.maxStorageBuffersPerShaderStage < minBindings || limits.maxComputeInvocationsPerWorkgroup < workgroupX * workgroupY ||
       limits.maxComputeWorkgroupSizeX < workgroupX || limits.maxComputeWorkgroupSizeY < workgroupY) {
     throw new Error('Device compute limits are too low for the Viewport kernels');
@@ -289,47 +267,34 @@ export function planViewportFrame(
   const halo = windowHalo(model);
   let smallest = Infinity;
   let smallestBinding = Infinity;
-  for (;;) {
-    const regions = regionsFor(layout, core, halo);
+  for (const candidate of regionCandidates(layout, core, halo)) {
+    const regions = regionsFor(layout, candidate, halo);
     const largest = regions.reduce((a, b) => a.width * a.height >= b.width * b.height ? a : b);
-    const sample = graph(model, layout, [largest], dot);
+    const sample = graph(model, layout, [largest], kernels);
     const sampleBytes = sample.slots.reduce((total, slot) => total + slot.capacity, permanent);
     const sampleBinding = sample.slots.reduce((n, slot) => Math.max(n, slot.capacity), fixedLargest);
     if (sampleBytes > budget || sampleBinding > bound) {
       smallest = Math.min(smallest, sampleBytes);
       smallestBinding = Math.min(smallestBinding, sampleBinding);
-      if (core[0] === viewportAlignment && core[1] === viewportAlignment) break;
-      core = smallerCore(core, halo);
       continue;
     }
-    const { jobs, slots } = regions.length === 1 ? sample : graph(model, layout, regions, dot);
-    const bands = new Map<string, Persistent>();
-    for (const { band } of jobs) {
-      if (band && !bands.has(band.name)) {
-        const data = new Uint8Array(8);
-        const view = new DataView(data.buffer);
-        view.setUint32(0, band.first, true);
-        view.setUint32(4, band.rows, true);
-        bands.set(band.name, { name: band.name, bytes: 8, data });
-      }
-    }
+    const { jobs, slots } = regions.length === 1 ? sample : graph(model, layout, regions, kernels);
+    const uniforms = [...new Map(jobs.map(({ uniform }) => [uniform.name, uniform])).values()];
     const scratch = slots.reduce((total, slot) => total + slot.capacity, 0);
-    const total = permanent + scratch + bands.size * 8;
+    const total = permanent + scratch + uniforms.reduce((bytes, uniform) => bytes + uniformBufferBytes(uniform.values.length), 0);
     const largestBinding = slots.reduce((n, slot) => Math.max(n, slot.capacity), fixedLargest);
     smallest = Math.min(smallest, total);
     smallestBinding = Math.min(smallestBinding, largestBinding);
     const dispatchFits = jobs.every(job => job.groupX <= limits.maxComputeWorkgroupsPerDimension &&
       job.groupY <= limits.maxComputeWorkgroupsPerDimension);
     if (total <= budget && largestBinding <= bound && dispatchFits) {
-      return { layout, jobs, slots, persistent: [...persistent, ...bands.values()], regions: regions.length, dot, memory: {
+      return { layout, jobs, slots, persistent, uniforms, regions: regions.length, dot, memory: {
         weights: weightBytes,
         history: persistent.reduce((n, item) => n + (item.history ? item.bytes : 0), 0),
         scratch: total - persistent.reduce((n, item) => n + (item.data || item.history ? item.bytes : 0), 0),
         external, total, largestBinding
       } };
     }
-    if (core[0] === viewportAlignment && core[1] === viewportAlignment) break;
-    core = smallerCore(core, halo);
   }
   throw new Error(`Viewport plan cannot fit available limits (smallest tried: ${smallest} bytes, ${smallestBinding}-byte binding)`);
 }

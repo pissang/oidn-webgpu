@@ -196,8 +196,9 @@ pub unsafe extern "C" fn oidnw_gpu_viewport_prepare(
                     exposure,
                 };
                 let prepared = model
-                    .prepare(
+                    .prepare_with_adapter(
                         &runtime.context.device,
+                        &runtime.context.adapter,
                         &layout,
                         ViewportOptions {
                             max_memory_bytes: desc.max_memory_bytes,

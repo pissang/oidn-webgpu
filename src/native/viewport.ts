@@ -1,3 +1,4 @@
+import { selectSubgroupMatrixConfig } from '../kernels/subgroupMatrix.js';
 import { BufferUsage, type OIDNGPUBuffer } from '../gpuTypes.js';
 import { OIDNResourceTracker } from '../resourceTracker.js';
 import { parseTZA, tzaVersion } from '../tza.js';
@@ -5,7 +6,7 @@ import { encodeViewportRange, ViewportWorkspace, type ViewportBinding } from '..
 import { normalizeFrameLayout, viewportRoles, type ViewportPixelLayout } from '../viewport/frame.js';
 import { validateViewportModel } from '../viewport/model.js';
 import { planViewportFrame } from '../viewport/plan.js';
-import { RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
+import { readRecordingCapabilities, RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
 
 export interface ViewportProgramMeta {
   kind: number;
@@ -20,14 +21,18 @@ export interface ViewportProgramMeta {
 // storage slots, dispatch limit, workgroup invocations/X/Y, budget bytes,
 // tile width/height, packed dot flag. Then (channels, format, row stride)
 // per input, followed by output and exposure. Format 0 = f32, 1 = f16.
+// Config v4 appends the capability block used by the V2 U-Net config.
 export function recordViewportFrame(tza: Uint8Array, config: Uint8Array) {
   const words = new Uint32Array(config.buffer, config.byteOffset, config.byteLength / 4);
-  if (words[0] !== 3) throw new Error('Unsupported Viewport config version');
+  const version = words[0];
+  if (version !== 3 && version !== 4) throw new Error('Unsupported Viewport config version');
   const buffer = tza.buffer.slice(tza.byteOffset, tza.byteOffset + tza.byteLength) as ArrayBuffer;
   if (tzaVersion(buffer) !== 3) throw new Error('Viewport requires OIDN 3 TZA weights');
   const model = validateViewportModel(parseTZA(buffer));
   const roles = [...viewportRoles(model.spec.kind), 'output', 'exposure'];
-  if (words.length !== 16 + roles.length * 3 || words[15] > 1 || (!words[13] !== !words[14])) {
+  const capabilitiesAt = 16 + roles.length * 3;
+  const expected = version === 3 ? capabilitiesAt : capabilitiesAt + 9 + words[capabilitiesAt + 8] * 5;
+  if (words.length !== expected || words[15] > 1 || (!words[13] !== !words[14])) {
     throw new Error('Invalid Viewport config layout');
   }
   const pixels = new Map<string, ViewportPixelLayout>();
@@ -40,17 +45,21 @@ export function recordViewportFrame(tza: Uint8Array, config: Uint8Array) {
     });
   });
   const layout = normalizeFrameLayout(model.spec.kind, [words[1], words[2]], [words[3], words[4]], pixels);
+  const capabilities = version === 4 ? readRecordingCapabilities(words, capabilitiesAt) : undefined;
   const limits = {
     maxBufferSize: words[5], maxStorageBufferBindingSize: words[6], maxStorageBuffersPerShaderStage: words[7],
     maxComputeWorkgroupsPerDimension: words[8], maxComputeInvocationsPerWorkgroup: words[9],
-    maxComputeWorkgroupSizeX: words[10], maxComputeWorkgroupSizeY: words[11], maxComputeWorkgroupStorageSize: 0
+    maxComputeWorkgroupSizeX: words[10], maxComputeWorkgroupSizeY: words[11], maxComputeWorkgroupStorageSize: capabilities?.limits.maxComputeWorkgroupStorageSize ?? 0
   };
+  const device = capabilities === undefined
+    ? new RecordingDevice({ features: [], limits, adapterInfo: {} })
+    : new RecordingDevice({ features: capabilities.features, limits, adapterInfo: capabilities.adapterInfo });
   const plan = planViewportFrame(model, layout, limits, {
     maxMemoryBytes: words[12] || undefined,
     tileSize: words[13] ? [words[13], words[14]] : undefined,
-    dot: words[15] ? 'packed' : 'unpack'
+    dot: words[15] ? 'packed' : undefined,
+    matrix: selectSubgroupMatrixConfig(device)
   });
-  const device = new RecordingDevice({ features: [], limits, adapterInfo: {} });
   const weights = new Map<string, ViewportBinding>();
   const workspace = new ViewportWorkspace(device, plan, new OIDNResourceTracker(), weights);
   const external = new Map<string, ViewportBinding>();

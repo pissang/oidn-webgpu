@@ -108,7 +108,7 @@ pub(crate) unsafe fn chained_max_memory_mb(next: *const std::ffi::c_void) -> Out
 }
 
 pub(crate) struct Gpu {
-    adapter: wgpu::Adapter,
+    pub(crate) adapter: wgpu::Adapter,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
 }

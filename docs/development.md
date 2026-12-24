@@ -200,7 +200,7 @@ When one case is slower in every column, OIDN Metal included, remeasure only tha
 
 ### OIDN 3 Viewport checks
 
-Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares the packed and unpacked convolution variants, responsive and throughput submissions, and, with `--large`, whole-frame and tiled Temporal output. It also exercises GPU buffers, a texture input, binary16 and frame reset.
+Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares the automatic and packed convolution variants, responsive and throughput submissions, and, with `--large`, whole-frame and tiled Temporal output. It also exercises GPU buffers, a texture input, binary16 and frame reset. The browser and native pipeline cache checks switch to unseen input and output sizes and assert that no new pipeline is needed.
 
 ```bash
 export OIDN_VIEWPORT_SPATIAL=/path/to/rtvsd_col_alb_nrm_i8.tza
@@ -209,6 +209,7 @@ export OIDN_VIEWPORT_TEMPORAL=/path/to/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza
 npm run build
 node scripts/viewportGpuCheck.mjs --large
 cargo test --manifest-path native/Cargo.toml --test viewport_gpu -- --ignored --nocapture
+cargo test --manifest-path native/Cargo.toml --lib viewport_pipeline_cache_survives_size_and_scale_changes -- --ignored --nocapture
 python3 scripts/viewport-reference.py "$OIDN_VIEWPORT_SPATIAL" .native-build/viewport-spatial.npz --capture
 python3 scripts/viewport-reference.py "$OIDN_VIEWPORT_TEMPORAL" .native-build/viewport-temporal.npz --capture
 ```

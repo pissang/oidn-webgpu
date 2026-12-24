@@ -226,8 +226,9 @@ pub unsafe extern "C" fn oidnw_viewport_create(
             let model = ViewportModel::from_tza(weights).map_err(status)?;
             let layout = desc.layout(model.kind())?;
             let prepared = model
-                .prepare(
+                .prepare_with_adapter(
                     &gpu.device,
+                    &gpu.adapter,
                     &layout,
                     ViewportOptions {
                         max_memory_bytes: desc.max_memory_bytes,

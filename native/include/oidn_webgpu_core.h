@@ -125,6 +125,10 @@ void oidnw_core_collect(void);
  *   input AOV, followed by output and exposure. Zero stride rounds up to 4.
  *   Spatial AOVs: color, albedo, normal. Temporal AOVs: color, diffuse albedo,
  *   specular albedo, normal, roughness, depth, motion.
+ * Version 4 appends the capability block used by the U-Net config, from
+ * feature bits through matrix configurations. A packed-dot flag of 1
+ * explicitly selects the packed kernel. With 0, compatible devices use
+ * cooperative matrices for layers whose accumulators are exact in float32.
  *
  * Replay uses the version 2 program structure with version word 3, the same
  * META section, and the following trailing u32 words:

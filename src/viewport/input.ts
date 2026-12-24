@@ -3,7 +3,7 @@ import type { FrameLayout } from './frame.js';
 import type { ViewportModel } from './model.js';
 import { floatEmbedWGSL } from './network.js';
 import {
-  frameParams, pixelReader, read, recordReader, recordStore, shader, shaderMath, sizeWGSL, write
+  frameParams, pixelReader, read, recordReader, shader, shaderMath, write, type ViewportShaderOptions
 } from './shader.js';
 
 export interface ViewportRegion {
@@ -17,33 +17,44 @@ export interface ViewportRegion {
   bottom: number;
 }
 
+export function materialWords(temporal: boolean) {
+  // Split the temporal AOVs so both planes fit a default storage binding at UHD.
+  return { base: temporal ? 2 : 3, temporal: temporal ? 3 : 0 };
+}
+
 export function materialJob(layout: FrameLayout) {
   const temporal = layout.kind === 'temporal';
   const albedo = temporal ? 'diffuseAlbedo' : 'albedo';
   const roles = temporal ? [albedo, 'normal', 'specularAlbedo', 'roughness'] : [albedo, 'normal'];
   const helpers = roles.map((role) => pixelReader(role, layout.pixels[role])).join('\n');
-  return shader('material', [...roles.map(role => read(role)), write('dst', 'material')],
+  const strides: Record<string, number> = {};
+  for (const role of roles) strides[role + 'Stride'] = layout.pixels[role].rowWords;
+  const words = materialWords(temporal);
+  const bindings = [...roles.map(role => read(role)), write('dst', 'material')];
+  if (temporal) bindings.push(write('extra', 'materialExtra'));
+  return shader('material', bindings,
     layout.input[0], layout.input[1], 0, 12, /* wgsl */ `
   let p = vec2i(i32(px), i32(py));
-  let i = py * ${layout.input[0]}u + px;
+  let i = py * params.width + px;
   let aov = ${albedo}RGB(p);
   let nr = normalRGB(p);
   let a = vec4f(albedoValue(aov.x), albedoValue(aov.y), albedoValue(aov.z), normalValue(nr.x));
-  let b = vec4f(normalValue(nr.y), normalValue(nr.z), 0.0, 0.0);
+  let b = vec2f(normalValue(nr.y), normalValue(nr.z));
+  let mat = i * ${words.base}u;
+  dst[mat] = pack2x16float(a.xy);
+  dst[mat + 1u] = pack2x16float(a.zw);
   ${temporal ? `
   let sp = specularAlbedoRGB(p);
   let c = vec4f(albedoValue(sp.x), albedoValue(sp.y), albedoValue(sp.z), albedoValue(roughnessChannel(p, 0u)));
-  dst[i * 6u + 4u] = pack2x16float(c.xy);
-  dst[i * 6u + 5u] = pack2x16float(c.zw);
-  ` : ''}
-  dst[i * ${temporal ? 6 : 4}u] = pack2x16float(a.xy);
-  dst[i * ${temporal ? 6 : 4}u + 1u] = pack2x16float(a.zw);
-  dst[i * ${temporal ? 6 : 4}u + 2u] = pack2x16float(b.xy);
-  dst[i * ${temporal ? 6 : 4}u + 3u] = pack2x16float(b.zw);
+  let second = i * ${words.temporal}u;
+  extra[second] = pack2x16float(b);
+  extra[second + 1u] = pack2x16float(c.xy);
+  extra[second + 2u] = pack2x16float(c.zw);
+  ` : 'dst[mat + 2u] = pack2x16float(b);'}
 `, helpers + shaderMath + /* wgsl */ `
 fn albedoValue(v: f32) -> f32 { return clamp(notNan(v), 0.0, 1.0); }
 fn normalValue(v: f32) -> f32 { return clamp(notNan(v), -1.0, 1.0) * 0.5 + 0.5; }
-`);
+`, { words: strides });
 }
 
 export const exposureBinEdge = 16;
@@ -54,10 +65,10 @@ export function exposureJobs(layout: FrameLayout) {
   const ny = Math.ceil(h / exposureBinEdge);
   const bins = shader('exposure/bins', [read('color'), read('frame'), write('dst', 'exposureBins')], nx, ny, 0, 256, /* wgsl */ `
   if (param(8u) > 0.0 || param(9u) != 0.0) { return; }
-  let x0 = px * ${w}u / ${nx}u;
-  let y0 = py * ${h}u / ${ny}u;
-  let x1 = (px + 1u) * ${w}u / ${nx}u;
-  let y1 = (py + 1u) * ${h}u / ${ny}u;
+  let x0 = px * params.inputWidth / params.width;
+  let y0 = py * params.inputHeight / params.height;
+  let x1 = (px + 1u) * params.inputWidth / params.width;
+  let y1 = (py + 1u) * params.inputHeight / params.height;
   var sum = 0.0;
   for (var y = y0; y < y1; y++) {
     for (var x = x0; x < x1; x++) {
@@ -66,8 +77,9 @@ export function exposureJobs(layout: FrameLayout) {
       sum += dot(rgb, vec3f(0.212671, 0.71516, 0.072169));
     }
   }
-  dst[py * ${nx}u + px] = bitcast<u32>(sum / f32((x1 - x0) * (y1 - y0)));
-`, pixelReader('color', layout.pixels.color) + shaderMath + frameParams);
+  dst[py * params.width + px] = bitcast<u32>(sum / f32((x1 - x0) * (y1 - y0)));
+`, pixelReader('color', layout.pixels.color) + shaderMath + frameParams,
+    { words: { inputWidth: w, inputHeight: h, colorStride: layout.pixels.color.rowWords } });
   const temporal = layout.kind === 'temporal';
   const bindings = [read('frame'), read('userExposure', 'exposure'), read('bins', 'exposureBins'),
     write('dst', 'nextExposure')];
@@ -80,7 +92,7 @@ export function exposureJobs(layout: FrameLayout) {
   } else if (value <= 0.0) {
     var sum = 0.0;
     var count = 0u;
-    for (var i = 0u; i < ${nx * ny}u; i++) {
+    for (var i = 0u; i < params.bins; i++) {
       let y = bitcast<f32>(bins[i]);
       if (y > 1e-8) { sum += log2(y); count += 1u; }
     }
@@ -96,7 +108,8 @@ export function exposureJobs(layout: FrameLayout) {
     }
   }
   dst[0] = bitcast<u32>(value);
-`, shaderMath + frameParams + pixelReader('userExposure', layout.pixels.exposure));
+`, shaderMath + frameParams + pixelReader('userExposure', layout.pixels.exposure),
+    { words: { bins: nx * ny, userExposureStride: layout.pixels.exposure.rowWords } });
   return [bins, reduce];
 }
 
@@ -105,7 +118,7 @@ export function geometryJob(model: ViewportModel, layout: FrameLayout) {
   return shader('geometry', [read('depth'), read('motion'), read('frame'), read('oldDepth', 'previousDepth'),
     write('newDepth', 'nextDepth'), write('geometry')], w, h, 0, 24, /* wgsl */ `
   let p = vec2i(i32(px), i32(py));
-  let image = ${sizeWGSL(layout.input)};
+  let image = vec2i(i32(params.width), i32(params.height));
   let raw = linearDepth(p);
   var nearest = raw;
   var delta = motionRGB(p);
@@ -126,7 +139,7 @@ export function geometryJob(model: ViewportModel, layout: FrameLayout) {
     }
   }
   projected = min(projected, maxF32);
-  let i = py * ${w}u + px;
+  let i = py * params.width + px;
   newDepth[i] = bitcast<u32>(nearest);
   var visibility = 0.0;
   mv = vec2f(0.0) + mv * motionScale();
@@ -139,7 +152,7 @@ export function geometryJob(model: ViewportModel, layout: FrameLayout) {
       for (var x = 0; x < 2; x++) {
         let q = base + vec2i(x, y);
         if (inside(q, image)) {
-          let old = bitcast<f32>(oldDepth[pixelIndex(q, ${w}u)]);
+          let old = bitcast<f32>(oldDepth[pixelIndex(q, params.width)]);
           let ratio = abs((projected - old) / max(old, 1e-7));
           if (ratio < ${model.disocclusionThreshold}) {
             visibility += select(1.0 - t.x, t.x, x != 0) * select(1.0 - t.y, t.y, y != 0);
@@ -166,38 +179,50 @@ fn linearDepth(p: vec2i) -> f32 {
 }
 fn depthDelta(v: f32) -> f32 { return clamp(notNan(v), -maxF32, maxF32); }
 fn motionValue(v: f32) -> f32 { return clamp(notNan(v), -maxHalf, maxHalf); }
-`);
+`, { words: { depthStride: layout.pixels.depth.rowWords, motionStride: layout.pixels.motion.rowWords } });
 }
 
-export function regionWGSL(layout: FrameLayout, region: ViewportRegion) {
-  return /* wgsl */ `
-const origin = vec2i(${region.x}, ${region.y});
-const fullInput = ${sizeWGSL(layout.input)};
-const fullOutput = ${sizeWGSL(layout.output)};
-const regionSize = vec2i(${region.width}, ${region.height});
+export function regionUniform(layout: FrameLayout, region: ViewportRegion, strides: Record<string, number> = {}): ViewportShaderOptions {
+  const [inputWidth, inputHeight] = layout.input;
+  const [outputWidth, outputHeight] = layout.output;
+  const words: Record<string, number> = {
+    inputWidth, inputHeight, outputWidth, outputHeight,
+    originX: region.x, originY: region.y, left: region.left, top: region.top, right: region.right, bottom: region.bottom
+  };
+  for (const [name, value] of Object.entries(strides)) words[name] = value;
+  const floats: Record<string, number> = {
+    inputScaleX: inputWidth / outputWidth, inputScaleY: inputHeight / outputHeight,
+    outputScaleX: outputWidth / inputWidth, outputScaleY: outputHeight / inputHeight
+  };
+  return { words, floats };
+}
+
+export const regionWGSL = /* wgsl */ `
+fn regionOrigin() -> vec2i { return vec2i(i32(params.originX), i32(params.originY)); }
+fn fullInput() -> vec2i { return vec2i(i32(params.inputWidth), i32(params.inputHeight)); }
+fn fullOutput() -> vec2i { return vec2i(i32(params.outputWidth), i32(params.outputHeight)); }
+fn outputScale() -> vec2f { return vec2f(params.outputScaleX, params.outputScaleY); }
 fn sourcePosition(p: vec2i, offset: vec2f) -> vec2f {
-  return (vec2f(p) + 0.5) * (vec2f(fullInput) / vec2f(fullOutput)) + offset;
+  return (vec2f(p) + 0.5) * vec2f(params.inputScaleX, params.inputScaleY) + offset;
 }
 fn inCore(p: vec2i) -> bool {
-  return all(p >= vec2i(${region.left}, ${region.top})) && all(p < vec2i(${region.right}, ${region.bottom}));
+  return all(p >= vec2i(i32(params.left), i32(params.top))) && all(p < vec2i(i32(params.right), i32(params.bottom)));
 }
 `;
-}
 
 export function warpJob(layout: FrameLayout, region: ViewportRegion) {
-  const [w] = layout.input;
   return shader('warp', [read('geometry'), read('frame'), read('oldColor', 'previousColor'),
     read('oldHidden', 'previousHidden'), read('exposureValue', 'nextExposure'), write('warped')], region.width, region.height, 1, 64, /* wgsl */ `
-  let p0 = vec2i(i32(px), i32(py)) + origin;
-  let p = clampCoord(p0, fullOutput);
-  let i = (py * ${region.width}u + px) * 6u;
+  let p0 = vec2i(i32(px), i32(py)) + regionOrigin();
+  let p = clampCoord(p0, fullOutput());
+  let i = (py * params.width + px) * 6u;
   var outCol = vec4f(0.0);
   var outHid = vec4f(0.0);
   if (historyValid()) {
-    let q = clampCoord(vec2i(floor(sourcePosition(p, jitter()))), fullInput);
-    let j = pixelIndex(q, ${w}u);
+    let q = clampCoord(vec2i(floor(sourcePosition(p, jitter()))), fullInput());
+    let j = pixelIndex(q, params.inputWidth);
     let mv = unpack2x16float(geometry[j * 2u]);
-    let past = vec2f(p) + mv * (vec2f(fullOutput) / vec2f(fullInput));
+    let past = vec2f(p) + mv * outputScale();
     let base = vec2i(floor(past));
     let t = fract(past);
     let wx = catmull(t.x);
@@ -211,8 +236,8 @@ export function warpJob(layout: FrameLayout, region: ViewportRegion) {
         let tap = base + vec2i(i32(x) - 1, i32(y) - 1);
         var c = vec4f(0.0);
         var h = vec4f(0.0);
-        if (inside(tap, fullOutput)) {
-          let k = pixelIndex(tap, u32(fullOutput.x));
+        if (inside(tap, fullOutput())) {
+          let k = pixelIndex(tap, params.outputWidth);
           c = oldColorAt(k);
           h = oldHiddenAt(k);
         }
@@ -239,44 +264,47 @@ export function warpJob(layout: FrameLayout, region: ViewportRegion) {
     outCol[${Math.min(layout.pixels.color.channels - 1, 2)}u]) * exposure;
   warped[i + 4u] = pack2x16float(vec2f(encode(rgb.x), encode(rgb.y)));
   warped[i + 5u] = pack2x16float(vec2f(encode(rgb.z), 0.0));
-`, shaderMath + frameParams + regionWGSL(layout, region) + recordReader('oldColor') + recordReader('oldHidden') + hdrForwardWGSL('pu') + encodeWGSL + /* wgsl */ `
+`, shaderMath + frameParams + regionWGSL + recordReader('oldColor') + recordReader('oldHidden') + hdrForwardWGSL('pu') + encodeWGSL + /* wgsl */ `
 fn catmull(t: f32) -> vec4f {
   let t2 = t * t;
   return vec4f(t * (-0.5 + t * (1.0 - 0.5 * t)), 1.0 + t2 * (-2.5 + 1.5 * t),
     t * (0.5 + t * (2.0 - 1.5 * t)), t2 * (-0.5 + 0.5 * t));
-}`);
+}`, regionUniform(layout, region));
 }
 
 export function featureJob(layout: FrameLayout, region: ViewportRegion) {
   const temporal = layout.kind === 'temporal';
-  const [w] = layout.input;
   const bindings = [read('color'), read('material'), read('exposureValue', 'nextExposure'), write('features')];
-  if (temporal) bindings.push(read('frame'), read('geometry'), read('motion'));
+  if (temporal) bindings.push(read('frame'), read('geometry'), read('motion'), read('materialExtra'));
+  const words = materialWords(temporal);
+  const strides: Record<string, number> = { colorStride: layout.pixels.color.rowWords };
+  if (temporal) strides.motionStride = layout.pixels.motion.rowWords;
   return shader('features', bindings, region.width, region.height, 1, 32, /* wgsl */ `
-  let p = vec2i(i32(px), i32(py)) + origin;
-  let dest = (py * ${region.width}u + px) * ${temporal ? 10 : 5}u;
-  let valid = inside(p, fullOutput);
+  let p = vec2i(i32(px), i32(py)) + regionOrigin();
+  let dest = (py * params.width + px) * ${temporal ? 10 : 5}u;
+  let valid = inside(p, fullOutput());
   if (!valid) {
     for (var i = 0u; i < ${temporal ? 10 : 5}u; i++) { features[dest + i] = 0u; }
     return;
   }
   ${temporal ? 'let pos = sourcePosition(p, jitter());' : 'let pos = vec2f(p);'}
-  let q = clampCoord(vec2i(floor(pos)), fullInput);
-  let i = pixelIndex(q, ${w}u);
+  let q = clampCoord(vec2i(floor(pos)), fullInput());
+  let i = pixelIndex(q, params.inputWidth);
   let exposed = colorRGB(q) * bitcast<f32>(exposureValue[0]);
   let col = vec3f(encode(exposed.x), encode(exposed.y), encode(exposed.z));
-  let mat = i * ${temporal ? 6 : 4}u;
+  let mat = i * ${words.base}u;
   let a = unpackRecord(material[mat], material[mat + 1u]);
-  let n = unpack2x16float(material[mat + 2u]);
+  ${temporal ? `let second = i * ${words.temporal}u;` : ''}
+  let n = unpack2x16float(${temporal ? 'materialExtra[second]' : 'material[mat + 2u]'});
   features[dest] = pack2x16float(col.xy);
   features[dest + 1u] = pack2x16float(vec2f(col.z, a.x));
   features[dest + 2u] = pack2x16float(a.yz);
   ${temporal ? /* wgsl */ `
-  let spec = unpackRecord(material[mat + 4u], material[mat + 5u]);
+  let spec = unpackRecord(materialExtra[second + 1u], materialExtra[second + 2u]);
   let g = unpack2x16float(geometry[i * 2u + 1u]);
   var raw = motionRGB(q).xy * motionScale();
   raw = clamp(vec2f(notNan(raw.x), notNan(raw.y)), vec2f(-maxHalf), vec2f(maxHalf));
-  let speed = length(raw * (vec2f(fullOutput) / vec2f(fullInput)));
+  let speed = length(raw * outputScale());
   let f = fract(pos);
   features[dest + 3u] = pack2x16float(spec.xy);
   features[dest + 4u] = pack2x16float(vec2f(spec.z, a.w));
@@ -289,9 +317,9 @@ export function featureJob(layout: FrameLayout, region: ViewportRegion) {
   features[dest + 3u] = pack2x16float(vec2f(a.w, n.x));
   features[dest + 4u] = pack2x16float(vec2f(n.y, 0.0));
   `}
-`, shaderMath + (temporal ? frameParams : '') + regionWGSL(layout, region) +
+`, shaderMath + (temporal ? frameParams : '') + regionWGSL +
     pixelReader('color', layout.pixels.color) + (temporal ? pixelReader('motion', layout.pixels.motion) : '') +
-    hdrForwardWGSL('pu') + encodeWGSL);
+    hdrForwardWGSL('pu') + encodeWGSL, regionUniform(layout, region, strides));
 }
 
 const encodeWGSL = /* wgsl */ `
@@ -306,18 +334,20 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
   if (temporal) bindings.push(read('warped'));
   const width = region.width / 2;
   const height = region.height / 2;
+  const dispatch = regionUniform(layout, region);
+  dispatch.groupPerItem = true;
   return shader('embed', bindings, width, height, 1, 4 * (first.input * first.output + second.input * second.output), /* wgsl */ `
   if (lane < ${pairs * 4}u) {
     let phase = lane / ${pairs}u;
     let k = lane % ${pairs}u;
     let x = px * 2u + phase % 2u;
     let y = py * 2u + phase / 2u;
-    let pixel = y * ${region.width}u + x;
+    let pixel = y * (params.width * 2u) + x;
     var value = vec2f(0.0);
     ${temporal ? /* wgsl */ `
     if (k < 10u) { value = unpack2x16float(features[pixel * 10u + k]); }
-    let p = vec2i(i32(x), i32(y)) + origin;
-    if (k >= 9u && inside(p, fullOutput)) {
+    let p = vec2i(i32(x), i32(y)) + regionOrigin();
+    if (k >= 9u && inside(p, fullOutput())) {
       let j = pixel * 6u;
       let rg = unpack2x16float(warped[j + 4u]);
       let b = unpack2x16float(warped[j + 5u]).x;
@@ -331,29 +361,30 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
     featurePairs[lane] = value;
   }
   workgroupBarrier();
+  var firstSum = vec4f(firstBias(lane));
+  for (var k = 0u; k < ${pairs}u; k++) {
+    let w = firstWeight(lane, k);
+    firstSum += vec4f(${Array.from({ length: 4 }, (_, phase) =>
+      `dot(featurePairs[${phase * pairs}u + k], w)`).join(', ')});
+  }
   for (var phase = 0u; phase < 4u; phase++) {
-    var value = firstBias(lane);
-    for (var k = 0u; k < ${pairs}u; k++) {
-      value += dot(featurePairs[phase * ${pairs}u + k], firstWeight(lane, k));
-    }
-    inner[phase * 64u + lane] = halfRound(max(value, 0.0));
+    inner[phase * 64u + lane] = halfRound(max(firstSum[phase], 0.0));
   }
   workgroupBarrier();
   if (lane < 32u) {
-    var codes = vec4u(0);
-    for (var phase = 0u; phase < 4u; phase++) {
-      var value = secondBias(lane);
-      for (var k = 0u; k < 32u; k++) {
-        let i = phase * 64u + k * 2u;
-        value += dot(vec2f(inner[i], inner[i + 1u]), secondWeight(lane, k));
-      }
-      codes[phase] = u32(round(clamp(value, 0.0, 255.0)));
+    var secondSum = vec4f(secondBias(lane));
+    for (var k = 0u; k < 32u; k++) {
+      let w = secondWeight(lane, k);
+      let i = k * 2u;
+      secondSum += vec4f(${Array.from({ length: 4 }, (_, phase) =>
+        `dot(vec2f(inner[i + ${phase * 64}u], inner[i + ${phase * 64 + 1}u]), w)`).join(', ')});
     }
-    dst[(py * ${width}u + px) * 32u + lane] = pack4xU8(codes);
+    let codes = vec4u(round(clamp(secondSum, vec4f(0.0), vec4f(255.0))));
+    dst[(py * params.width + px) * 32u + lane] = pack4xU8(codes);
   }
-`, shaderMath + (temporal ? regionWGSL(layout, region) : '') +
+`, shaderMath + (temporal ? regionWGSL : '') +
     floatEmbedWGSL(first, 'wa', 'first') + floatEmbedWGSL(second, 'wb', 'second') + /* wgsl */ `
 var<workgroup> featurePairs: array<vec2f, ${pairs * 4}>;
 var<workgroup> inner: array<f32, 256>;
-`, { groupPerItem: true });
+`, dispatch);
 }

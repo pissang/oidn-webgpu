@@ -2,7 +2,7 @@ import {
   BufferUsage, type OIDNGPUBindGroup, type OIDNGPUBuffer, type OIDNGPUCommandEncoder,
   type OIDNGPUComputePassEncoder, type OIDNGPUComputePipeline, type OIDNGPUDevice
 } from '../gpuTypes.js';
-import { createMappedBuffer } from '../kernels/weights.js';
+import { createMappedBuffer, createUniformBuffer } from '../kernels/weights.js';
 import { OIDNResourceTracker } from '../resourceTracker.js';
 import type { ViewportPlan } from './plan.js';
 
@@ -22,31 +22,37 @@ interface Dispatch {
 export class ViewportWorkspace {
   readonly buffers = new Map<string, ViewportBinding>();
   private owned = new Set<OIDNGPUBuffer>();
+  readonly plan: Pick<ViewportPlan, 'jobs' | 'memory' | 'regions'>;
   private pipelines = new Map<number, OIDNGPUComputePipeline>();
 
   constructor(
     private device: OIDNGPUDevice,
-    readonly plan: ViewportPlan,
+    plan: ViewportPlan,
     private tracker: OIDNResourceTracker,
     weights: Map<string, ViewportBinding>,
     shaderCache = new Map<string, OIDNGPUComputePipeline>()
   ) {
+    this.plan = { jobs: plan.jobs, memory: plan.memory, regions: plan.regions };
     try {
       for (const item of plan.persistent) {
         if (item.data) {
-          let weight = weights.get(item.name);
-          if (!weight) {
+          let binding = weights.get(item.name);
+          if (!binding) {
             const buffer = createMappedBuffer(device, 'viewport/' + item.name, item.data, BufferUsage.STORAGE);
-            weight = { buffer };
-            tracker.track('gpu-buffer', buffer);
-            weights.set(item.name, weight);
+            binding = { buffer: tracker.track('gpu-buffer', buffer) };
+            weights.set(item.name, binding);
           }
-          this.buffers.set(item.name, weight);
+          this.buffers.set(item.name, binding);
         } else {
           const buffer = this.allocate(item.name, item.bytes,
             item.name === 'frame' ? BufferUsage.STORAGE | BufferUsage.COPY_DST : BufferUsage.STORAGE);
           this.buffers.set(item.name, { buffer });
         }
+      }
+      for (const { name, values } of plan.uniforms) {
+        const buffer = createUniformBuffer(device, 'viewport/' + name, values);
+        this.owned.add(this.tracker.track('gpu-buffer', buffer));
+        this.buffers.set(name, { buffer });
       }
       plan.slots.forEach((slot, index) => {
         const buffer = this.allocate('scratch/' + index, slot.capacity, BufferUsage.STORAGE);
@@ -101,6 +107,7 @@ export class ViewportWorkspace {
     this.owned.clear();
     this.buffers.clear();
     this.pipelines.clear();
+    this.plan.jobs = [];
   }
 }
 

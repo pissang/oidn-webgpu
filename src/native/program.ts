@@ -5,7 +5,7 @@ import {
   type NativeUNetPrecisionSetting
 } from '../nativeUNetCore.js';
 import { parseTZA, tzaVersion } from '../tza.js';
-import { RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
+import { readRecordingCapabilities, RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
 import { RecordingUNet } from './strips.js';
 import { recordDenoiseExecution } from './denoise.js';
 import type { NativeTiling } from './route.js';
@@ -131,38 +131,8 @@ function createNativeExecutor(tza: Uint8Array, config: Uint8Array) {
   if (words[0] !== 1 && words[0] !== 2) throw new Error(`Unsupported native config version ${words[0]}`);
   const precisions: NativeUNetPrecisionSetting[] = ['auto', 'fp32', 'fp16'];
   const kernels: NativeUNetKernelSetting[] = ['auto', 'implicit-gemm', 'direct', 'subgroup-matrix'];
-  const features: string[] = [];
-  if (words[5] & 1) features.push('shader-f16');
-  if (words[5] & 2) features.push('subgroups');
-  if (words[5] & 4) features.push('chromium-experimental-subgroup-matrix');
-  if (words[5] & 8) features.push('wgpu-cooperative-matrix');
-  const configs: { componentType: string; resultComponentType: string; M: number; N: number; K: number }[] = [];
-  for (let index = 0; index < words[13]; index++) {
-    const base = 14 + index * 5;
-    configs.push({
-      componentType: words[base] === 1 ? 'f16' : 'f32',
-      resultComponentType: words[base + 1] === 1 ? 'f16' : 'f32',
-      M: words[base + 2],
-      N: words[base + 3],
-      K: words[base + 4]
-    });
-  }
   const options = 14 + words[13] * 5;
-  const device = new RecordingDevice({
-    features,
-    limits: {
-      maxComputeWorkgroupStorageSize: words[6],
-      maxComputeInvocationsPerWorkgroup: words[7],
-      maxComputeWorkgroupSizeX: words[8],
-      maxComputeWorkgroupSizeY: words[9],
-      maxComputeWorkgroupsPerDimension: words[10]
-    },
-    adapterInfo: {
-      subgroupMinSize: words[11],
-      subgroupMaxSize: words[12],
-      subgroupMatrixConfigs: configs
-    }
-  });
+  const device = new RecordingDevice(readRecordingCapabilities(words, 5));
 
   const weights = tza.buffer.slice(tza.byteOffset, tza.byteOffset + tza.byteLength) as ArrayBuffer;
   if (tzaVersion(weights) === 3) throw new Error('OIDN 3 weights require the Viewport entry point');

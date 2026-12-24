@@ -103,6 +103,7 @@ const limits = {
   maxComputeWorkgroupsPerDimension: 65535,
   maxComputeInvocationsPerWorkgroup: 256,
   maxComputeWorkgroupSizeX: 256,
+  maxComputeWorkgroupStorageSize: 16384,
   maxComputeWorkgroupSizeY: 256
 };
 
@@ -123,6 +124,29 @@ test('Viewport validates both model topologies and accounts for persistent and r
     tensors.delete('dec0.fe_conv.scale');
     assert.throws(() => validateViewportModel(tensors), /dec0.fe_conv.scale/);
   }
+});
+
+test('Viewport fits large frames and shares every shader across shapes and regions', () => {
+  const model = validateViewportModel(tensorsFor(VIEWPORT_TEMPORAL));
+  const plan = (input, output, options) =>
+    planViewportFrame(model, normalizeFrameLayout('temporal', input, output, new Map()), limits, options);
+  const hd = plan([1280, 720], [1280, 720]);
+  const budget = 335 * 1024 ** 2;
+  const budgeted = plan([1920, 1080], [1920, 1080], { maxMemoryBytes: budget });
+  assert.ok(budgeted.regions > 1 && budgeted.regions <= 4);
+  assert.ok(budgeted.memory.total <= budget);
+  const codes = plan => [...new Set(plan.jobs.map(job => job.code))].sort();
+  assert.deepEqual(codes(budgeted), codes(hd));
+
+  const matrix = { componentType: 'f32', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'naga' };
+  const odd = plan([101, 73], [151, 109], { matrix });
+  const triple = plan([137, 101], [411, 303], { matrix, tileSize: [128, 128] });
+  assert.ok(triple.regions > 1);
+  assert.deepEqual(codes(triple), codes(odd));
+
+  const uhd = plan([3840, 2160], [3840, 2160]);
+  assert.ok(uhd.regions > 1);
+  assert.ok(uhd.memory.largestBinding <= limits.maxStorageBufferBindingSize);
 });
 
 test('Viewport validates both shape and per-frame inputs at their boundaries', () => {

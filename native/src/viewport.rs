@@ -1,7 +1,7 @@
 //! GPU-resident Spatial and Temporal Viewport execution on a host-owned wgpu device.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 use crate::denoiser::gpu_checked;
@@ -46,12 +46,12 @@ impl ViewportKind {
 }
 
 /// Validated weights for one Viewport model. Prepared workspaces share GPU
-/// weights and pipelines with other workspaces of this model on the same device.
+/// weights and pipelines on the same device for the lifetime of this model.
 #[derive(Clone)]
 pub struct ViewportModel {
     kind: ViewportKind,
     weights: Arc<[u8]>,
-    devices: Arc<Mutex<Vec<Weak<DeviceCache>>>>,
+    devices: Arc<Mutex<Vec<Arc<DeviceCache>>>>,
 }
 
 struct DeviceCache {
@@ -97,19 +97,14 @@ impl ViewportModel {
             .devices
             .lock()
             .map_err(|_| Error::Gpu("Viewport cache lock poisoned".into()))?;
-        devices.retain(|cache| cache.strong_count() != 0);
-        if let Some(cache) = devices
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|cache| cache.device == *device)
-        {
-            return Ok(cache);
+        if let Some(cache) = devices.iter().find(|cache| cache.device == *device) {
+            return Ok(Arc::clone(cache));
         }
         let cache = Arc::new(DeviceCache {
             device: device.clone(),
             buffers: Mutex::default(),
         });
-        devices.push(Arc::downgrade(&cache));
+        devices.push(Arc::clone(&cache));
         Ok(cache)
     }
 
@@ -123,38 +118,34 @@ impl ViewportModel {
         options: ViewportOptions,
         views: Option<ViewportViews<'_>>,
     ) -> Result<PreparedViewport> {
-        let limits = device.limits();
-        let mut config = vec![
-            3,
-            layout.input_size[0],
-            layout.input_size[1],
-            layout.output_size[0],
-            layout.output_size[1],
-            limits.max_buffer_size.min(u32::MAX.into()) as u32,
-            limits.max_storage_buffer_binding_size.min(u32::MAX.into()) as u32,
-            limits.max_storage_buffers_per_shader_stage,
-            limits.max_compute_workgroups_per_dimension,
-            limits.max_compute_invocations_per_workgroup,
-            limits.max_compute_workgroup_size_x,
-            limits.max_compute_workgroup_size_y,
-            options.max_memory_bytes,
-            options.tile_size[0],
-            options.tile_size[1],
-            u32::from(options.packed_dot),
-        ];
-        if layout.inputs.len() != self.kind.input_count() {
-            return Err(Error::InvalidArgument(
-                "incorrect number of Viewport image layouts".into(),
-            ));
+        self.prepare_inner(device, layout, options, views, None)
+    }
+
+    /// Prepares a workspace using cooperative matrices when the device enables
+    /// them and the adapter that created it supplies a compatible configuration.
+    pub fn prepare_with_adapter(
+        &self,
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        layout: &ViewportLayout,
+        options: ViewportOptions,
+        views: Option<ViewportViews<'_>>,
+    ) -> Result<PreparedViewport> {
+        if device.adapter_info() != adapter.get_info() {
+            return Err(invalid("adapter must match device"));
         }
-        for image in layout
-            .inputs
-            .iter()
-            .chain([&layout.output, &layout.exposure])
-        {
-            config.extend([image.channels, image.format as u32, image.row_stride]);
-        }
-        let config: Vec<u8> = config.into_iter().flat_map(u32::to_le_bytes).collect();
+        self.prepare_inner(device, layout, options, views, Some(adapter))
+    }
+
+    fn prepare_inner(
+        &self,
+        device: &wgpu::Device,
+        layout: &ViewportLayout,
+        options: ViewportOptions,
+        views: Option<ViewportViews<'_>>,
+        adapter: Option<&wgpu::Adapter>,
+    ) -> Result<PreparedViewport> {
+        let config = packet::config_bytes(device, adapter, layout, options, self.kind)?;
         let started = std::time::Instant::now();
         let bytes = core_call(|output, size| unsafe {
             oidnw_core_record_viewport(
@@ -227,7 +218,11 @@ impl ViewportModel {
             }
             result?
         };
+        let mut original = Some(std::mem::take(&mut network.bind_groups));
         if let Some((_, offsets)) = host_views {
+            if offsets.iter().any(|&offset| offset != 0) {
+                original = None;
+            }
             for (id, offset) in network
                 .inputs
                 .iter()
@@ -238,7 +233,14 @@ impl ViewportModel {
                 network.buffer_offsets[id] = offset;
             }
         }
-        let groups = create_viewport_groups(device, &network, &packet.pairs)?;
+        let groups = viewport_groups(
+            device,
+            &network,
+            &packet.pairs,
+            &network.buffers,
+            &network.buffer_offsets,
+            original,
+        )?;
         Ok(PreparedViewport {
             device: device.clone(),
             network,
@@ -395,34 +397,24 @@ fn validate_views(
     Ok((inputs, offsets))
 }
 
-fn create_viewport_groups(
-    device: &wgpu::Device,
-    network: &Network,
-    pairs: &[[usize; 2]],
-) -> Result<Vec<Vec<wgpu::BindGroup>>> {
-    viewport_groups(
-        device,
-        network,
-        pairs,
-        &network.buffers,
-        &network.buffer_offsets,
-    )
-}
 fn viewport_groups(
     device: &wgpu::Device,
     network: &Network,
     pairs: &[[usize; 2]],
     buffers: &[wgpu::Buffer],
     offsets: &[u64],
+    original: Option<Vec<wgpu::BindGroup>>,
 ) -> Result<Vec<Vec<wgpu::BindGroup>>> {
     gpu_checked(device, || {
-        let groups = create_bind_groups(
-            device,
-            &network.pipelines,
-            &network.bind_group_descriptions,
-            buffers,
-            offsets,
-        );
+        let groups = original.unwrap_or_else(|| {
+            create_bind_groups(
+                device,
+                &network.pipelines,
+                &network.bind_group_descriptions,
+                buffers,
+                offsets,
+            )
+        });
         let mut result = vec![groups];
         if !pairs.is_empty() {
             let mut swapped = buffers.to_vec();
@@ -754,6 +746,7 @@ impl PreparedViewport {
             &self.pairs,
             &buffers,
             &base_offsets,
+            None,
         )?;
         self.groups = groups;
         self.network.buffers = buffers;

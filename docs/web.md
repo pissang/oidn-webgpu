@@ -258,7 +258,7 @@ await sequence.run({
 - Provide the rasterizer's actual jitter in input pixels using the same axes. Supply XY motion without the jitter delta. Select hardware depth explicitly. Forward and reverse Z accept a positive near plane and a larger far plane or `Infinity`. Sky depth can be represented by infinity in linear mode.
 - Use `Float32Array` for host float32 or `Uint16Array` of binary16 bits for host float16. A GPU buffer view uses `{ buffer, offset? }` with `STORAGE` usage and a storage-aligned byte offset. Host and buffer rows include all their padding. A missing output returns a host array and incurs a GPU readback.
 - Sampled input texture views use `{ texture, mipLevel?, layer? }` with `TEXTURE_BINDING` usage and one sample. The library copies each view to a buffer on the GPU. Output takes a buffer view or host array.
-- Each workspace accepts one active run. Await it before reusing its buffers or starting the next frame. Call `reset()` after a camera cut or when motion points to a skipped frame. Resizing requires a new workspace. Dispose the workspace or denoiser when finished.
+- Each workspace accepts one active run. Await it before reusing its buffers or starting the next frame. Call `reset()` after a camera cut or when motion points to a skipped frame. Keep the denoiser when preparing a new workspace for a different size or upscale factor. With the same image formats and channel counts, changing dimensions adds no shader compilation after the first preparation. Dispose the workspace or denoiser when finished.
 - An aborted run rejects with `AbortError` and leaves the last successful history in place. Treat the output of the aborted run as invalid. If the GPU device is lost, create a denoiser on the replacement device.
 
 | Option | Type | Default | Meaning |
@@ -268,7 +268,7 @@ await sequence.run({
 | `targetSubmitMs` | positive number | `12` | Target duration in milliseconds for responsive batches |
 | `maxMemoryBytes` | positive number | Device limits | Limit on planned bytes including weights, workspace and history |
 | `tileSize` | `[width, height]` | Automatic | Maximum output region size in multiples of 32 pixels |
-| `dot` | `'unpack' \| 'packed'` | `'unpack'` | Integer convolution kernel variant to benchmark on your device |
+| `dot` | `'unpack' \| 'packed' \| 'matrix'` | Automatic | Force a convolution kernel for comparison. The default uses subgroup matrices when the device enables a compatible float32-accumulating configuration and otherwise uses `'unpack'`. Explicit `'matrix'` requires that configuration |
 | `layout.pixels` | map from image name to `{ channels, format?, rowStride? }` | float32, three channels for vector inputs, one for scalar inputs, output matches color | `format` is `'float32'` or `'float16'`. `rowStride` is bytes, defaults to the natural row rounded up to four, and must be a multiple of four |
 | `jitter` | `[x, y]` | `[0, 0]` | Rasterizer offset in input pixels, each component in [−0.5, 0.5] |
 | `motionScale` | `[x, y]` | `[1, 1]` | Multiply motion XY componentwise |

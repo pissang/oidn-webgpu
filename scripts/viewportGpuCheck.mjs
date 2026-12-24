@@ -38,9 +38,10 @@ try {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('No WebGPU adapter');
     const device = await adapter.requestDevice({
-      requiredFeatures: ['timestamp-query', 'shader-f16', 'subgroups'].filter(feature => adapter.features.has(feature)),
+      requiredFeatures: ['timestamp-query', 'shader-f16', 'subgroups', 'chromium-experimental-subgroup-matrix'].filter(feature => adapter.features.has(feature)),
       requiredLimits: {
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
         maxBufferSize: adapter.limits.maxBufferSize
       }
     });
@@ -91,16 +92,16 @@ try {
       const second = temporal ? await workspace.run(next) : first;
       if (temporal) {
         check(compare(first.output, second.output).different > 0, 'Temporal history has no effect');
-        const compile = device.createComputePipeline.bind(device);
-        Object.defineProperty(device, 'createComputePipeline', { configurable: true, value: description => {
+        const compile = device.createComputePipelineAsync.bind(device);
+        Object.defineProperty(device, 'createComputePipelineAsync', { configurable: true, value: description => {
           device.createBuffer({ size: 4, usage: 0 }).destroy();
           return compile(description);
         } });
         try {
-          const failed = await weights.createSequence({ inputSize: [33, 7] }).then(() => false, () => true);
+          const failed = await weights.createSequence({ inputSize: [33, 7], pixels: { color: { format: 'float16' } } }).then(() => false, () => true);
           check(failed, 'A validation failure did not reject Viewport preparation');
         } finally {
-          delete device.createComputePipeline;
+          delete device.createComputePipelineAsync;
         }
         workspace.reset();
       }
@@ -190,11 +191,67 @@ try {
       check(r.output.length === 27 * 21 * 2 && r.output.every(x => Number.isFinite(x) && x >= 0), '3× two-channel frame failed');
       weights.dispose();
     }
+    diagnostics.resizePipelines = {};
+    for (const name of ['spatial', 'temporal']) {
+      const temporal = name === 'temporal';
+      const requests = temporal
+        ? [[[65, 37], [65, 37]], [[101, 63], [151, 94]], [[77, 51], [154, 102]], [[43, 39], [129, 117]], [[65, 37], [65, 37]]]
+        : [[[65, 37], [65, 37]], [[157, 115], [157, 115]], [[97, 53], [97, 53]], [[65, 37], [65, 37]]];
+      const methods = ['createComputePipeline', 'createComputePipelineAsync'];
+      const counts = [0, 0];
+      for (const [i, method] of methods.entries()) {
+        const compile = device[method].bind(device);
+        Object.defineProperty(device, method, { configurable: true, value: description => {
+          counts[i]++;
+          return compile(description);
+        } });
+      }
+      const denoiser = await loadViewportDenoiser('/' + name, { device, tileSize: [96, 96], priority: 'throughput' });
+      try {
+        const records = [];
+        for (const [index, [inputSize, outputSize]] of requests.entries()) {
+          const before = [...counts];
+          const layout = { inputSize, outputSize };
+          const workspace = temporal ? await denoiser.createSequence(layout) : await denoiser.prepare(layout);
+          const prepared = counts.map((count, i) => count - before[i]);
+          const source = fixture(inputSize);
+          const color = device.createTexture({
+            size: inputSize, format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+          });
+          const rgba = Float32Array.from({ length: inputSize[0] * inputSize[1] * 4 },
+            (_, i) => i % 4 === 3 ? 1 : source.color[(i >> 2) * 3 + i % 4]);
+          device.queue.writeTexture({ texture: color }, rgba, { bytesPerRow: inputSize[0] * 16 }, inputSize);
+          const resident = Object.fromEntries(Object.entries(source).map(([role, data]) => {
+            const buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+            device.queue.writeBuffer(buffer, 0, data);
+            return [role, { buffer }];
+          }));
+          try {
+            const frame = { images: resident, exposure: .375, jitter: [.25, -.25] };
+            const fromBuffer = await workspace.run(frame);
+            const fromTexture = await workspace.run({ ...frame, reset: true, images: { ...resident, color: { texture: color } } });
+            check(compare(fromBuffer.output, fromTexture.output).different === 0, 'Resized texture output differs from buffer input');
+            const firstFrames = counts.map((count, i) => count - before[i] - prepared[i]);
+            check(!index || [...prepared, ...firstFrames].every(count => count === 0),
+              name + ' created pipelines on resize: ' + JSON.stringify({ layout, prepared, firstFrames }));
+            records.push({ inputSize, outputSize, regions: fromBuffer.regions, prepared, firstFrames });
+          } finally {
+            color.destroy();
+            for (const { buffer } of Object.values(resident)) buffer.destroy();
+            workspace.dispose();
+          }
+        }
+        diagnostics.resizePipelines[name] = records;
+      } finally {
+        denoiser.dispose();
+        for (const method of methods) delete device[method];
+      }
+    }
     if (large) {
       const inputSize = [385, 363], outputSize = [577, 545];
       const layout = { inputSize, outputSize };
       const whole = await open('temporal', { dot: 'packed' }, layout);
-      const tiled = await open('temporal', { dot: 'packed', tileSize: [320, 288] }, layout);
+      const tiled = await open('temporal', { tileSize: [320, 288] }, layout);
       const frames = [
         { images: fixture(inputSize), jitter: [-.25, .25] },
         { images: fixture(inputSize, 3, 3), jitter: [.25, -.125], depth: { mode: 'reverse-z', near: .1, far: Infinity } }
@@ -246,7 +303,7 @@ try {
           }
           runner.dispose();
         } else {
-          const runner = await open(name, { dot: 'packed' }, { inputSize: size });
+          const runner = await open(name, {}, { inputSize: size });
           for (let i = 0; i < 5; ++i) {
             const start = performance.now();
             await runner.workspace.run({ images: gpuImages, exposure: .375 });

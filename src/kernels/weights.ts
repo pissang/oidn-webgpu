@@ -113,12 +113,16 @@ export function createMappedBuffer(
   return buffer;
 }
 
+export function uniformBufferBytes(wordCount: number) {
+  return roundUp(wordCount, 4) * 4;
+}
+
 export function createUniformBuffer(
   device: OIDNGPUDevice,
   label: string,
   values: readonly number[]
 ) {
-  const data = new Uint32Array(roundUp(values.length, 4));
+  const data = new Uint32Array(uniformBufferBytes(values.length) / 4);
   data.set(values);
   return createMappedBuffer(
     device,

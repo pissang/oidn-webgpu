@@ -1,4 +1,4 @@
-import type { PixelLayout, ViewportSize } from './frame.js';
+import type { PixelLayout } from './frame.js';
 
 export interface ShaderBinding {
   name: string;
@@ -14,7 +14,7 @@ export interface ShaderJob {
   groupY: number;
   stage: number;
   work: number;
-  band?: { name: string; first: number; rows: number };
+  uniform: DispatchUniform;
 }
 
 export const workgroupX = 8;
@@ -28,30 +28,70 @@ export function write(name: string, value = name): ShaderBinding {
   return { name, value, write: true };
 }
 
+export interface DispatchUniform {
+  name: string;
+  values: number[];
+}
+
+export function viewportUniform(binding: number, words: Record<string, number>, floats: Record<string, number> = {}) {
+  const entries = (values: Record<string, number>) => Object.entries(values)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const integers = entries(words);
+  const scalars = entries(floats);
+  const fields = [...integers.map(([name]) => name + ': u32'), ...scalars.map(([name]) => name + ': f32')];
+  const floatBits = new Uint32Array(new Float32Array(scalars.map(([, value]) => value)).buffer);
+  const values = [...integers.map(([, value]) => value), ...floatBits];
+  return {
+    uniform: { name: 'params/' + values.join('/'), values },
+    declaration: /* wgsl */ `
+struct ViewportParams { ${fields.join(', ')} }
+@group(0) @binding(${binding}) var<uniform> params: ViewportParams;
+`
+  };
+}
+
+export interface ViewportShaderOptions {
+  words?: Record<string, number>;
+  floats?: Record<string, number>;
+  firstRow?: number;
+  groupPerItem?: boolean;
+  threads?: number;
+  subgroup?: boolean;
+  extensions?: string;
+}
+
 export function shader(
   label: string, bindings: readonly ShaderBinding[], width: number, height: number,
   stage: number, workPerItem: number, source: string, helpers = '',
-  options?: { firstRow?: number; groupPerItem?: boolean }
+  options?: ViewportShaderOptions
 ): ShaderJob {
-  const first = options?.firstRow;
+  const firstRow = options?.firstRow;
   const groupPerItem = options?.groupPerItem;
-  const band = first === undefined ? undefined : { name: `band/${first}/${height}`, first, rows: height };
-  const entries = band ? [...bindings, read('dispatchBand', band.name)] : bindings;
-  const storage = entries.map(({ name, write }, i) =>
+  const words: Record<string, number> = { width, height };
+  if (firstRow !== undefined) words.firstRow = firstRow;
+  const custom = options?.words;
+  if (custom !== undefined) {
+    for (const [name, value] of Object.entries(custom)) words[name] = value;
+  }
+  const { uniform, declaration } = viewportUniform(bindings.length, words, options?.floats);
+  const storage = bindings.map(({ name, write }, i) =>
     `@group(0) @binding(${i}) var<storage, ${write ? 'read_write' : 'read'}> ${name}: array<u32>;`
   ).join('\n');
   const code = /* wgsl */ `
+${options?.extensions ?? ''}
 ${storage}
+${declaration}
 ${helpers}
-@compute @workgroup_size(${workgroupX}, ${workgroupY})
+@compute @workgroup_size(${options?.threads ?? workgroupX}, ${options?.threads === undefined ? workgroupY : 1})
 fn main(@builtin(${groupPerItem ? 'workgroup_id' : 'global_invocation_id'}) id: vec3u,
-        @builtin(local_invocation_index) lane: u32) {
-  if (id.x >= ${width}u || id.y >= ${band ? 'dispatchBand[1]' : height + 'u'}) { return; }
+        @builtin(local_invocation_index) lane: u32${options?.subgroup ? ', @builtin(subgroup_id) subgroup: u32' : ''}) {
+  ${groupPerItem ? '' : 'if (id.x >= params.width || id.y >= params.height) { return; }'}
   let px = id.x;
-  let py = id.y${band ? ' + dispatchBand[0]' : ''};
+  let py = id.y${firstRow === undefined ? '' : ' + params.firstRow'};
   ${source}
 }`;
-  return { label, code, bindings: entries, band, groupX: groupPerItem ? width : Math.ceil(width / workgroupX), groupY: groupPerItem ? height : Math.ceil(height / workgroupY),
+  return { label, code, bindings: [...bindings, read('params', uniform.name)], uniform,
+    groupX: groupPerItem ? width : Math.ceil(width / workgroupX), groupY: groupPerItem ? height : Math.ceil(height / workgroupY),
     stage, work: width * height * workPerItem };
 }
 
@@ -101,8 +141,8 @@ fn packCodes(c: vec4u) -> u32 { return c.x | (c.y << 8u) | (c.z << 16u) | (c.w <
 `;
 
 export function pixelReader(name: string, layout: PixelLayout) {
-  const load = layout.format === 'float32' ? `bitcast<f32>(${name}[u32(p.y) * ${layout.rowWords}u + s])`
-    : `unpack2x16float(${name}[u32(p.y) * ${layout.rowWords}u + s / 2u])[s % 2u]`;
+  const load = layout.format === 'float32' ? `bitcast<f32>(${name}[u32(p.y) * params.${name}Stride + s])`
+    : `unpack2x16float(${name}[u32(p.y) * params.${name}Stride + s / 2u])[s % 2u]`;
   return /* wgsl */ `
 fn ${name}Channel(p: vec2i, c: u32) -> f32 {
   let s = u32(p.x) * ${layout.channels}u + min(c, ${layout.channels - 1}u);
@@ -129,10 +169,6 @@ export function featureReader(channels: number) {
   return `fn logit(pixel: u32, c: u32) -> f32 {
     return e3m4Decode(codeAt(features[pixel * ${Math.ceil(channels / 4)}u + c / 4u], c % 4u));
   }`;
-}
-
-export function sizeWGSL(size: ViewportSize) {
-  return `vec2i(${size[0]}, ${size[1]})`;
 }
 
 export function softmax(name: string, count: number) {
