@@ -29,7 +29,7 @@ function halfBitsToNumber(bits: number) {
 const halfConversionView = new DataView(new ArrayBuffer(4));
 
 /** IEEE binary16 bits of a number, rounding to nearest even like Float16Array. */
-function numberToHalfBits(value: number) {
+export function numberToHalfBits(value: number) {
   halfConversionView.setFloat32(0, value);
   const bits = halfConversionView.getUint32(0);
   const sign = (bits >>> 16) & 0x8000;

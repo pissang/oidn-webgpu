@@ -4,6 +4,7 @@ export interface ShaderBinding {
   name: string;
   value: string;
   write?: boolean;
+  type?: string;
 }
 
 export interface ShaderJob {
@@ -74,8 +75,8 @@ export function shader(
     for (const [name, value] of Object.entries(custom)) words[name] = value;
   }
   const { uniform, declaration } = viewportUniform(bindings.length, words, options?.floats);
-  const storage = bindings.map(({ name, write }, i) =>
-    `@group(0) @binding(${i}) var<storage, ${write ? 'read_write' : 'read'}> ${name}: array<u32>;`
+  const storage = bindings.map(({ name, write, type }, i) =>
+    `@group(0) @binding(${i}) var<storage, ${write ? 'read_write' : 'read'}> ${name}: ${type ?? 'array<u32>'};`
   ).join('\n');
   const code = /* wgsl */ `
 ${options?.extensions ?? ''}

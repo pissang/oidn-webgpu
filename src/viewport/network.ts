@@ -1,10 +1,14 @@
+import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
+import { packMatrixPanel } from './matrixWeights.js';
 import type { ViewportConv, ViewportModel } from './model.js';
 import { e3m4WGSL, read, shader, write, workgroupY, type ShaderJob, type ViewportShaderOptions } from './shader.js';
 
 export type ViewportDot = 'unpack' | 'packed' | 'matrix';
 export type ViewportScalarDot = Exclude<ViewportDot, 'matrix'>;
 
-export function packViewportConv(model: ViewportModel, conv: ViewportConv) {
+export function packViewportConv(
+  model: ViewportModel, conv: ViewportConv, matrix?: NativeSubgroupMatrixConfig
+): { data: Uint8Array; panel?: ReturnType<typeof packMatrixPanel> } {
   const raw = model.tensors.get(conv.name + '.weight')!.data;
   const bias = model.tensors.get(conv.name + '.bias')!.data;
   if (conv.dtype === 'Float16') {
@@ -14,35 +18,45 @@ export function packViewportConv(model: ViewportModel, conv: ViewportConv) {
       result.set(raw.subarray(o * conv.input * 2, (o + 1) * conv.input * 2), o * halfRowBytes);
     }
     result.set(bias, conv.output * halfRowBytes);
-    return { data: result, matrixExact: false };
+    return { data: result };
   }
 
-  // Each input word's weights for consecutive outputs are adjacent.
-  const weights = new Uint8Array(raw.length + conv.output * 12);
   const taps = conv.kernel * conv.kernel;
+  const constants = new Uint8Array(conv.output * 12);
+  const sums = new DataView(constants.buffer);
   let maxAbsoluteSum = 0;
-  const constants = new DataView(weights.buffer);
   for (let o = 0; o < conv.output; ++o) {
     let sum = 0;
     let absoluteSum = 0;
-    for (let tap = 0; tap < taps; ++tap) {
-      for (let i = 0; i < conv.input; ++i) {
-        const byte = raw[(o * conv.input + i) * taps + tap];
-        const offset = ((tap * (conv.input / 4) + (i >> 2)) * conv.output + o) * 4 + (i & 3);
-        weights[offset] = byte;
-        const signed = (byte << 24) >> 24;
-        sum += signed;
-        absoluteSum += Math.abs(signed);
-      }
+    const end = (o + 1) * conv.input * taps;
+    for (let j = o * conv.input * taps; j < end; j++) {
+      const signed = (raw[j] << 24) >> 24;
+      sum += signed;
+      absoluteSum += Math.abs(signed);
     }
-    constants.setInt32(raw.length + conv.output * 8 + o * 4, sum * 128, true);
+    sums.setInt32(conv.output * 8 + o * 4, sum * 128, true);
     maxAbsoluteSum = Math.max(maxAbsoluteSum, absoluteSum);
   }
-  weights.set(model.tensors.get(conv.name + '.scale')!.data, raw.length);
-  weights.set(bias, raw.length + conv.output * 4);
+  constants.set(model.tensors.get(conv.name + '.scale')!.data);
+  constants.set(bias, conv.output * 4);
   // Centered activations have magnitude at most 128. This bound covers
   // every partial sum, independent of how a matrix unit groups its terms.
-  return { data: weights, matrixExact: maxAbsoluteSum * 128 <= 2 ** 24 };
+  if (matrix && maxAbsoluteSum * 128 <= 2 ** 24) {
+    return { data: constants, panel: packMatrixPanel(raw, conv, matrix) };
+  }
+
+  // Each input word's weights for consecutive outputs are adjacent.
+  const weights = new Uint8Array(raw.length + constants.length);
+  for (let o = 0; o < conv.output; ++o) {
+    for (let tap = 0; tap < taps; ++tap) {
+      for (let i = 0; i < conv.input; ++i) {
+        const offset = ((tap * (conv.input / 4) + (i >> 2)) * conv.output + o) * 4 + (i & 3);
+        weights[offset] = raw[(o * conv.input + i) * taps + tap];
+      }
+    }
+  }
+  weights.set(constants, raw.length);
+  return { data: weights };
 }
 
 export function floatEmbedWGSL(conv: ViewportConv, weights: string, fn: string) {
@@ -76,14 +90,14 @@ export function convBindings(conv: ViewportConv, input: string, options: ConvOpt
   return bindings;
 }
 
-export function quantizeWGSL(conv: ViewportConv, options: ConvOptions, centered: boolean) {
-  const weightsWords = conv.input * conv.output * conv.kernel * conv.kernel / 4;
+export function quantizeWGSL(conv: ViewportConv, options: ConvOptions, dot: ViewportDot) {
+  const weightsWords = dot === 'matrix' ? 0 : conv.input * conv.output * conv.kernel * conv.kernel / 4;
   const residual = options.residual
     ? `value = fma(f32(codeAt(res[(sy * tensorWidth + sx) * ${conv.output / 4}u + o / 4u], o % 4u)), params.residualScale, value);`
     : '';
   return /* wgsl */ `
 fn quantize(accum: i32, o: u32, sx: u32, sy: u32, tensorWidth: u32) -> u32 {
-  let total = accum ${centered ? `+ bitcast<i32>(weights[${weightsWords + conv.output * 2}u + o])` : ''};
+  let total = accum ${dot !== 'unpack' ? `+ bitcast<i32>(weights[${weightsWords + conv.output * 2}u + o])` : ''};
   var value = fma(f32(total), bitcast<f32>(weights[${weightsWords}u + o]), bitcast<f32>(weights[${weightsWords + conv.output}u + o]));
   ${residual}
   return ${options.headChannels !== undefined ? 'e3m4Encode(value)' : 'u32(round(clamp(value, 0.0, 255.0)))'};
@@ -150,7 +164,7 @@ export function quantConvJobs(conv: ViewportConv, input: string, shape: ConvShap
   const jobs: ShaderJob[] = [];
   for (let start = 0; start < outHeight; start += rows) {
     jobs.push(shader(conv.name, bindings, outWidth * outWords, Math.min(rows, outHeight - start),
-      kernel === 1 ? 3 : 2, work, body, e3m4WGSL + dotProduct(options.dot) + quantizeWGSL(conv, options, options.dot === 'packed'),
+      kernel === 1 ? 3 : 2, work, body, e3m4WGSL + dotProduct(options.dot) + quantizeWGSL(conv, options, options.dot),
       convolutionUniform(shape, options, start)));
   }
   return jobs;

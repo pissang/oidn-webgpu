@@ -556,8 +556,10 @@ fn compile_pipelines(
                         module: &module,
                         entry_point: Some(entry_point),
                         compilation_options: wgpu::PipelineCompilationOptions {
-                            // Every kernel writes workgroup memory before reading it.
-                            zero_initialize_workgroup_memory: !unchecked,
+                            // Viewport embedding and matrix kernels overwrite every
+                            // shared element they read before the first read barrier.
+                            // Avoid a serial clear on Metal while retaining bounds checks.
+                            zero_initialize_workgroup_memory: !unchecked && program.viewport.is_none(),
                             ..Default::default()
                         },
                         cache: None,

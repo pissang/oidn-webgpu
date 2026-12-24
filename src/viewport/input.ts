@@ -336,13 +336,18 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
   const height = region.height / 2;
   const dispatch = regionUniform(layout, region);
   dispatch.groupPerItem = true;
-  return shader('embed', bindings, width, height, 1, 4 * (first.input * first.output + second.input * second.output), /* wgsl */ `
-  if (lane < ${pairs * 4}u) {
-    let phase = lane / ${pairs}u;
-    let k = lane % ${pairs}u;
-    let x = px * 2u + phase % 2u;
-    let y = py * 2u + phase / 2u;
-    let pixel = y * (params.width * 2u) + x;
+  // Reuse each weight across four 2x2 patches. The two halves of
+  // the workgroup handle alternating patches in the 32-output layer.
+  const groups = 4;
+  const unroll = (size: number, body: (i: number) => string) =>
+    Array.from({ length: size }, (_, i) => body(i)).join('\n  ');
+  return shader('embed', bindings, width / groups, height, 1, 4 * groups * (first.input * first.output + second.input * second.output), /* wgsl */ `
+  for (var item = lane; item < ${pairs * 4 * groups}u; item += 64u) {
+    let phase = item / ${pairs}u;
+    let k = item % ${pairs}u;
+    let x = (px * ${groups}u + phase / 4u) * 2u + phase % 2u;
+    let y = py * 2u + (phase / 2u) % 2u;
+    let pixel = y * (params.width * ${2 * groups}u) + x;
     var value = vec2f(0.0);
     ${temporal ? /* wgsl */ `
     if (k < 10u) { value = unpack2x16float(features[pixel * 10u + k]); }
@@ -358,33 +363,37 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
       }
     }
     ` : 'value = unpack2x16float(features[pixel * '+pairs+'u + k]);'}
-    featurePairs[lane] = value;
+    featurePairs[item] = value;
   }
   workgroupBarrier();
-  var firstSum = vec4f(firstBias(lane));
+  ${unroll(groups, i => `var firstSum${i} = vec4f(firstBias(lane));`)}
   for (var k = 0u; k < ${pairs}u; k++) {
     let w = firstWeight(lane, k);
-    firstSum += vec4f(${Array.from({ length: 4 }, (_, phase) =>
-      `dot(featurePairs[${phase * pairs}u + k], w)`).join(', ')});
+    ${unroll(groups, i => `firstSum${i} += vec4f(${Array.from({ length: 4 }, (_, phase) =>
+      `dot(featurePairs[${(i * 4 + phase) * pairs}u + k], w)`).join(', ')});`)}
   }
-  for (var phase = 0u; phase < 4u; phase++) {
-    inner[phase * 64u + lane] = halfRound(max(firstSum[phase], 0.0));
-  }
+  ${unroll(groups, i => `inner[${i * 64}u + lane] = quantizeToF16(max(firstSum${i}, vec4f(0.0)));`)}
   workgroupBarrier();
-  if (lane < 32u) {
-    var secondSum = vec4f(secondBias(lane));
-    for (var k = 0u; k < 32u; k++) {
-      let w = secondWeight(lane, k);
-      let i = k * 2u;
-      secondSum += vec4f(${Array.from({ length: 4 }, (_, phase) =>
-        `dot(vec2f(inner[i + ${phase * 64}u], inner[i + ${phase * 64 + 1}u]), w)`).join(', ')});
-    }
-    let codes = vec4u(round(clamp(secondSum, vec4f(0.0), vec4f(255.0))));
-    dst[(py * params.width + px) * 32u + lane] = pack4xU8(codes);
+  let o = lane % 32u;
+  let row = lane / 32u;
+  ${unroll(groups / 2, i => `var secondSum${i} = vec4f(secondBias(o));`)}
+  for (var k = 0u; k < 32u; k++) {
+    let w = secondWeight(o, k);
+    let index = row * 64u + k * 2u;
+    ${unroll(groups / 2, i => `{
+      let a = inner[index + ${i * 128}u];
+      let b = inner[index + ${i * 128 + 1}u];
+      secondSum${i} += vec4f(${Array.from({ length: 4 }, (_, phase) =>
+        `dot(vec2f(a[${phase}], b[${phase}]), w)`).join(', ')});
+    }`)}
   }
+  ${unroll(groups / 2, i => `{
+    let codes = vec4u(round(clamp(secondSum${i}, vec4f(0.0), vec4f(255.0))));
+    dst[((py * params.width + px) * ${groups}u + row + ${i * 2}u) * 32u + o] = pack4xU8(codes);
+  }`)}
 `, shaderMath + (temporal ? regionWGSL : '') +
     floatEmbedWGSL(first, 'wa', 'first') + floatEmbedWGSL(second, 'wb', 'second') + /* wgsl */ `
-var<workgroup> featurePairs: array<vec2f, ${pairs * 4}>;
-var<workgroup> inner: array<f32, 256>;
+var<workgroup> featurePairs: array<vec2f, ${pairs * 4 * groups}>;
+var<workgroup> inner: array<vec4f, ${groups * 64}>;
 `, dispatch);
 }

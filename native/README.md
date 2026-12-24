@@ -586,7 +586,7 @@ queue.submit([encoder.finish()]);
 viewport.confirm(&token)?;
 ```
 
-- Use `prepare_with_adapter` with the adapter that created your device to enable automatic cooperative matrix selection. Enable `EXPERIMENTAL_COOPERATIVE_MATRIX` and `SUBGROUP` when requesting the device.
+- Use `prepare_with_adapter` with the adapter that created your device to enable automatic cooperative matrix selection. Enable `EXPERIMENTAL_COOPERATIVE_MATRIX` and `SUBGROUP` when requesting the device. Setting `ViewportOptions::packed_dot` to `true` uses less weight memory than cooperative matrices and can take longer per frame.
 - Use `ViewportLayout::inputs` in the model's documented AOV order. GPU views require storage-buffer usage and device-aligned offsets. Set `exposure` to a scalar buffer view for GPU exposure, or pass it per frame through `ViewportParams::exposure`.
 - Submit on the device's queue, then confirm the token. If you discard the encoder, abandon its token. Resolve the pending token before encoding, resetting or rebinding the workspace. `submit` encodes, submits and confirms in one call.
 - Call `reset` after a cut, a skipped frame that breaks the motion chain, or a GPU execution error. Rebind to replace images with the same size and formats. To change size or format, prepare a new workspace. Keep the model to reuse compatible GPU pipelines. The model holds the cache for each device used until it is dropped.

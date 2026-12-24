@@ -29,10 +29,12 @@
   "src/viewport/frame.ts",
   "src/viewport/input.ts",
   "src/viewport/matrix.ts",
+  "src/viewport/matrixWeights.ts",
   "src/viewport/model.ts",
   "src/viewport/network.ts",
   "src/viewport/plan.ts",
   "src/viewport/reconstruct.ts",
   "src/viewport/regions.ts",
-  "src/viewport/shader.ts"
+  "src/viewport/shader.ts",
+  "src/viewport/winograd.ts"
 ]

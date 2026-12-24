@@ -11,6 +11,7 @@ import {
 } from './model.js';
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot, type ViewportScalarDot } from './network.js';
+import { winogradJobs } from './winograd.js';
 import { matrixConvJobs, viewportMatrixFits } from './matrix.js';
 import { downsampleJob, filterJob, firstPyramidJob, outputJob } from './reconstruct.js';
 import { regionCandidates, regionsFor, windowHalo } from './regions.js';
@@ -21,7 +22,6 @@ interface Persistent {
   bytes: number;
   history?: string;
   data?: Uint8Array;
-  matrixExact?: boolean;
 }
 
 export interface ViewportLimits {
@@ -63,11 +63,24 @@ export interface ViewportPlan {
   dot: ViewportDot;
 }
 
-export function viewportWeights(model: ViewportModel): Persistent[] {
+export function viewportWeights(model: ViewportModel, limits: ViewportLimits, options: ViewportPlanOptions) {
+  const matrix = options.matrix && viewportMatrixFits(options.matrix, limits) ? options.matrix : undefined;
+  const dot = options.dot ?? (matrix ? 'matrix' : 'unpack');
+  if (dot !== 'matrix' && dot !== 'packed' && dot !== 'unpack') throw new Error('Unknown Viewport integer dot product mode');
+  if (dot === 'matrix' && !matrix) throw new Error('Exact Viewport matrix convolution requires subgroup matrices with float32 accumulation and sufficient workgroup limits');
+  const kernels: ConvKernels = {
+    dot: dot === 'matrix' ? 'packed' : dot,
+    matrix: dot === 'matrix' ? matrix : undefined,
+    panels: new Map<string, 'direct' | 'winograd'>()
+  };
   const weights: Persistent[] = [];
   const add = (conv: ViewportConv) => {
-    const { data, matrixExact } = packViewportConv(model, conv);
-    weights.push({ name: conv.name, bytes: data.length, data, matrixExact });
+    const { data, panel } = packViewportConv(model, conv, kernels.matrix);
+    weights.push({ name: conv.name, bytes: data.byteLength, data });
+    if (panel) {
+      kernels.panels.set(conv.name, panel.winograd ? 'winograd' : 'direct');
+      weights.push({ name: conv.name + '/matrix', bytes: panel.data.byteLength, data: panel.data });
+    }
   };
   for (const conv of model.spec.embed) add(conv);
   for (const block of model.spec.blocks) {
@@ -76,7 +89,7 @@ export function viewportWeights(model: ViewportModel): Persistent[] {
     if (block.project) add(block.project);
     if (block.head) add(block.head.conv);
   }
-  return weights;
+  return { weights, kernels, dot };
 }
 
 function viewportPersistent(layout: FrameLayout) {
@@ -100,7 +113,7 @@ function viewportPersistent(layout: FrameLayout) {
 interface ConvKernels {
   dot: ViewportScalarDot;
   matrix?: NativeSubgroupMatrixConfig;
-  exact: ReadonlySet<string>;
+  panels: Map<string, 'direct' | 'winograd'>;
 }
 
 function regionalJobs(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, kernels: ConvKernels) {
@@ -135,10 +148,10 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     };
     const shape = { width: w, height: h };
     const matrix = kernels.matrix;
-    const scheduled = matrix && kernels.exact.has(layer.name)
-      ? matrixConvJobs(layer, src, shape, options, matrix)
-      : quantConvJobs(layer, src, shape, options);
-    jobs.push(...scheduled);
+    const panel = kernels.panels.get(layer.name);
+    if (matrix && panel === 'winograd') jobs.push(...winogradJobs(layer, src, shape, options, matrix, start));
+    else if (matrix && panel === 'direct') jobs.push(...matrixConvJobs(layer, src, shape, options, matrix));
+    else jobs.push(...quantConvJobs(layer, src, shape, options));
     return output;
   };
   for (const block of model.spec.blocks) {
@@ -225,19 +238,11 @@ function graph(
 
 export function planViewportFrame(
   model: ViewportModel, layout: FrameLayout, limits: ViewportLimits, options: ViewportPlanOptions = {},
-  weights = viewportWeights(model)
+  prepared = viewportWeights(model, limits, options)
 ): ViewportPlan {
   const budget = options.maxMemoryBytes ?? Infinity;
   if (!(budget > 0)) throw new Error('Viewport memory budget must be positive');
-  const matrix = options.matrix && viewportMatrixFits(options.matrix, limits) ? options.matrix : undefined;
-  const dot = options.dot ?? (matrix ? 'matrix' : 'unpack');
-  if (dot !== 'matrix' && dot !== 'packed' && dot !== 'unpack') throw new Error('Unknown Viewport integer dot product mode');
-  if (dot === 'matrix' && !matrix) throw new Error('Exact Viewport matrix convolution requires subgroup matrices with float32 accumulation and sufficient workgroup limits');
-  const kernels: ConvKernels = {
-    dot: dot === 'matrix' ? 'packed' : dot,
-    matrix: dot === 'matrix' ? matrix : undefined,
-    exact: new Set(weights.filter(weight => weight.matrixExact).map(weight => weight.name))
-  };
+  const { weights, kernels, dot } = prepared;
   const persistent = [...viewportPersistent(layout), ...weights];
   const bound = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize, 0xffffffff);
   const permanent = persistent.reduce((total, item) => total + item.bytes, 0);

@@ -125,7 +125,8 @@ class BrowserViewport {
     this.priority = normalizePriority(options, 'responsive');
     this.target = options.targetSubmitMs ?? 12;
     if (!(Number.isFinite(this.target) && this.target > 0)) throw new Error('Viewport targetSubmitMs must be positive and finite');
-    this.packed = viewportWeights(model);
+    const matrix = selectSubgroupMatrixConfig(device as unknown as OIDNGPUDevice);
+    this.packed = viewportWeights(model, device.limits, { ...options, matrix });
     observeViewportDevice(device, new WeakRef(this));
   }
 
@@ -140,8 +141,7 @@ class BrowserViewport {
 
   private async prepareWorkspace(layout: FrameLayout) {
     if (this.disposed || !this.model) throw new Error('Viewport denoiser is disposed');
-    const matrix = selectSubgroupMatrixConfig(this.device as unknown as OIDNGPUDevice);
-    const plan = planViewportFrame(this.model, layout, this.device.limits, { ...this.options, matrix }, this.packed);
+    const plan = planViewportFrame(this.model, layout, this.device.limits, this.options, this.packed);
     let workspace: ViewportWorkspace | undefined;
     const weights = new Map(this.weights);
     const pipelines = new Map(this.pipelines);
@@ -201,7 +201,7 @@ class BrowserViewport {
     this.pipelines.clear();
     this.textures.clear();
     this.model = undefined;
-    this.packed.length = 0;
+    this.packed.weights.length = 0;
   }
 
   dispose() {

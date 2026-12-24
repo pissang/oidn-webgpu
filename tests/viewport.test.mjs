@@ -5,6 +5,7 @@ import {
   initialViewportHistory, normalizeFrameLayout, viewportFrameConstants, viewportRoles
 } from '../lib/viewport/frame.js';
 import { validateViewportModel, VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL } from '../lib/viewport/model.js';
+import { packMatrixPanel } from '../lib/viewport/matrixWeights.js';
 import { planViewportFrame } from '../lib/viewport/plan.js';
 import { recordViewportPacket } from '../lib/native/program.js';
 
@@ -179,4 +180,62 @@ test('Viewport recorder returns an error packet for mismatched config and unsupp
   assert.equal(view.getUint32(0, true), 0x4f525245);
   const message = new TextDecoder().decode(packet.subarray(8, 8 + view.getUint32(4, true)));
   assert.match(message, /Unsupported Viewport config version/);
+});
+
+test('Viewport transformed weight panels reproduce a direct 3x3 convolution for all four pixels', () => {
+  const conv = VIEWPORT_TEMPORAL.blocks[0].spatial;
+  const raw = new Uint8Array(conv.input * conv.output * 9);
+  const sample = (i, p) => (i * 37 + p * 113) % 256 - 128;
+  const weight = (o, i, t) => (o * 71 + i * 11 + t * 17) % 43 - 21;
+  for (let o = 0; o < conv.output; o++) {
+    for (let i = 0; i < conv.input; i++) {
+      for (let t = 0; t < 9; t++) raw[(o * conv.input + i) * 9 + t] = weight(o, i, t);
+    }
+  }
+  const config = { componentType: 'f32', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'tint' };
+  const packed = packMatrixPanel(raw, conv, config);
+  assert.equal(packed.winograd, true);
+  const panel = new Float32Array(packed.data.buffer);
+  const project = ([a, b, c, d]) => [a - c, b + c, c - b, b - d];
+  const recover = ([a, b, c, d]) => [a + b + c, b - c - d];
+  const transpose = rows => rows[0].map((_, x) => rows.map(row => row[x]));
+  const both = (rows, transform) => transpose(transpose(rows.map(transform)).map(transform));
+  const indices = [0, 1, 2, 3];
+  for (const o of [0, 15, 16, conv.output - 1]) {
+    const sums = indices.map(() => [0, 0, 0, 0]);
+    for (let i = 0; i < conv.input; i++) {
+      const patch = indices.map(y => indices.map(x => sample(i, y * 4 + x)));
+      const transformed = both(patch, project);
+      for (const y of indices) for (const x of indices) {
+        const plane = Math.floor(o / 16) * 16 + y * 4 + x;
+        sums[y][x] += transformed[y][x] * panel[(plane * conv.input + i) * 16 + o % 16];
+      }
+    }
+    const result = both(sums, recover);
+    for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+      let direct = 0;
+      for (let i = 0; i < conv.input; i++) for (let t = 0; t < 9; t++) {
+        direct += sample(i, (y + Math.floor(t / 3)) * 4 + x + t % 3) * weight(o, i, t);
+      }
+      assert.equal(result[y][x] / 4, direct);
+    }
+  }
+});
+
+test('Viewport chooses an exact kernel per layer and budgets the selected weights', () => {
+  const tensors = tensorsFor(VIEWPORT_TEMPORAL);
+  const model = validateViewportModel(tensors);
+  const layout = normalizeFrameLayout('temporal', [95, 65], [153, 109], new Map());
+  const matrix = { componentType: 'f16', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'naga' };
+  const weight = tensors.get('enc0.spat_conv.weight').data;
+  for (const [value, kind] of [[1, 'winograd'], [100, 'direct'], [127, 'packed']]) {
+    weight.fill(value);
+    const plan = planViewportFrame(model, layout, limits, { matrix });
+    const panel = plan.persistent.find(item => item.name === 'enc0.spat_conv/matrix');
+    assert.equal(panel !== undefined, kind !== 'packed');
+    assert.equal(plan.jobs.some(job => job.label === 'enc0.spat_conv/patch'), kind === 'winograd');
+    const bytes = plan.persistent.reduce((sum, item) => sum + (item.data?.byteLength ?? 0), 0);
+    assert.equal(plan.memory.weights, bytes);
+    assert.equal(plan.memory.total, bytes + plan.memory.history + plan.memory.scratch);
+  }
 });

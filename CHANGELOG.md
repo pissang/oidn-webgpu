@@ -5,7 +5,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 ## [Unreleased]
 
 - Add [OIDN 3 Viewport](docs/web.md#oidn-3-viewport) through `loadViewportDenoiser`. Spatial denoises individual frames. Temporal uses per-view history and supports 1× to 3× output. Viewport accepts float32 and binary16 images, including GPU buffer inputs.
-- Reduce Viewport frame time on devices with compatible subgroup matrices. Resizing or changing the upscale factor reuses existing pipelines when image formats and channel counts stay the same. Repeated texture inputs take less CPU time to submit.
+- Reduce Spatial and Temporal frame time on devices with compatible subgroup matrices. Matrix execution uses more memory for weights than packed integer execution. Resizing or changing the upscale factor reuses existing pipelines when image formats and channel counts stay the same. Repeated texture inputs take less CPU time to submit.
 
 ## [0.7.1] - 2026-12-10
 
