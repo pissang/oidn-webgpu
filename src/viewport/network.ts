@@ -8,14 +8,14 @@ export type ViewportScalarDot = Exclude<ViewportDot, 'matrix'>;
 // Per-channel scale, bias and integer zero-point correction.
 const constantWords = 3;
 
-export function matrixConstants(conv: ViewportConv, options: ConvOptions) {
+export function panelConstants(conv: ViewportConv, options: ConvOptions) {
   const words = conv.output * constantWords;
   const type = options.headChannels === undefined ? `array<vec4u, ${words / 4}>` : `array<u32, ${words}>`;
   return { ...read('weights', conv.name), type };
 }
 
 export function packViewportConv(
-  model: ViewportModel, conv: ViewportConv, matrix?: ViewportMatrix
+  model: ViewportModel, conv: ViewportConv, layout?: ViewportMatrix | 'tiled', head = false
 ): { data: Uint8Array; panel?: ReturnType<typeof packMatrixPanel> } {
   const raw = model.tensors.get(conv.name + '.weight')!.data;
   const bias = model.tensors.get(conv.name + '.bias')!.data;
@@ -49,8 +49,8 @@ export function packViewportConv(
   constants.set(bias, conv.output * 4);
   // Centered activations have magnitude at most 128. This bound covers
   // every partial sum, independent of how a matrix unit groups its terms.
-  if (matrix && maxAbsoluteSum * 128 <= 2 ** 24) {
-    return { data: constants, panel: packMatrixPanel(raw, conv, matrix) };
+  if (layout && maxAbsoluteSum * 128 <= 2 ** 24) {
+    return { data: constants, panel: packMatrixPanel(raw, conv, layout, head) };
   }
 
   // Each input word's weights for consecutive outputs are adjacent.
@@ -93,15 +93,15 @@ fn product(a: u32, w: u32) -> i32 {
 }
 
 export function convBindings(conv: ViewportConv, input: string, options: ConvOptions, dot: ViewportDot) {
-  const weights = dot === 'matrix' ? matrixConstants(conv, options) : read('weights', conv.name);
+  const weights = dot === 'matrix' ? panelConstants(conv, options) : read('weights', conv.name);
   const bindings = [read('src', input), weights, write('dst', conv.name + '/out')];
   if (options.residual) bindings.push(read('res', options.residual.value));
   return bindings;
 }
 
-// Intermediate matrix outputs are four adjacent channels of one pixel.
+// Intermediate panel outputs are four adjacent channels of one pixel.
 // The correction, scale, bias and optional residual all share that grouping.
-function matrixQuantize4(conv: ViewportConv, options: ConvOptions, unsignedInput: boolean) {
+function panelQuantize4(conv: ViewportConv, options: ConvOptions, unsignedInput: boolean) {
   const words = conv.output / 4;
   const correction = unsignedInput ? '' : ` + bitcast<vec4i>(weights[${words * 2}u + word])`;
   const residual = options.residual
@@ -119,10 +119,10 @@ fn quantize4(accum: vec4i, word: u32, index: u32) -> u32 {
 }
 
 export function quantizeWGSL(
-  conv: ViewportConv, options: ConvOptions, dot: ViewportDot, unsignedInput = dot === 'unpack'
+  conv: ViewportConv, options: ConvOptions, dot: ViewportScalarDot | 'panel', unsignedInput = dot === 'unpack'
 ) {
-  if (dot === 'matrix' && options.headChannels === undefined) return matrixQuantize4(conv, options, unsignedInput);
-  const weightsWords = dot === 'matrix' ? 0 : conv.input * conv.output * conv.kernel * conv.kernel / 4;
+  if (dot === 'panel' && options.headChannels === undefined) return panelQuantize4(conv, options, unsignedInput);
+  const weightsWords = dot === 'panel' ? 0 : conv.input * conv.output * conv.kernel * conv.kernel / 4;
   const residual = options.residual
     ? `value = fma(f32(codeAt(res[(sy * tensorWidth + sx) * ${conv.output / 4}u + o / 4u], o % 4u)), params.residualScale, value);`
     : '';

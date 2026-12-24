@@ -268,7 +268,7 @@ await sequence.run({
 | `targetSubmitMs` | positive number | `12` | Target duration in milliseconds for responsive batches |
 | `maxMemoryBytes` | positive number | Device limits | Limit on planned bytes including weights, workspace and history |
 | `tileSize` | `[width, height]` | Automatic | Maximum output region size in multiples of 32 pixels |
-| `dot` | `'unpack' \| 'packed' \| 'matrix'` | Automatic | The default uses subgroup matrices with float32 accumulation when supported and `'unpack'` otherwise. Explicit `'matrix'` requires that support. Compared with `'matrix'`, `'packed'` uses less weight memory and can take longer per frame |
+| `dot` | `'unpack' \| 'packed' \| 'matrix'` | Automatic | The default prefers subgroup matrices with float32 accumulation, then `shader-f16`, then `'unpack'`. Explicit `'matrix'` requires those matrices. Choose `'unpack'` or `'packed'` to reduce weight memory at a possible cost in frame time |
 | `layout.pixels` | map from image name to `{ channels, format?, rowStride? }` | float32, three channels for vector inputs, one for scalar inputs, output matches color | `format` is `'float32'` or `'float16'`. `rowStride` is bytes, defaults to the natural row rounded up to four, and must be a multiple of four |
 | `jitter` | `[x, y]` | `[0, 0]` | Rasterizer offset in input pixels, each component in [−0.5, 0.5] |
 | `motionScale` | `[x, y]` | `[1, 1]` | Multiply motion XY componentwise |

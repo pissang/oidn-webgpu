@@ -17,7 +17,7 @@ const pointDepth = 16;
 
 // Bound each dispatch for paced execution while keeping enough groups
 // in flight to amortize dispatch overhead on pointwise layers.
-const dispatchWork = 4096e6;
+export const dispatchWork = 4096e6;
 
 export function selectViewportMatrix(config: NativeSubgroupMatrixConfig, limits: {
   maxComputeWorkgroupStorageSize: number;
@@ -202,7 +202,7 @@ export function matrixConvJobs(
   const helpers = /* wgsl */ `
 var<workgroup> aTile: array<${component}, ${aWords * 4}>;
 var<workgroup> cTile: array<f32, ${m * n}>;
-` + e3m4WGSL + quantizeWGSL(conv, options, 'matrix', point);
+` + e3m4WGSL + quantizeWGSL(conv, options, 'panel', point);
   const bindings = convBindings(conv, input, options, 'matrix');
   if (point) bindings[0].type = 'array<vec4u>';
   bindings.push({ name: 'expanded', value: conv.name + '/matrix', type: `array<${component}, ${panelSize}>` });

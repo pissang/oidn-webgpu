@@ -36,5 +36,6 @@
   "src/viewport/reconstruct.ts",
   "src/viewport/regions.ts",
   "src/viewport/shader.ts",
+  "src/viewport/tiled.ts",
   "src/viewport/winograd.ts"
 ]

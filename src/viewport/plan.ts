@@ -11,6 +11,7 @@ import {
 } from './model.js';
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot, type ViewportScalarDot } from './network.js';
+import { pointwiseJobs, supportsViewportTiles } from './tiled.js';
 import { winogradJobs } from './winograd.js';
 import { matrixConvJobs, selectViewportMatrix } from './matrix.js';
 import { downsampleJob, filterJob, firstPyramidJob, outputJob } from './reconstruct.js';
@@ -42,6 +43,8 @@ export interface ViewportPlanOptions {
   dot?: ViewportDot;
   matrix?: NativeSubgroupMatrixConfig;
   shaderF16?: boolean;
+  /** Browser opt-in to exact tiled convolutions without matrix extensions. */
+  tiled?: boolean;
 }
 
 export interface ViewportMemory {
@@ -61,8 +64,10 @@ export interface ViewportPlan {
   slots: { capacity: number; values: string[] }[];
   memory: ViewportMemory;
   regions: number;
-  dot: ViewportDot;
+  dot: ViewportDot | 'tiled';
 }
+
+type PanelKind = 'direct' | 'winograd' | 'winograd-i32';
 
 export function viewportWeights(model: ViewportModel, limits: ViewportLimits, options: ViewportPlanOptions) {
   const matrix = options.matrix && selectViewportMatrix(options.matrix, limits);
@@ -72,15 +77,16 @@ export function viewportWeights(model: ViewportModel, limits: ViewportLimits, op
   const kernels: ConvKernels = {
     dot: dot === 'matrix' ? 'packed' : dot,
     matrix: dot === 'matrix' ? matrix : undefined,
+    tiled: options.dot === undefined && !matrix && !!options.tiled && !!options.shaderF16 && supportsViewportTiles(limits),
     shaderF16: options.shaderF16 ?? false,
-    panels: new Map<string, 'direct' | 'winograd'>()
+    panels: new Map<string, PanelKind>()
   };
   const weights: Persistent[] = [];
-  const add = (conv: ViewportConv) => {
-    const { data, panel } = packViewportConv(model, conv, kernels.matrix);
+  const add = (conv: ViewportConv, head = false) => {
+    const { data, panel } = packViewportConv(model, conv, kernels.tiled ? 'tiled' : kernels.matrix, head);
     weights.push({ name: conv.name, bytes: data.byteLength, data });
     if (panel) {
-      kernels.panels.set(conv.name, panel.winograd ? 'winograd' : 'direct');
+      kernels.panels.set(conv.name, panel.integer ? 'winograd-i32' : panel.winograd ? 'winograd' : 'direct');
       weights.push({ name: conv.name + '/matrix', bytes: panel.data.byteLength, data: panel.data });
     }
   };
@@ -89,9 +95,10 @@ export function viewportWeights(model: ViewportModel, limits: ViewportLimits, op
     add(block.spatial);
     if (block.expand) add(block.expand);
     if (block.project) add(block.project);
-    if (block.head) add(block.head.conv);
+    if (block.head) add(block.head.conv, true);
   }
-  return { weights, kernels, dot };
+  const selected: ViewportPlan['dot'] = kernels.tiled ? 'tiled' : dot;
+  return { weights, kernels, dot: selected };
 }
 
 function viewportPersistent(layout: FrameLayout) {
@@ -116,7 +123,8 @@ interface ConvKernels {
   dot: ViewportScalarDot;
   matrix?: ReturnType<typeof selectViewportMatrix>;
   shaderF16: boolean;
-  panels: Map<string, 'direct' | 'winograd'>;
+  tiled: boolean;
+  panels: Map<string, PanelKind>;
 }
 
 function regionalJobs(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, kernels: ConvKernels) {
@@ -139,7 +147,8 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
   const skips = [activation];
   const heads: { value: string; channels: number }[] = [];
 
-  const conv = (layer: ViewportConv, src: string, residual?: string, headChannels?: number) => {
+  const conv = (layer: ViewportConv, src: string, extra?: { residual?: string; headChannels?: number; skip?: string }) => {
+    const { residual, headChannels, skip } = extra ?? {};
     const output = layer.name + '/out';
     start(output, headChannels === undefined
       ? w * h * layer.output
@@ -152,27 +161,33 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     const shape = { width: w, height: h };
     const matrix = kernels.matrix;
     const panel = kernels.panels.get(layer.name);
-    if (matrix && panel === 'winograd') jobs.push(...winogradJobs(layer, src, shape, options, matrix, kernels.shaderF16, start));
-    else if (matrix && panel === 'direct') jobs.push(...matrixConvJobs(layer, src, shape, options, matrix));
+    if (panel === 'winograd' || panel === 'winograd-i32') {
+      jobs.push(...winogradJobs(layer, src, shape, options, matrix, kernels.shaderF16, start, panel === 'winograd-i32', skip));
+    } else if (matrix && panel === 'direct') jobs.push(...matrixConvJobs(layer, src, shape, options, matrix));
+    else if (panel === 'direct') jobs.push(...pointwiseJobs(layer, src, shape, options));
     else jobs.push(...quantConvJobs(layer, src, shape, options));
     return output;
   };
   for (const block of model.spec.blocks) {
+    let fusedSkip: string | undefined;
     if (block.skip) {
       w *= 2;
       h *= 2;
       const skip = skips.pop()!;
-      const value = block.name + '/skip';
-      start(value, w * h * block.spatial.input);
-      jobs.push(skipJob(activation, skip, value, w, h, block.spatial.input));
-      activation = value;
+      if (kernels.tiled && kernels.panels.has(block.spatial.name)) fusedSkip = skip;
+      else {
+        const value = block.name + '/skip';
+        start(value, w * h * block.spatial.input);
+        jobs.push(skipJob(activation, skip, value, w, h, block.spatial.input));
+        activation = value;
+      }
     }
-    const spatial = conv(block.spatial, activation);
+    const spatial = conv(block.spatial, activation, { skip: fusedSkip });
     const expanded = block.expand ? conv(block.expand, spatial) : spatial;
-    activation = block.project ? conv(block.project, expanded, spatial) : expanded;
+    activation = block.project ? conv(block.project, expanded, { residual: spatial }) : expanded;
     if (block.head) {
       const { level, channels } = block.head;
-      heads[level] = { value: conv(block.head.conv, activation, undefined, channels), channels };
+      heads[level] = { value: conv(block.head.conv, activation, { headChannels: channels }), channels };
     }
     if (block.pool) {
       w /= 2;

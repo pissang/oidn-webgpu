@@ -1,42 +1,16 @@
 // npm run build && OIDN_VIEWPORT_SPATIAL=/path/0.tza OIDN_VIEWPORT_TEMPORAL=/path/1.tza node scripts/viewportGpuCheck.mjs
-import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { chromium } from 'playwright-core';
+import { writeFileSync } from 'node:fs';
+import { withViewportChrome } from './viewportChrome.mjs';
 
-const urls = {
-  '/dist/oidn.js': new URL('../dist/oidn.js', import.meta.url),
-  '/spatial': process.env.OIDN_VIEWPORT_SPATIAL,
-  '/temporal': process.env.OIDN_VIEWPORT_TEMPORAL,
-  '/small': new URL('../weights/rt_hdr_alb_nrm_small.tza', import.meta.url),
-  '/base': new URL('../weights/rt_hdr_alb_nrm.tza', import.meta.url)
-};
-const chrome = process.env.CHROME_PATH ?? [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-].find(existsSync);
-assert.ok(chrome && urls['/spatial'] && urls['/temporal'], 'Set CHROME_PATH if needed and supply both TZA files');
-const files = new Map(Object.entries(urls).map(([url, path]) => [url, readFileSync(path)]));
-const server = createServer((request, response) => {
-  if (request.url === '/') {
-    response.setHeader('Content-Type', 'text/html');
-    return response.end('<!doctype html><title>Viewport GPU check</title>');
-  }
-  if (!files.has(request.url)) { response.writeHead(404); return response.end(); }
-  response.setHeader('Content-Type', request.url.endsWith('.js') ? 'text/javascript' : 'application/octet-stream');
-  response.end(files.get(request.url));
-});
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-let browser;
-try {
-  browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--enable-unsafe-webgpu'] });
-  const page = await browser.newPage();
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
-  const results = await page.evaluate(async ({ large }) => {
+const experimental = process.argv.includes('--experimental-matrix');
+await withViewportChrome(async (page, chrome) => {
+  const results = await page.evaluate(async ({ large, experimental }) => {
     const { loadDenoiser, loadViewportDenoiser } = await import('/dist/oidn.js');
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) throw new Error('No WebGPU adapter');
+    if (!adapter || adapter.info.isFallbackAdapter) throw new Error('Hardware WebGPU required');
+    if (adapter.features.has('chromium-experimental-subgroup-matrix') !== experimental) {
+      throw new Error('Unexpected subgroup matrix availability for this Chrome mode');
+    }
     const device = await adapter.requestDevice({
       requiredFeatures: ['timestamp-query', 'shader-f16', 'subgroups', 'chromium-experimental-subgroup-matrix'].filter(feature => adapter.features.has(feature)),
       requiredLimits: {
@@ -86,7 +60,7 @@ try {
       const first = await workspace.run({ ...frame, profile: true });
       const samePacked = await packed.workspace.run(frame);
       const packComparison = compare(first.output, samePacked.output);
-      check(packComparison.different === 0, name + ' packed and unpack output differ');
+      check(packComparison.different === 0, name + ' packed and automatic output differ');
       packed.weights.dispose();
       const next = { images: frame.images, previousFrameId: 20, frameId: 21 };
       const second = temporal ? await workspace.run(next) : first;
@@ -135,7 +109,7 @@ try {
 
       check(second.output.every(value => Number.isFinite(value) && value >= 0), name + ' has invalid output');
       samples[name] = { first: Array.from(first.output), second: Array.from(second.output) };
-      diagnostics[name] = { prepareMs, memory: first.memory, unpackMs: first.durationMs, packedMs: samePacked.durationMs,
+      diagnostics[name] = { prepareMs, memory: first.memory, autoMs: first.durationMs, packedMs: samePacked.durationMs,
         responsiveSubmits: third.submits, packed: packComparison, gpuSubmitMs: first.gpuSubmitMs };
       weights.dispose();
     }
@@ -234,7 +208,21 @@ try {
             const firstFrames = counts.map((count, i) => count - before[i] - prepared[i]);
             check(!index || [...prepared, ...firstFrames].every(count => count === 0),
               name + ' created pipelines on resize: ' + JSON.stringify({ layout, prepared, firstFrames }));
-            records.push({ inputSize, outputSize, regions: fromBuffer.regions, prepared, firstFrames });
+            const reference = await open(name, { dot: 'unpack' }, layout);
+            try {
+              const first = await reference.workspace.run(frame);
+              const agreement = [compare(fromTexture.output, first.output)];
+              if (temporal) {
+                const next = { ...frame, jitter: [-.25, .25] };
+                const actual = await workspace.run(next);
+                const expected = await reference.workspace.run(next);
+                agreement.push(compare(actual.output, expected.output));
+              }
+              check(agreement.every(pair => pair.different === 0), name + ' resized output differs from unpack');
+              records.push({ inputSize, outputSize, regions: fromBuffer.regions, prepared, firstFrames, agreement });
+            } finally {
+              reference.weights.dispose();
+            }
           } finally {
             color.destroy();
             for (const { buffer } of Object.values(resident)) buffer.destroy();
@@ -334,10 +322,7 @@ try {
     }
     return { diagnostics, samples, device: adapter.info.architecture,
       matrixTypes: [...new Set(adapter.info.subgroupMatrixConfigs?.map(config => config.componentType) ?? [])] };
-  }, { large: process.argv.includes('--large') });
+  }, { experimental, large: process.argv.includes('--large') });
   if (process.env.OIDN_VIEWPORT_GPU_SAMPLES) writeFileSync(process.env.OIDN_VIEWPORT_GPU_SAMPLES, JSON.stringify(results.samples));
-  console.log(JSON.stringify({ device: results.device, matrixTypes: results.matrixTypes, ...results.diagnostics }, null, 2));
-} finally {
-  await browser?.close();
-  server.close();
-}
+  console.log(JSON.stringify({ chrome, experimental, device: results.device, matrixTypes: results.matrixTypes, ...results.diagnostics }, null, 2));
+}, { experimental });

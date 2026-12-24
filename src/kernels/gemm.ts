@@ -10,7 +10,12 @@ import {
 import type { Conv2DNodeSpec } from '../modelSpec.js';
 import { inputAccess, inputRow, type KernelLayout, outputRow, rowParams } from './layout.js';
 
-export function gemmTile(options: Readonly<Required<NativeUNetGemmOptions>>) {
+interface GemmShape {
+  workgroupSize: readonly [number, number];
+  rowsPerThread: number;
+}
+
+export function gemmTile(options: Readonly<GemmShape>) {
   const [workgroupX, workgroupY] = options.workgroupSize;
   return {
     workgroupX,
@@ -25,7 +30,7 @@ export function gemmTile(options: Readonly<Required<NativeUNetGemmOptions>>) {
 
 // Holes change only workgroup addresses. Cooperative loads still visit the
 // original dense logical tiles and never read the unused padding elements.
-export function gemmSharedSizes(options: Readonly<Required<NativeUNetGemmOptions>>) {
+export function gemmSharedSizes(options: Readonly<GemmShape & Pick<Required<NativeUNetGemmOptions>, 'sharedLayout'>>) {
   const tile = gemmTile(options);
   const paddedInput = options.sharedLayout === 'padded' || options.sharedLayout === 'padded-input';
   const paddedWeights = options.sharedLayout === 'padded' || options.sharedLayout === 'padded-weights';

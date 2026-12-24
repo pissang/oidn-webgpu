@@ -200,7 +200,11 @@ When one case is slower in every column, OIDN Metal included, remeasure only tha
 
 ### OIDN 3 Viewport checks
 
-Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares the automatic and packed convolution variants, responsive and throughput submissions, and, with `--large`, whole-frame and tiled Temporal output. It also exercises GPU buffers, a texture input, binary16 and frame reset. The browser and native pipeline cache checks switch to unseen input and output sizes and assert that no new pipeline is needed.
+Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares automatic, unpacked and packed convolution. It also checks both priorities, GPU buffers and textures, binary16 and frame reset. Add `--large` for whole-frame and tiled Temporal comparisons. Browser and native checks require pipeline reuse on resize and upscale changes. The browser check defaults to standard WebGPU. The optional `--experimental-matrix` flag enables unsafe WebGPU and requires the experimental matrix feature.
+
+The latency benchmark runs in a clean headless Chrome profile and rejects experimental matrices. It alternates GPU-resident runs of Spatial, Temporal, OIDN 2 Small and OIDN 2 Base at 1280×720 with throughput priority. It checks the first two Viewport outputs against the reference before timing. Each sample spans the call through GPU completion, with continuous Temporal history and no readback. Buffer peaks include library allocations and texture staging, excluding caller-owned images.
+
+Set `OIDN_VIEWPORT_BASELINE` to a previously built `dist/oidn.js` to compare automatic selection across builds. Without it, the reference is the current build with `dot: 'unpack'`. Set `OIDN_VIEWPORT_RUNS` to change the 32 samples per case after six warmup rounds.
 
 ```bash
 export OIDN_VIEWPORT_SPATIAL=/path/to/rtvsd_col_alb_nrm_i8.tza
@@ -208,6 +212,7 @@ export OIDN_VIEWPORT_TEMPORAL=/path/to/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza
 
 npm run build
 node scripts/viewportGpuCheck.mjs --large
+node benchmarks/viewport.mjs
 cargo test --manifest-path native/Cargo.toml --test viewport_gpu -- --ignored --nocapture
 cargo test --manifest-path native/Cargo.toml --lib viewport_pipeline_cache_survives_size_and_scale_changes -- --ignored --nocapture
 python3 scripts/viewport-reference.py "$OIDN_VIEWPORT_SPATIAL" .native-build/viewport-spatial.npz --capture

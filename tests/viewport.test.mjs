@@ -251,3 +251,49 @@ test('Viewport chooses an exact kernel per layer and budgets the selected weight
     assert.equal(plan.memory.total, bytes + plan.memory.history + plan.memory.scratch);
   }
 });
+
+test('Viewport standard tiles respect limits, explicit modes and matrix precedence', () => {
+  const model = validateViewportModel(tensorsFor(VIEWPORT_TEMPORAL));
+  const layout = normalizeFrameLayout('temporal', [101, 73], [151, 109], new Map());
+  const options = { tiled: true, shaderF16: true };
+  const plan = (overrides = {}, caps = {}) =>
+    planViewportFrame(model, layout, { ...limits, ...caps }, { ...options, ...overrides });
+  const standard = plan();
+  assert.equal(standard.dot, 'tiled');
+  assert.ok(standard.jobs.every(job => !/subgroup_matrix|subgroupMatrix/.test(job.code)));
+  assert.ok(standard.jobs.some(job => job.label === 'dec0.spat_conv/patch' && job.bindings.some(b => b.name === 'skip')));
+  assert.ok(standard.jobs.every(job => !job.label.endsWith('/skip')));
+  const triple = planViewportFrame(model, normalizeFrameLayout('temporal', [137, 101], [411, 303], new Map()),
+    limits, { ...options, tileSize: [128, 128] });
+  assert.ok(triple.regions > 1);
+  const shaders = p => new Set(p.jobs.map(job => job.code));
+  assert.deepEqual(shaders(triple), shaders(standard));
+  for (const fallback of [plan({ shaderF16: false }), plan({ tiled: false }), plan({ dot: 'unpack' }),
+    plan({}, { maxComputeWorkgroupStorageSize: 16383 }), plan({}, { maxComputeWorkgroupSizeX: 64 }),
+    plan({}, { maxComputeInvocationsPerWorkgroup: 64 })]) {
+    assert.equal(fallback.dot, 'unpack');
+    assert.ok(fallback.memory.weights < standard.memory.weights);
+    assert.ok(fallback.jobs.some(job => job.label === 'dec0/skip'));
+  }
+  assert.equal(plan({ dot: 'packed' }).dot, 'packed');
+  assert.throws(() => plan({ dot: 'matrix' }), /requires subgroup matrices/);
+  const matrix = { componentType: 'f32', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'tint' };
+  assert.equal(plan({ matrix }).dot, 'matrix');
+});
+
+test('Viewport bounds transformed and direct sums separately before selecting tiled accumulation', () => {
+  const tensors = tensorsFor(VIEWPORT_TEMPORAL);
+  const model = validateViewportModel(tensors);
+  const layout = normalizeFrameLayout('temporal', [95, 65], [153, 109], new Map());
+  const options = { shaderF16: true, tiled: true };
+  const name = 'dec0.spat_conv';
+  for (const [value, pattern] of [[1, /var sum0 = vec4f/], [100, /var sum0 = vec4i/], [127, /fn product/]]) {
+    tensors.get(name + '.weight').data.fill(value);
+    const plan = planViewportFrame(model, layout, limits, options);
+    assert.match(plan.jobs.find(job => job.label === name).code, pattern);
+    assert.equal(plan.jobs.some(job => job.label === 'dec0/skip'), value === 127);
+    const bytes = plan.persistent.reduce((sum, item) => sum + (item.data?.byteLength ?? 0), 0);
+    assert.equal(plan.memory.weights, bytes);
+    assert.equal(plan.memory.total, bytes + plan.memory.history + plan.memory.scratch);
+  }
+});
