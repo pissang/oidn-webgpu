@@ -12,7 +12,7 @@ import {
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot, type ViewportScalarDot } from './network.js';
 import { winogradJobs } from './winograd.js';
-import { matrixConvJobs, viewportMatrixFits } from './matrix.js';
+import { matrixConvJobs, selectViewportMatrix } from './matrix.js';
 import { downsampleJob, filterJob, firstPyramidJob, outputJob } from './reconstruct.js';
 import { regionCandidates, regionsFor, windowHalo } from './regions.js';
 import { workgroupX, workgroupY, type DispatchUniform, type ShaderJob } from './shader.js';
@@ -41,6 +41,7 @@ export interface ViewportPlanOptions {
   tileSize?: readonly [number, number];
   dot?: ViewportDot;
   matrix?: NativeSubgroupMatrixConfig;
+  shaderF16?: boolean;
 }
 
 export interface ViewportMemory {
@@ -64,13 +65,14 @@ export interface ViewportPlan {
 }
 
 export function viewportWeights(model: ViewportModel, limits: ViewportLimits, options: ViewportPlanOptions) {
-  const matrix = options.matrix && viewportMatrixFits(options.matrix, limits) ? options.matrix : undefined;
+  const matrix = options.matrix && selectViewportMatrix(options.matrix, limits);
   const dot = options.dot ?? (matrix ? 'matrix' : 'unpack');
   if (dot !== 'matrix' && dot !== 'packed' && dot !== 'unpack') throw new Error('Unknown Viewport integer dot product mode');
   if (dot === 'matrix' && !matrix) throw new Error('Exact Viewport matrix convolution requires subgroup matrices with float32 accumulation and sufficient workgroup limits');
   const kernels: ConvKernels = {
     dot: dot === 'matrix' ? 'packed' : dot,
     matrix: dot === 'matrix' ? matrix : undefined,
+    shaderF16: options.shaderF16 ?? false,
     panels: new Map<string, 'direct' | 'winograd'>()
   };
   const weights: Persistent[] = [];
@@ -112,7 +114,8 @@ function viewportPersistent(layout: FrameLayout) {
 
 interface ConvKernels {
   dot: ViewportScalarDot;
-  matrix?: NativeSubgroupMatrixConfig;
+  matrix?: ReturnType<typeof selectViewportMatrix>;
+  shaderF16: boolean;
   panels: Map<string, 'direct' | 'winograd'>;
 }
 
@@ -129,7 +132,7 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
   }
   start('features', width * height * (temporal ? 40 : 20));
   start('embedded', width * height * 32);
-  jobs.push(featureJob(layout, region), embedJob(model, layout, region));
+  jobs.push(featureJob(layout, region), embedJob(model, layout, region, kernels.shaderF16));
   let w = width / 2;
   let h = height / 2;
   let activation = 'embedded';
@@ -149,7 +152,7 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     const shape = { width: w, height: h };
     const matrix = kernels.matrix;
     const panel = kernels.panels.get(layer.name);
-    if (matrix && panel === 'winograd') jobs.push(...winogradJobs(layer, src, shape, options, matrix, start));
+    if (matrix && panel === 'winograd') jobs.push(...winogradJobs(layer, src, shape, options, matrix, kernels.shaderF16, start));
     else if (matrix && panel === 'direct') jobs.push(...matrixConvJobs(layer, src, shape, options, matrix));
     else jobs.push(...quantConvJobs(layer, src, shape, options));
     return output;

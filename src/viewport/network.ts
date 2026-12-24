@@ -1,13 +1,19 @@
-import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
-import { packMatrixPanel } from './matrixWeights.js';
+import { packMatrixPanel, type ViewportMatrix } from './matrixWeights.js';
 import type { ViewportConv, ViewportModel } from './model.js';
 import { e3m4WGSL, read, shader, write, workgroupY, type ShaderJob, type ViewportShaderOptions } from './shader.js';
 
 export type ViewportDot = 'unpack' | 'packed' | 'matrix';
 export type ViewportScalarDot = Exclude<ViewportDot, 'matrix'>;
 
+// Per-channel scale, bias and integer zero-point correction.
+const constantWords = 3;
+
+export function matrixConstants(conv: ViewportConv) {
+  return { ...read('weights', conv.name), type: `array<u32, ${conv.output * constantWords}>` };
+}
+
 export function packViewportConv(
-  model: ViewportModel, conv: ViewportConv, matrix?: NativeSubgroupMatrixConfig
+  model: ViewportModel, conv: ViewportConv, matrix?: ViewportMatrix
 ): { data: Uint8Array; panel?: ReturnType<typeof packMatrixPanel> } {
   const raw = model.tensors.get(conv.name + '.weight')!.data;
   const bias = model.tensors.get(conv.name + '.bias')!.data;
@@ -22,7 +28,7 @@ export function packViewportConv(
   }
 
   const taps = conv.kernel * conv.kernel;
-  const constants = new Uint8Array(conv.output * 12);
+  const constants = new Uint8Array(conv.output * constantWords * 4);
   const sums = new DataView(constants.buffer);
   let maxAbsoluteSum = 0;
   for (let o = 0; o < conv.output; ++o) {
@@ -84,8 +90,9 @@ fn product(a: u32, w: u32) -> i32 {
 }`;
 }
 
-export function convBindings(conv: ViewportConv, input: string, options: ConvOptions) {
-  const bindings = [read('src', input), read('weights', conv.name), write('dst', conv.name + '/out')];
+export function convBindings(conv: ViewportConv, input: string, options: ConvOptions, dot: ViewportDot) {
+  const weights = dot === 'matrix' ? matrixConstants(conv) : read('weights', conv.name);
+  const bindings = [read('src', input), weights, write('dst', conv.name + '/out')];
   if (options.residual) bindings.push(read('res', options.residual.value));
   return bindings;
 }
@@ -112,7 +119,7 @@ export function quantConvJobs(conv: ViewportConv, input: string, shape: ConvShap
   const inWords = conv.input / 4;
   const kernel = conv.kernel;
   const radius = kernel >> 1;
-  const bindings = convBindings(conv, input, options);
+  const bindings = convBindings(conv, input, options, options.dot);
   const samples = kernel === 1 ? `let si = (sy * tensorWidth + sx) * ${inWords}u;` : `
     let tx = i32(sx) + i32(tap % ${kernel}u) - ${radius};
     let ty = i32(sy) + i32(tap / ${kernel}u) - ${radius};

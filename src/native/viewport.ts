@@ -58,6 +58,7 @@ export function recordViewportFrame(tza: Uint8Array, config: Uint8Array) {
     maxMemoryBytes: words[12] || undefined,
     tileSize: words[13] ? [words[13], words[14]] : undefined,
     dot: words[15] ? 'packed' : undefined,
+    shaderF16: device.features.has('shader-f16'),
     matrix: selectSubgroupMatrixConfig(device)
   });
   const weights = new Map<string, ViewportBinding>();

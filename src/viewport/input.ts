@@ -326,7 +326,7 @@ const encodeWGSL = /* wgsl */ `
 fn encode(v: f32) -> f32 { return HDRForward(clamp(notNan(v), 0.0, maxF32)); }
 `;
 
-export function embedJob(model: ViewportModel, layout: FrameLayout, region: ViewportRegion) {
+export function embedJob(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, shaderF16: boolean) {
   const temporal = layout.kind === 'temporal';
   const [first, second] = model.spec.embed;
   const pairs = Math.ceil(first.input / 2);
@@ -336,9 +336,13 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
   const height = region.height / 2;
   const dispatch = regionUniform(layout, region);
   dispatch.groupPerItem = true;
-  // Reuse each weight across four 2x2 patches. The two halves of
-  // the workgroup handle alternating patches in the 32-output layer.
-  const groups = 4;
+  // Features arrive as binary16 and the hidden layer already rounds to
+  // binary16. Keeping both in that format doubles patch reuse at the
+  // same shared memory cost. Dot products and accumulation stay in f32.
+  if (shaderF16) dispatch.extensions = 'enable f16;';
+  const groups = shaderF16 ? 8 : 4;
+  const scalar = shaderF16 ? 'f16' : 'f32';
+  const roundHidden = shaderF16 ? 'vec4h' : 'quantizeToF16';
   const unroll = (size: number, body: (i: number) => string) =>
     Array.from({ length: size }, (_, i) => body(i)).join('\n  ');
   return shader('embed', bindings, width / groups, height, 1, 4 * groups * (first.input * first.output + second.input * second.output), /* wgsl */ `
@@ -363,16 +367,16 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
       }
     }
     ` : 'value = unpack2x16float(features[pixel * '+pairs+'u + k]);'}
-    featurePairs[item] = value;
+    featurePairs[item] = vec2<${scalar}>(value);
   }
   workgroupBarrier();
   ${unroll(groups, i => `var firstSum${i} = vec4f(firstBias(lane));`)}
   for (var k = 0u; k < ${pairs}u; k++) {
     let w = firstWeight(lane, k);
     ${unroll(groups, i => `firstSum${i} += vec4f(${Array.from({ length: 4 }, (_, phase) =>
-      `dot(featurePairs[${(i * 4 + phase) * pairs}u + k], w)`).join(', ')});`)}
+      `dot(vec2f(featurePairs[${(i * 4 + phase) * pairs}u + k]), w)`).join(', ')});`)}
   }
-  ${unroll(groups, i => `inner[${i * 64}u + lane] = quantizeToF16(max(firstSum${i}, vec4f(0.0)));`)}
+  ${unroll(groups, i => `inner[${i * 64}u + lane] = ${roundHidden}(max(firstSum${i}, vec4f(0.0)));`)}
   workgroupBarrier();
   let o = lane % 32u;
   let row = lane / 32u;
@@ -381,8 +385,8 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
     let w = secondWeight(o, k);
     let index = row * 64u + k * 2u;
     ${unroll(groups / 2, i => `{
-      let a = inner[index + ${i * 128}u];
-      let b = inner[index + ${i * 128 + 1}u];
+      let a = vec4f(inner[index + ${i * 128}u]);
+      let b = vec4f(inner[index + ${i * 128 + 1}u]);
       secondSum${i} += vec4f(${Array.from({ length: 4 }, (_, phase) =>
         `dot(vec2f(a[${phase}], b[${phase}]), w)`).join(', ')});
     }`)}
@@ -393,7 +397,7 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
   }`)}
 `, shaderMath + (temporal ? regionWGSL : '') +
     floatEmbedWGSL(first, 'wa', 'first') + floatEmbedWGSL(second, 'wb', 'second') + /* wgsl */ `
-var<workgroup> featurePairs: array<vec2f, ${pairs * 4 * groups}>;
-var<workgroup> inner: array<vec4f, ${groups * 64}>;
+var<workgroup> featurePairs: array<vec2<${scalar}>, ${pairs * 4 * groups}>;
+var<workgroup> inner: array<vec4<${scalar}>, ${groups * 64}>;
 `, dispatch);
 }

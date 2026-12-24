@@ -5,11 +5,13 @@ import type { ViewportConv } from './model.js';
 // Direct convolutions pack one 32-channel panel per group. Winograd
 // multiplies 16 independent panels, one for each transform coefficient.
 export const directOutputs = 32;
-export const winogradOutputs = 16;
 export const winogradCoefficients = 16;
 export const winogradTile = 16;
-export const winogradSubgroups = 4;
 export const winogradEdge = 8;
+
+export interface ViewportMatrix extends NativeSubgroupMatrixConfig {
+  winograd: { subgroups: number; outputs: number; batch: number };
+}
 
 function directPanel(raw: Uint8Array, conv: ViewportConv) {
   const { input, output, kernel } = conv;
@@ -36,17 +38,20 @@ function transformWeights(a: number, b: number, c: number, dst: Float32Array, in
   dst[index + stride * 3] = c * 2;
 }
 
-function winogradPanel(raw: Uint8Array, conv: ViewportConv) {
+function winogradPanel(raw: Uint8Array, conv: ViewportConv, stride: number) {
   const { input, output } = conv;
-  const stride = winogradOutputs;
+  const edge = winogradEdge;
   const panel = new Float32Array(input * output * winogradCoefficients);
   const rows = new Float32Array(12);
   const block = new Float32Array(winogradCoefficients);
   const bound = new Float32Array(winogradCoefficients);
   for (let o = 0; o < output; o++) {
     bound.fill(0);
-    const first = Math.floor(o / stride) * stride * input * winogradCoefficients + o % stride;
+    // Pack each 8x8 right matrix contiguously within the output panel.
+    const fragment = Math.floor((o % stride) / edge);
+    const first = Math.floor(o / stride) * stride * input * winogradCoefficients + fragment * edge * edge + o % edge;
     for (let i = 0; i < input; i++) {
+      const offset = first + Math.floor(i / edge) * edge * stride + (i % edge) * edge;
       const base = (o * input + i) * 9;
       for (let y = 0; y < 3; y++) {
         const j = base + y * 3;
@@ -60,7 +65,7 @@ function winogradPanel(raw: Uint8Array, conv: ViewportConv) {
         // Bound every f32 partial sum, then perform the inverse in i32.
         bound[t] += Math.abs(block[t]);
         if (bound[t] * 512 > 2 ** 24) return undefined;
-        panel[first + (t * input + i) * stride] = block[t];
+        panel[offset + t * input * stride] = block[t];
       }
     }
   }
@@ -79,9 +84,9 @@ function coefficientTable() {
   return halfTable;
 }
 
-export function packMatrixPanel(raw: Uint8Array, conv: ViewportConv, config: NativeSubgroupMatrixConfig) {
+export function packMatrixPanel(raw: Uint8Array, conv: ViewportConv, config: ViewportMatrix) {
   const transformed = conv.kernel === 3 && config.size === winogradEdge
-    ? winogradPanel(raw, conv) : undefined;
+    ? winogradPanel(raw, conv, config.winograd.outputs) : undefined;
   const values = transformed ?? directPanel(raw, conv);
   const winograd = transformed !== undefined;
   if (config.componentType === 'f32') return { winograd, data: new Uint8Array(values.buffer) };

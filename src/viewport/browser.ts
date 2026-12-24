@@ -23,7 +23,7 @@ import {
   type ViewportTextureImage, type ViewportTextureStaging
 } from './texture.js';
 
-export interface ViewportOptions extends Omit<ViewportPlanOptions, 'matrix'> {
+export interface ViewportOptions extends Omit<ViewportPlanOptions, 'matrix' | 'shaderF16'> {
   device?: GPUDevice;
   priority?: Priority;
   targetSubmitMs?: number;
@@ -126,7 +126,7 @@ class BrowserViewport {
     this.target = options.targetSubmitMs ?? 12;
     if (!(Number.isFinite(this.target) && this.target > 0)) throw new Error('Viewport targetSubmitMs must be positive and finite');
     const matrix = selectSubgroupMatrixConfig(device as unknown as OIDNGPUDevice);
-    this.packed = viewportWeights(model, device.limits, { ...options, matrix });
+    this.packed = viewportWeights(model, device.limits, { ...options, matrix, shaderF16: device.features.has('shader-f16') });
     observeViewportDevice(device, new WeakRef(this));
   }
 

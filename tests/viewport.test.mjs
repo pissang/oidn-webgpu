@@ -5,6 +5,7 @@ import {
   initialViewportHistory, normalizeFrameLayout, viewportFrameConstants, viewportRoles
 } from '../lib/viewport/frame.js';
 import { validateViewportModel, VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL } from '../lib/viewport/model.js';
+import { selectViewportMatrix } from '../lib/viewport/matrix.js';
 import { packMatrixPanel } from '../lib/viewport/matrixWeights.js';
 import { planViewportFrame } from '../lib/viewport/plan.js';
 import { recordViewportPacket } from '../lib/native/program.js';
@@ -140,10 +141,15 @@ test('Viewport fits large frames and shares every shader across shapes and regio
   assert.deepEqual(codes(budgeted), codes(hd));
 
   const matrix = { componentType: 'f32', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'naga' };
-  const odd = plan([101, 73], [151, 109], { matrix });
-  const triple = plan([137, 101], [411, 303], { matrix, tileSize: [128, 128] });
-  assert.ok(triple.regions > 1);
-  assert.deepEqual(codes(triple), codes(odd));
+  for (const shaderF16 of [false, true]) {
+    const odd = plan([101, 73], [151, 109], { matrix, shaderF16 });
+    const triple = plan([137, 101], [411, 303], { matrix, shaderF16, tileSize: [128, 128] });
+    assert.ok(triple.regions > 1);
+    assert.deepEqual(codes(triple), codes(odd));
+    const embed = odd.jobs.find(job => job.label === 'embed');
+    assert.equal(embed.code.includes('enable f16;'), shaderF16);
+    assert.equal(embed.groupX * (shaderF16 ? 16 : 8), 160);
+  }
 
   const uhd = plan([3840, 2160], [3840, 2160]);
   assert.ok(uhd.regions > 1);
@@ -193,31 +199,37 @@ test('Viewport transformed weight panels reproduce a direct 3x3 convolution for 
     }
   }
   const config = { componentType: 'f32', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'tint' };
-  const packed = packMatrixPanel(raw, conv, config);
-  assert.equal(packed.winograd, true);
-  const panel = new Float32Array(packed.data.buffer);
   const project = ([a, b, c, d]) => [a - c, b + c, c - b, b - d];
   const recover = ([a, b, c, d]) => [a + b + c, b - c - d];
   const transpose = rows => rows[0].map((_, x) => rows.map(row => row[x]));
   const both = (rows, transform) => transpose(transpose(rows.map(transform)).map(transform));
   const indices = [0, 1, 2, 3];
-  for (const o of [0, 15, 16, conv.output - 1]) {
-    const sums = indices.map(() => [0, 0, 0, 0]);
-    for (let i = 0; i < conv.input; i++) {
-      const patch = indices.map(y => indices.map(x => sample(i, y * 4 + x)));
-      const transformed = both(patch, project);
-      for (const y of indices) for (const x of indices) {
-        const plane = Math.floor(o / 16) * 16 + y * 4 + x;
-        sums[y][x] += transformed[y][x] * panel[(plane * conv.input + i) * 16 + o % 16];
+  for (const [subgroupSize, width] of [[32, 32], [64, 16]]) {
+    const matrix = selectViewportMatrix({ ...config, subgroupSize }, limits);
+    assert.equal(matrix.winograd.outputs, width);
+    const packed = packMatrixPanel(raw, conv, matrix);
+    assert.equal(packed.winograd, true);
+    const panel = new Float32Array(packed.data.buffer);
+    for (const o of [0, 7, 8, 15, 16, 31, 32, conv.output - 1]) {
+      const sums = indices.map(() => [0, 0, 0, 0]);
+      for (let i = 0; i < conv.input; i++) {
+        const patch = indices.map(y => indices.map(x => sample(i, y * 4 + x)));
+        const transformed = both(patch, project);
+        for (const y of indices) for (const x of indices) {
+          const plane = Math.floor(o / width) * 16 + y * 4 + x;
+          const tile = Math.floor(i / 8) * (width / 8) + Math.floor((o % width) / 8);
+          const index = plane * conv.input * width + tile * 64 + (i % 8) * 8 + o % 8;
+          sums[y][x] += transformed[y][x] * panel[index];
+        }
       }
-    }
-    const result = both(sums, recover);
-    for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
-      let direct = 0;
-      for (let i = 0; i < conv.input; i++) for (let t = 0; t < 9; t++) {
-        direct += sample(i, (y + Math.floor(t / 3)) * 4 + x + t % 3) * weight(o, i, t);
+      const result = both(sums, recover);
+      for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+        let direct = 0;
+        for (let i = 0; i < conv.input; i++) for (let t = 0; t < 9; t++) {
+          direct += sample(i, (y + Math.floor(t / 3)) * 4 + x + t % 3) * weight(o, i, t);
+        }
+        assert.equal(result[y][x] / 4, direct);
       }
-      assert.equal(result[y][x] / 4, direct);
     }
   }
 });

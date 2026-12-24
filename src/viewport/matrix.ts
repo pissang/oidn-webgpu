@@ -4,29 +4,39 @@ import type { ViewportConv } from './model.js';
 import { convBindings, convolutionUniform, quantizeWGSL, type ConvOptions, type ConvShape } from './network.js';
 import { e3m4WGSL, shader, type ShaderJob } from './shader.js';
 import {
-  directOutputs, winogradCoefficients, winogradEdge, winogradOutputs, winogradSubgroups, winogradTile
+  directOutputs, winogradCoefficients, winogradEdge, winogradTile, type ViewportMatrix
 } from './matrixWeights.js';
 
 // A single subgroup shares the weight fragments across two rows. Store
 // one row at a time so that the result scratch stays at 16 x 32 floats.
 const width = 16;
 const height = 2;
-const dispatchWork = 1536e6;
+// Bound each dispatch for paced execution while keeping enough groups
+// in flight to amortize dispatch overhead on pointwise layers.
+const dispatchWork = 4096e6;
 
-export function viewportMatrixFits(config: NativeSubgroupMatrixConfig, limits: {
+export function selectViewportMatrix(config: NativeSubgroupMatrixConfig, limits: {
   maxComputeWorkgroupStorageSize: number;
   maxComputeInvocationsPerWorkgroup: number;
   maxComputeWorkgroupSizeX: number;
   maxStorageBuffersPerShaderStage: number;
-}) {
+}): ViewportMatrix | undefined {
   const transform = config.size === winogradEdge;
-  const threads = (transform ? winogradSubgroups : 1) * config.subgroupSize;
+  // A wider panel reuses the input fragments twice. Invert it in two
+  // batches to keep shared storage equal to the narrow panel's footprint.
+  const capacity = Math.min(limits.maxComputeInvocationsPerWorkgroup, limits.maxComputeWorkgroupSizeX);
+  const wide = config.subgroupSize * 8 <= capacity;
+  const subgroups = wide ? 8 : 4;
+  const outputs = wide ? 32 : 16;
+  const batch = wide ? winogradCoefficients / 2 : winogradCoefficients;
+  const threads = (transform ? subgroups : 1) * config.subgroupSize;
   const componentBytes = config.componentType === 'f16' ? 2 : 4;
   const direct = (width + 2) * (height + 2) * config.size * componentBytes + width * directOutputs * 4;
-  const sums = transform ? winogradCoefficients * winogradTile * winogradOutputs * 4 : 0;
-  return config.resultType === 'f32' && (!transform || threads >= winogradTile * winogradOutputs / 4) &&
-    threads <= limits.maxComputeInvocationsPerWorkgroup && threads <= limits.maxComputeWorkgroupSizeX &&
-    Math.max(direct, sums) <= limits.maxComputeWorkgroupStorageSize && limits.maxStorageBuffersPerShaderStage >= 5;
+  const sums = transform ? batch * winogradTile * outputs * 4 : 0;
+  if (config.resultType !== 'f32' || (transform && threads < winogradTile * outputs / 4) ||
+      threads > capacity || Math.max(direct, sums) > limits.maxComputeWorkgroupStorageSize ||
+      limits.maxStorageBuffersPerShaderStage < 5) return undefined;
+  return { ...config, winograd: { subgroups, outputs, batch } };
 }
 
 export function matrixConvJobs(
@@ -155,7 +165,7 @@ export function matrixConvJobs(
 var<workgroup> aTile: array<${component}, ${aWords * 4}>;
 var<workgroup> cTile: array<f32, ${m * n}>;
 ` + e3m4WGSL + quantizeWGSL(conv, options, 'matrix');
-  const bindings = convBindings(conv, input, options);
+  const bindings = convBindings(conv, input, options, 'matrix');
   bindings.push({ name: 'expanded', value: conv.name + '/matrix', type: `array<${component}, ${panelSize}>` });
   const wgslExtensions = (component === 'f16' ? 'enable f16;\n' : '') + extensions;
   const jobs: ShaderJob[] = [];
