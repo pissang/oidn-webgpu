@@ -12,6 +12,9 @@ pub mod capi;
 #[doc(hidden)]
 pub mod gpu_capi;
 mod denoiser;
+mod viewport;
+mod viewport_capi;
+pub use viewport::*;
 #[cfg(test)]
 mod strip_tests;
 pub use denoiser::*;
@@ -33,6 +36,10 @@ unsafe extern "C" {
         config_length: usize,
         output: *mut *const u8,
         size: *mut usize,
+    );
+    fn oidnw_core_record_viewport(
+        tza: *const u8, tza_length: usize, config: *const u8, config_length: usize,
+        output: *mut *const u8, size: *mut usize,
     );
     fn oidnw_core_record_denoise(
         tza: *const u8,
@@ -234,6 +241,7 @@ struct ProgramMetadata {
 }
 
 struct Program {
+    viewport: Option<viewport::ViewportPacket>,
     inputs: Vec<usize>,
     output: usize,
     output_external: bool,
@@ -257,7 +265,7 @@ impl Program {
             magic => return Err(format!("unexpected oidn-webgpu program magic {magic:#x}")),
         }
         let version = reader.u32()?;
-        if version != 2 {
+        if version != 2 && version != 3 {
             return Err(format!("unsupported oidn-webgpu program version {version}"));
         }
         let input_count = reader.u32()?;
@@ -363,8 +371,13 @@ impl Program {
         } else {
             None
         };
-        Ok(Self {
+        let viewport = if version == 3 { Some(viewport::ViewportPacket::parse(&mut reader)?) } else { None };
+        if reader.offset != bytes.len() {
+            return Err("trailing bytes in oidn-webgpu program".into());
+        }
+        let program = Self {
             metadata,
+            viewport,
             inputs,
             output,
             output_external,
@@ -376,7 +389,11 @@ impl Program {
             pipelines,
             bind_groups,
             operations,
-        })
+        };
+        if let Some(viewport) = &program.viewport {
+            viewport.validate(&program)?;
+        }
+        Ok(program)
     }
 }
 
@@ -795,7 +812,7 @@ impl Network {
     }
 
     fn encode_commands(&self, encoder: &mut wgpu::CommandEncoder) {
-        self.encode_profiled(encoder, None);
+        self.encode_profiled(encoder, None, &self.bind_groups);
     }
 
     /// Writes optional timestamps at the first and last compute pass. The
@@ -807,13 +824,14 @@ impl Network {
         begin: Option<u32>,
         end: Option<u32>,
     ) {
-        self.encode_profiled(encoder, Some((queries, begin, end)));
+        self.encode_profiled(encoder, Some((queries, begin, end)), &self.bind_groups);
     }
 
     fn encode_profiled(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         profile: Option<(&wgpu::QuerySet, Option<u32>, Option<u32>)>,
+        bind_groups: &[wgpu::BindGroup],
     ) {
         let pass_count: usize = if profile.is_some() {
             self.operations
@@ -883,7 +901,7 @@ impl Network {
                                         .forget_lifetime()
                                 });
                                 pass.set_pipeline(&self.pipelines[pipeline]);
-                                pass.set_bind_group(0, &self.bind_groups[bind_group], &[]);
+                                pass.set_bind_group(0, &bind_groups[bind_group], &[]);
                                 pass.dispatch_workgroups(x, y, z);
                             }
                             Command::Copy {

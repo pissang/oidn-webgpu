@@ -8,6 +8,7 @@ API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](.
 - [Input formats](#input-formats)
 - [Run: `denoise`](#run-denoise)
 - [Recipes](#recipes)
+- [OIDN 3 Viewport](#oidn-3-viewport)
 - [Performance](#performance)
 - [Inspect and profile](#inspect-and-profile)
 - [Experimental options](#experimental-options)
@@ -221,6 +222,64 @@ const lightmap = await loadDenoiser('/weights/rtlightmap_hdr.tza', {
   hdrTransfer: 'log' // y -> log(1 + y) / log(65505), inverted on output
 });
 ```
+
+## OIDN 3 Viewport
+
+Load the [Viewport weight file](../README.md#oidn-3-viewport) with `loadViewportDenoiser`. The returned `kind` is `'spatial'` or `'temporal'`. Spatial uses `prepare(layout)` for independent images. Temporal uses `createSequence(layout)` for each camera or viewport.
+
+```ts
+import { loadViewportDenoiser } from 'oidn-webgpu';
+
+const denoiser = await loadViewportDenoiser('/models/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza', { device });
+if (denoiser.kind !== 'temporal') throw new Error('Temporal weights required');
+
+const sequence = await denoiser.createSequence({
+  inputSize: [1280, 720],
+  outputSize: [1920, 1080]
+});
+await sequence.run({
+  images: {
+    color: { buffer: colorBuffer },
+    diffuseAlbedo: { buffer: diffuseBuffer },
+    specularAlbedo: { buffer: specularBuffer },
+    normal: { buffer: normalBuffer },
+    roughness: { buffer: roughnessBuffer },
+    depth: { buffer: depthBuffer },
+    motion: { buffer: motionBuffer },
+    output: { buffer: outputBuffer }
+  },
+  jitter: [0.25, -0.125]
+});
+```
+
+- All inputs share one size. Spatial output matches it. Temporal output accepts integer dimensions from 1× through 3× on each axis, including noninteger scale ratios and input dimensions rounded down when dividing the output size by 3. The output defaults to the input size.
+- Color and albedo are linear. Color and output have the same 1–4 channel layout, with a fourth channel filtered alongside RGB. Albedo has 1–3 channels in [0, 1]. The model extends color or albedo with fewer than three channels by repeating the last channel.
+- Normals have three signed components in [−1, 1]. Roughness is one channel in [0, 1]. Depth is one channel. Motion has three channels. Its XY points from the current pixel to the previous frame in input pixels, with positive X right and positive Y down. Z is previous minus current linear depth.
+- Provide the rasterizer's actual jitter in input pixels using the same axes. Supply XY motion without the jitter delta. Select hardware depth explicitly. Forward and reverse Z accept a positive near plane and a larger far plane or `Infinity`. Sky depth can be represented by infinity in linear mode.
+- Use `Float32Array` for host float32 or `Uint16Array` of binary16 bits for host float16. A GPU buffer view uses `{ buffer, offset? }` with `STORAGE` usage and a storage-aligned byte offset. Host and buffer rows include all their padding. A missing output returns a host array and incurs a GPU readback.
+- Sampled input texture views use `{ texture, mipLevel?, layer? }` with `TEXTURE_BINDING` usage and one sample. The library copies each view to a buffer on the GPU. Output takes a buffer view or host array.
+- Each workspace accepts one active run. Await it before reusing its buffers or starting the next frame. Call `reset()` after a camera cut or when motion points to a skipped frame. Resizing requires a new workspace. Dispose the workspace or denoiser when finished.
+- An aborted run rejects with `AbortError` and leaves the last successful history in place. Treat the output of the aborted run as invalid. If the GPU device is lost, create a denoiser on the replacement device.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `device` | `GPUDevice` | Requested by the library | Share your renderer's GPU device |
+| `priority` | `'responsive' \| 'throughput'` | `'responsive'` | Batch GPU work with yields between submissions, or submit one frame together |
+| `targetSubmitMs` | positive number | `12` | Target duration in milliseconds for responsive batches |
+| `maxMemoryBytes` | positive number | Device limits | Limit on planned bytes including weights, workspace and history |
+| `tileSize` | `[width, height]` | Automatic | Maximum output region size in multiples of 32 pixels |
+| `dot` | `'unpack' \| 'packed'` | `'unpack'` | Integer convolution kernel variant to benchmark on your device |
+| `layout.pixels` | map from image name to `{ channels, format?, rowStride? }` | float32, three channels for vector inputs, one for scalar inputs, output matches color | `format` is `'float32'` or `'float16'`. `rowStride` is bytes, defaults to the natural row rounded up to four, and must be a multiple of four |
+| `jitter` | `[x, y]` | `[0, 0]` | Rasterizer offset in input pixels, each component in [−0.5, 0.5] |
+| `motionScale` | `[x, y]` | `[1, 1]` | Multiply motion XY componentwise |
+| `depth` | `{ mode: 'linear' }` or `{ mode: 'forward-z' \| 'reverse-z', near, far }` | Linear | Depth interpretation for Temporal |
+| `exposure` or `exposureView` | positive number or single-value image view | Automatic | Set exposure for model input. Automatic exposure estimates once per frame and smooths consecutive automatic estimates in a Temporal sequence. Output stays in the input's radiance units |
+| `frameId`, `previousFrameId` | nonnegative safe integers | Omitted | Check that motion points to the last successful frame |
+| `reset` | boolean | `false` | Run this frame without history |
+| `signal` | `AbortSignal` | Omitted | Cancel pending work |
+| `profile` | boolean | `false` | Return compute-pass times in `gpuSubmitMs` when the device provides timestamps |
+
+Each prepared workspace reports its planned `memory`. A run reports the number of regions and submissions, wall time and longest submission duration. Tiling can reduce workspace memory and add work where regions overlap. Full input, output and history surfaces must still fit GPU storage binding limits. Host arrays and texture inputs may require additional staging buffers.
 
 ## Performance
 

@@ -1,3 +1,4 @@
+import { scopedGPUWork } from './gpuErrorScope.js';
 import type { DefaultGPUTilePlanner } from './defaultGPUTilePlanner.js';
 import { tileInputShapes } from './defaultGPUTilePlanner.js';
 import type { ResolvedRoute } from './denoiserConfig.js';
@@ -274,15 +275,11 @@ export class DenoiseRun<T extends DenoiseImage> {
    * concurrent work on the device cannot pop them.
    */
   private _scoped<R>(submit: () => R): R {
-    const device = this._session.device;
-    device.pushErrorScope('out-of-memory');
-    device.pushErrorScope('validation');
+    const scopes: Promise<GPUError | null>[] = [];
     try {
-      return submit();
+      return scopedGPUWork(this._session.device, scopes, submit);
     } finally {
-      const validation = device.popErrorScope();
-      const memory = device.popErrorScope();
-      this._gpuErrors.push(validation.catch(() => null), memory.catch(() => null));
+      for (const scope of scopes) this._gpuErrors.push(scope.catch(() => null));
     }
   }
 

@@ -198,6 +198,34 @@ OIDN_LIBRARY=/absolute/path/to/libOpenImageDenoise.dylib node benchmarks/mac-per
 
 When one case is slower in every column, OIDN Metal included, remeasure only that case, for example `--models large --sizes 720p`.
 
+### OIDN 3 Viewport checks
+
+Use the Spatial and Temporal files pinned in the [weights table](../README.md#oidn-3-viewport). The browser check compares the packed and unpacked convolution variants, responsive and throughput submissions, and, with `--large`, whole-frame and tiled Temporal output. It also exercises GPU buffers, a texture input, binary16 and frame reset.
+
+```bash
+export OIDN_VIEWPORT_SPATIAL=/path/to/rtvsd_col_alb_nrm_i8.tza
+export OIDN_VIEWPORT_TEMPORAL=/path/to/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza
+
+npm run build
+node scripts/viewportGpuCheck.mjs --large
+cargo test --manifest-path native/Cargo.toml --test viewport_gpu -- --ignored --nocapture
+python3 scripts/viewport-reference.py "$OIDN_VIEWPORT_SPATIAL" .native-build/viewport-spatial.npz --capture
+python3 scripts/viewport-reference.py "$OIDN_VIEWPORT_TEMPORAL" .native-build/viewport-temporal.npz --capture
+```
+
+The independent NumPy reference emits both fixture frames. Use `--capture` to include the integer convolution accumulators, activations and decoded head features. The Chrome and Rust checks write the complete fixture outputs to the file named by `OIDN_VIEWPORT_GPU_SAMPLES`, when set.
+
+On macOS the C++ consumer compares the blocking host-memory C API with imported Metal buffer submissions using external events. Run it against the built package.
+
+```bash
+npm run native:build
+c++ -std=c++17 -fobjc-arc -I .native-build/package/include \
+  native/tests/viewport_metal.mm -L .native-build/package/lib \
+  -Wl,-rpath,"$PWD/.native-build/package/lib" -loidn_webgpu \
+  -framework Foundation -framework Metal -o .native-build/viewport-metal
+MTL_DEBUG_LAYER=1 .native-build/viewport-metal "$OIDN_VIEWPORT_SPATIAL" "$OIDN_VIEWPORT_TEMPORAL"
+```
+
 ### Native Metal interoperability checks
 
 On macOS, `native/examples/metal_interop.rs` validates importing a host Metal device and private image buffers through the Rust and GPU C APIs. Native Metal kernels produce inputs and consume denoised outputs on separate queues; image pixels stay on the GPU. The CPU inspects only per-pixel validation flags after execution.
@@ -367,9 +395,9 @@ Windows builds use PowerShell to keep Git Bash's `link.exe` out of the MSVC link
 | File | Audience | Keep in sync with |
 | --- | --- | --- |
 | `README.md` | Everyone; npm package page | Runtimes, weights table, doc index |
-| `docs/web.md` | Browser API users | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseRun.ts`, `src/tileScheduler.ts`, `package.json` `exports` |
+| `docs/web.md` | Browser API users | `src/main.ts`, `src/advanced.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`, `src/denoiseRun.ts`, `src/tileScheduler.ts`, `src/viewport/browser.ts`, `package.json` `exports` |
 | `docs/migration-0.7.md` | Browser users upgrading from 0.6 | Deprecated forms in `src/main.ts`, `src/UNet.ts`, `src/denoiserConfig.ts`; `src/deprecation.ts`; `CHANGELOG.md` `[Unreleased]` |
-| `native/README.md` | Rust, C and C++ users; also shipped as the package README | `native/src/denoiser.rs`, `native/src/gpu_capi/`, `native/include/`, `scripts/native-build.mjs` |
+| `native/README.md` | Rust, C and C++ users; also shipped as the package README | `native/src/denoiser.rs`, `native/src/viewport.rs`, `native/src/gpu_capi/`, `native/include/`, `scripts/native-build.mjs` |
 | `native/examples/gpu-integration.md` | C API hosts adapting an existing renderer; shipped with native examples | `native/include/oidn_webgpu_gpu.h`, platform headers and native host examples |
 | `native/examples/gpu-integration.md#windows-cuda-adapter` | CUDA renderer developers | `native/include/oidn_webgpu_cuda.hpp`, `native/cuda/`, `native/examples/cuda_dx12_gpu.cu` |
 | `native/include/oidn_webgpu_*.hpp` | C++ GPU hosts | Common handle ownership and platform import helpers; mirrored by native examples |

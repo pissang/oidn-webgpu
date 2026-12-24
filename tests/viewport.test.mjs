@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { HostTensor, parseTZA, TensorDesc } from '../lib/tza.js';
+import {
+  initialViewportHistory, normalizeFrameLayout, viewportFrameConstants, viewportRoles
+} from '../lib/viewport/frame.js';
+import { validateViewportModel, VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL } from '../lib/viewport/model.js';
+import { planViewportFrame } from '../lib/viewport/plan.js';
+import { recordViewportPacket } from '../lib/native/program.js';
+
+function archive(entries, version = 3) {
+  const bytes = new Uint8Array(4096);
+  const view = new DataView(bytes.buffer);
+  let at = 0;
+  const u8 = v => { view.setUint8(at, v); at += 1; };
+  const u16 = v => { view.setUint16(at, v, true); at += 2; };
+  const u32 = v => { view.setUint32(at, v, true); at += 4; };
+  const u64 = v => { view.setBigUint64(at, BigInt(v), true); at += 8; };
+  const str = v => { bytes.set(new TextEncoder().encode(v), at); at += v.length; };
+  u16(0x41d7);
+  u8(version);
+  u8(0);
+  u64(32);
+  at = 32;
+  u32(entries.length);
+  for (const { name, type = 'b', compression = 0, offset = 12, size = 1, dims = [1], layout = 'x' } of entries) {
+    u16(name.length);
+    str(name);
+    u8(dims.length);
+    dims.forEach(u32);
+    str(layout);
+    str(type);
+    if (version === 3) u8(compression);
+    u64(offset);
+    if (version === 3) u64(size);
+  }
+  return bytes.slice(0, at).buffer;
+}
+
+test('TZA v3 preserves signed and unsigned bytes and rejects malformed table entries', () => {
+  const signed = { name: 'signed' };
+  assert.equal(parseTZA(archive([signed])).get('signed').desc.dataType, 'Int8');
+  assert.equal(parseTZA(archive([{ name: 'unsigned', type: 'B' }])).get('unsigned').desc.dataType, 'UInt8');
+  assert.equal(parseTZA(archive([{ name: 'float', type: 'f' }], 2)).get('float').desc.dataType, 'Float32');
+  assert.throws(() => parseTZA(archive([signed], 2)), /data type/);
+  assert.throws(() => parseTZA(archive([signed, signed])), /duplicate/);
+  for (const [changes, message] of [
+    [{ compression: 1 }, /compression/],
+    [{ offset: 2n ** 53n }, /safe integer range/],
+    [{ offset: 0xffffffff }, /blob range/],
+    [{ size: 2 }, /byte size/],
+    [{ dims: [0] }, /dimension/],
+    [{ dims: [0x40000000, 0x40000000, 3, 3], layout: 'oihw' }, /byte size/],
+    [{ layout: 'y' }, /layout/]
+  ]) {
+    assert.throws(() => parseTZA(archive([{ ...signed, ...changes }])), message);
+  }
+  assert.throws(() => parseTZA(archive([signed]).slice(0, -1)), /Truncated/);
+});
+
+function tensorsFor(spec) {
+  const weights = new Map();
+  function add(name, dims, dtype, scalar) {
+    const desc = new TensorDesc();
+    desc.dims = dims;
+    desc.paddedDims = [...dims];
+    desc.layout = dims.length === 1 ? 'x' : 'oihw';
+    desc.dataType = dtype;
+    const data = new Uint8Array(desc.getByteSize());
+    if (scalar !== undefined) new DataView(data.buffer).setFloat32(0, scalar, true);
+    weights.set(name, new HostTensor(desc, data));
+  }
+  function conv({ name, input, output, kernel, dtype }) {
+    add(name + '.weight', [output, input, kernel, kernel], dtype);
+    add(name + '.bias', [output], 'Float32');
+    if (dtype === 'Int8') add(name + '.scale', [output], 'Float32');
+  }
+  spec.embed.forEach(conv);
+  for (const block of spec.blocks) {
+    conv(block.spatial);
+    if (block.expand) conv(block.expand);
+    if (block.project) {
+      conv(block.project);
+      add(block.project.name + '.residual_scale', [1], 'Float32', .5);
+    }
+    if (block.head) conv(block.head.conv);
+    if (block.skip) {
+      add(block.skip.up, [1], 'Float32', 1);
+      add(block.skip.skip, [1], 'Float32', 1);
+    }
+  }
+  if (spec.kind === 'temporal') {
+    add('accum_scale', [1], 'Float32', 1);
+    add('disocclusion_threshold', [1], 'Float32', .02);
+  }
+  return weights;
+}
+
+const limits = {
+  maxBufferSize: 512 * 1024 ** 2,
+  maxStorageBufferBindingSize: 128 * 1024 ** 2,
+  maxStorageBuffersPerShaderStage: 8,
+  maxComputeWorkgroupsPerDimension: 65535,
+  maxComputeInvocationsPerWorkgroup: 256,
+  maxComputeWorkgroupSizeX: 256,
+  maxComputeWorkgroupSizeY: 256
+};
+
+test('Viewport validates both model topologies and accounts for persistent and reusable storage', () => {
+  for (const [spec, count] of [[VIEWPORT_SPATIAL, 109], [VIEWPORT_TEMPORAL, 111]]) {
+    const tensors = tensorsFor(spec);
+    assert.equal(tensors.size, count);
+    const model = validateViewportModel(tensors);
+    const output = spec.kind === 'temporal' ? [143, 95] : [65, 45];
+    const layout = normalizeFrameLayout(spec.kind, [65, 45], output, new Map());
+    const plan = planViewportFrame(model, layout, limits);
+    assert.equal(plan.regions, 1);
+    assert.equal(plan.memory.total, plan.memory.weights + plan.memory.history + plan.memory.scratch);
+    assert.ok(plan.slots.some(slot => slot.values.length > 1));
+    assert.equal(plan.jobs.at(-1).label, 'output');
+    assert.equal(plan.persistent.filter(item => item.history).length, spec.kind === 'temporal' ? 8 : 0);
+    assert.throws(() => planViewportFrame(model, layout, limits, { maxMemoryBytes: 64 }), /need/);
+    tensors.delete('dec0.fe_conv.scale');
+    assert.throws(() => validateViewportModel(tensors), /dec0.fe_conv.scale/);
+  }
+});
+
+test('Viewport validates both shape and per-frame inputs at their boundaries', () => {
+  const normalize = (kind, input, output) => normalizeFrameLayout(kind, input, output, new Map());
+  assert.throws(() => normalize('spatial', [31, 17], [32, 17]), /must match/);
+  assert.throws(() => normalize('temporal', [5, 6], [18, 18]), /between/);
+  assert.deepEqual(normalize('temporal', [5, 6], [17, 19]).output, [17, 19]);
+  assert.equal(viewportRoles('temporal').length, 7);
+  const layout = normalizeFrameLayout('spatial', [3, 3], [3, 3], new Map([
+    ['color', { channels: 1, format: 'float16' }],
+    ['output', { channels: 1, format: 'float16' }]
+  ]));
+  assert.equal(layout.pixels.output.bytes, 24);
+  const start = initialViewportHistory();
+  const first = viewportFrameConstants({ jitter: [.25, -.25], frameId: 5 }, start, false);
+  assert.equal(first.next.parity, 1);
+  assert.deepEqual([...new Float32Array(first.bytes.buffer)].slice(0, 4), [.25, -.25, 0, 0]);
+  assert.throws(() => viewportFrameConstants({ previousFrameId: 6 }, first.next, false), /last successful/);
+  const next = viewportFrameConstants({
+    previousFrameId: 5, motionScale: [2, 3], depth: { mode: 'reverse-z', near: .25, far: Infinity }
+  }, first.next, false);
+  assert.deepEqual([...new Float32Array(next.bytes.buffer)], [0, 0, 2, 3, .25, -.25, 0, .25, 0, 0, 5, 1]);
+  assert.throws(() => viewportFrameConstants({ exposure: 2 }, start, true), /one/);
+  assert.throws(() => viewportFrameConstants({ jitter: [.6, 0] }, start, false), /jitter/);
+});
+
+test('Viewport recorder returns an error packet for mismatched config and unsupported weights', () => {
+  const packet = recordViewportPacket(new Uint8Array(archive([{ name: 'test' }])), new Uint8Array(4));
+  const view = new DataView(packet.buffer);
+  assert.equal(view.getUint32(0, true), 0x4f525245);
+  const message = new TextDecoder().decode(packet.subarray(8, 8 + view.getUint32(4, true)));
+  assert.match(message, /Unsupported Viewport config version/);
+});

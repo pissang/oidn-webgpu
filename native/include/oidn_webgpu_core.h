@@ -25,6 +25,7 @@ void oidnw_core_init(void);
 
 /* Validates weights without a GPU. The returned little-endian u32 packet is
  * magic 0x4c444f4d, version 1, input image count (color, albedo, normal).
+ * Viewport returns version 2 and model kind (1 Spatial, 2 Temporal).
  * Failures use the same ERRO packet as recording. Reset after copying it. */
 void oidnw_core_inspect_model(const uint8_t *weights, size_t weights_size,
   const uint8_t **result, size_t *result_size);
@@ -112,6 +113,37 @@ void oidnw_core_record_network(const uint8_t *weights, size_t weights_size,
 void oidnw_core_reset(void);
 /* Frees unreachable scriptc heap memory. */
 void oidnw_core_collect(void);
+
+/*
+ * Records an OIDN 3 Viewport frame. Version 3 config consists of u32 words:
+ *   version, input width/height, output width/height, max buffer bytes,
+ *   max storage binding bytes, max storage bindings per stage, max dispatch
+ *   groups per dimension, max workgroup invocations/X/Y, memory budget bytes,
+ *   output tile width/height, packed integer dot flag. Zero budget uses
+ *   device limits, zero tile width/height selects automatic tiling.
+ *   Then (channels, format: 0 float32 or 1 float16, row stride bytes) per
+ *   input AOV, followed by output and exposure. Zero stride rounds up to 4.
+ *   Spatial AOVs: color, albedo, normal. Temporal AOVs: color, diffuse albedo,
+ *   specular albedo, normal, roughness, depth, motion.
+ *
+ * Replay uses the version 2 program structure with version word 3, the same
+ * META section, and the following trailing u32 words:
+ *   0x54505756 (VWPT), kind (1 Spatial, 2 Temporal), input width/height,
+ *   history pair count, then read/write buffer ids per pair, planned bytes
+ *   (low and high words), largest binding bytes.
+ * Bind the exposure view as the last input, using a dummy view when absent.
+ * Bind groups describe the first parity. For the alternate parity, exchange
+ * the two buffer ids of every history pair. Exchange parity after a successful
+ * frame. Each temporal sequence needs its own history and workspace.
+ * Copy these 12 f32 frame constants at the recorded frame buffer before each
+ * encode: jitter X/Y, motion scale X/Y, previous jitter X/Y, hardware depth
+ * m22/m32 for depth=m32/(hardwareDepth-m22), scalar exposure (0 estimates),
+ * GPU exposure flag, depth mode (0 linear, 1 reverse Z, 2 forward Z) plus 4 if
+ * history is valid, previous automatic exposure flag. Use zero motion scale
+ * and clear the history-valid and previous-exposure flags on the first frame.
+ */
+void oidnw_core_record_viewport(const uint8_t *weights, size_t weights_size,
+  const uint8_t *config, size_t config_size, const uint8_t **program, size_t *program_size);
 
 #ifdef __cplusplus
 }

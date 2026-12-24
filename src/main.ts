@@ -3,6 +3,19 @@ import type { DenoiserOptions } from './UNet.js';
 import { initWebGPUBackend } from './backend.js';
 import * as advanced from './advanced.js';
 import { warnDeprecated } from './deprecation.js';
+import { readDenoiserWeights } from './viewport/browser.js';
+import { tzaVersion } from './tza.js';
+
+export { loadViewportDenoiser } from './viewport/browser.js';
+export type {
+  PreparedViewport, SpatialViewportDenoiser, TemporalViewportDenoiser, ViewportDenoiser,
+  ViewportFrame, ViewportImage, ViewportInputImage, ViewportOptions, ViewportResult, ViewportSequence
+} from './viewport/browser.js';
+export type { ViewportTextureImage } from './viewport/texture.js';
+export type {
+  ViewportAOV, ViewportDepth, ViewportFormat, ViewportFrameLayout, ViewportFrameParams,
+  ViewportPixelLayout, ViewportRole, ViewportSize
+} from './viewport/frame.js';
 
 export { Denoiser };
 export type {
@@ -62,6 +75,7 @@ export type UNet = Denoiser;
 export type DenoiserSource = string | URL | ArrayBuffer | Uint8Array;
 
 async function createDenoiser(tzaBuffer: ArrayBuffer, options: DenoiserOptions = {}) {
+  if (tzaVersion(tzaBuffer) === 3) throw new Error('OIDN 3 Viewport weights require loadViewportDenoiser');
   const { device: sharedDevice, ...rest } = options;
   const device = sharedDevice ?? await initWebGPUBackend();
   const tensors = advanced.parseTZA(tzaBuffer);
@@ -70,32 +84,12 @@ async function createDenoiser(tzaBuffer: ArrayBuffer, options: DenoiserOptions =
   return denoiser;
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
-    return bytes.buffer;
-  }
-  // Copy only the view's bytes: Buffer#slice in Node shares memory instead of copying.
-  return new Uint8Array(bytes).buffer as ArrayBuffer;
-}
-
 /**
  * Loads TZA weights, validates them and compiles the shape-independent
  * shaders. A string or URL is fetched; a non-OK HTTP status rejects.
  */
 export async function loadDenoiser(source: DenoiserSource, options?: DenoiserOptions): Promise<Denoiser> {
-  let buffer: ArrayBuffer;
-  if (typeof source === 'string' || source instanceof URL) {
-    const response = await fetch(source);
-    if (!response.ok) {
-      throw new Error(`Failed to load denoiser weights from ${String(source)}: HTTP ${response.status}`);
-    }
-    buffer = await response.arrayBuffer();
-  } else if (source instanceof Uint8Array) {
-    buffer = toArrayBuffer(source);
-  } else {
-    buffer = source;
-  }
-  return createDenoiser(buffer, options);
+  return createDenoiser(await readDenoiserWeights(source), options);
 }
 
 type InitArgs =

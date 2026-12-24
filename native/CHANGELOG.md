@@ -4,6 +4,9 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+- Add [OIDN 3 Viewport](https://github.com/pissang/oidn-webgpu/blob/main/native/README.md#oidn-3-viewport) to Rust, the core planner, and C/C++ CPU and GPU APIs. Spatial is single-frame. Temporal carries history across frames and supports 1× to 3× output.
+- C and C++ headers require C ABI 3.2.0 or later within major 3. Existing C clients built against older ABI 3 headers remain compatible.
+
 ## [0.3.0] - 2026-12-14
 
 ### Breaking changes and migration

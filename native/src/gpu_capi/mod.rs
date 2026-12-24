@@ -3,6 +3,8 @@
 mod dx12;
 mod ledger;
 mod metal;
+mod viewport;
+pub use viewport::*;
 pub use dx12::{
     Dx12DeviceDesc, oidnw_gpu_buffer_import_dx12, oidnw_gpu_device_create_dx12,
     oidnw_gpu_dx12_device_desc_default, oidnw_gpu_sync_import_dx12,
@@ -334,7 +336,7 @@ struct PreparedInner {
     gate: Mutex<PreparedData>,
 }
 struct Pending {
-    _prepared: Arc<PreparedInner>,
+    _prepared: Arc<dyn Send + Sync>,
     _buffers: Vec<Arc<BufferInner>>,
     _waits: Vec<Point>,
     signals: Vec<Point>,
@@ -443,6 +445,66 @@ impl Runtime {
         }
         Ok(())
     }
+    fn submit_commands(&mut self, seq: u64, waits: &[Point], signals: &[Point],
+        encoding: Outcome<wgpu::CommandBuffer>) -> Outcome<()> {
+        let submitted = catch_unwind(AssertUnwindSafe(|| -> Outcome<()> {
+            let command = match encoding {
+                Ok(command) => command,
+                Err(_) => {
+                    // HAL's empty-submit command buffer is not relay-gated on
+                    // Metal. Record a private 4-byte clear to force a normal
+                    // gated CB. No imported images are accessed on this path.
+                    let mut encoder = self
+                        .context
+                        .device
+                        .create_command_encoder(&Default::default());
+                    encoder.clear_buffer(&self.failure_marker, 0, None);
+                    encoder.finish()
+                }
+            };
+            for point in waits {
+                point
+                    .sync
+                    .native
+                    .stage_wait(&self.context.queue, point.value)?;
+            }
+            for point in signals {
+                point
+                    .sync
+                    .native
+                    .stage_signal(&self.context.queue, point.value)?;
+            }
+            self.context.queue.submit([command]);
+            let completed = self.internal_completed.clone();
+            self.context.queue.on_submitted_work_done(move || {
+                completed.fetch_max(seq, Ordering::Release);
+            });
+            Ok(())
+        }));
+        if !matches!(submitted, Ok(Ok(()))) {
+            // A HAL submit may have consumed some or all staged objects.
+            // Keep the Pending record alive and quarantine instead of
+            // guessing whether an external completion will ever arrive.
+            for point in waits.iter().chain(signals) {
+                point.sync.native.unstage(&self.context.queue);
+            }
+            return Err(self
+                .lost("submission outcome is uncertain; external signals may not fire"));
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self) -> Outcome<()> {
+        self.maintain()?;
+        self.healthy()?;
+        self.ledger.next().ok_or_else(|| Failure(
+            OIDNW_ERROR_QUEUE_FULL, "submission queue is full or sequence numbers exhausted".into(),
+        ))?;
+        self.context.backend.check_admission(&self.ledger).map_err(|error| {
+            if error.0 == OIDNW_ERROR_DEVICE_LOST { self.lost(error.1) } else { error }
+        })
+    }
+
     fn status(&self, sequence: u64) -> Outcome<bool> {
         if sequence == 0 || sequence > self.ledger.issued {
             return Err(invalid("unknown submission sequence"));
@@ -1228,25 +1290,7 @@ pub unsafe extern "C" fn oidnw_gpu_submit(
             let mut data = exclusive(&prepared.inner.gate, "prepared handle is busy")?;
             let state = &prepared.inner.state;
             with_runtime(state, |runtime| {
-                runtime.maintain()?;
-                runtime.healthy()?;
-                runtime.ledger.next().ok_or_else(|| {
-                    Failure(
-                        OIDNW_ERROR_QUEUE_FULL,
-                        "submission queue is full or sequence numbers exhausted".into(),
-                    )
-                })?;
-                runtime
-                    .context
-                    .backend
-                    .check_admission(&runtime.ledger)
-                    .map_err(|error| {
-                        if error.0 == OIDNW_ERROR_DEVICE_LOST {
-                            runtime.lost(error.1)
-                        } else {
-                            error
-                        }
-                    })?;
+                runtime.admit()?;
                 let views = bindings(
                     state,
                     prepared.inner.inputs,
@@ -1313,50 +1357,7 @@ pub unsafe extern "C" fn oidnw_gpu_submit(
                 if let Some(error) = &encoding_error {
                     runtime.failed = Some((seq, error.clone()));
                 }
-                let submitted = catch_unwind(AssertUnwindSafe(|| -> Outcome<()> {
-                    let command = match encoding {
-                        Ok(command) => command,
-                        Err(_) => {
-                            // HAL's empty-submit command buffer is not relay-gated on
-                            // Metal. Record a private 4-byte clear to force a normal
-                            // gated CB. No imported images are accessed on this path.
-                            let mut encoder = runtime
-                                .context
-                                .device
-                                .create_command_encoder(&Default::default());
-                            encoder.clear_buffer(&runtime.failure_marker, 0, None);
-                            encoder.finish()
-                        }
-                    };
-                    for point in &waits {
-                        point
-                            .sync
-                            .native
-                            .stage_wait(&runtime.context.queue, point.value)?;
-                    }
-                    for point in &signals {
-                        point
-                            .sync
-                            .native
-                            .stage_signal(&runtime.context.queue, point.value)?;
-                    }
-                    runtime.context.queue.submit([command]);
-                    let completed = runtime.internal_completed.clone();
-                    runtime.context.queue.on_submitted_work_done(move || {
-                        completed.fetch_max(seq, Ordering::Release);
-                    });
-                    Ok(())
-                }));
-                if !matches!(submitted, Ok(Ok(()))) {
-                    // A HAL submit may have consumed some or all staged objects.
-                    // Keep the Pending record alive and quarantine instead of
-                    // guessing whether an external completion will ever arrive.
-                    for point in waits.iter().chain(&signals) {
-                        point.sync.native.unstage(&runtime.context.queue);
-                    }
-                    return Err(runtime
-                        .lost("submission outcome is uncertain; external signals may not fire"));
-                }
+                runtime.submit_commands(seq, &waits, &signals, encoding)?;
                 if let Some(error) = encoding_error {
                     return Err(error);
                 }

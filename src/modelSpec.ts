@@ -1,4 +1,4 @@
-import { HostTensor } from './tza.js';
+import type { FloatDataType, HostTensor } from './tza.js';
 
 /**
  * Versioned, runtime-independent description of an OIDN network.
@@ -85,7 +85,7 @@ export interface UNetModelGraph {
 }
 
 export interface ValidatedUNetModel extends UNetModelGraph {
-  tensorDataType: HostTensor['desc']['dataType'];
+  tensorDataType: FloatDataType;
   convTensors: ReadonlyMap<string, ValidatedConvTensor>;
 }
 
@@ -306,7 +306,7 @@ export function validateUNetModel(
   const convChannels = new Map<string, ModelConvChannels>();
   const producedValues = new Set<string>([spec.input]);
   let inputChannels: number | undefined;
-  let commonDataType: HostTensor['desc']['dataType'] | undefined;
+  let commonDataType: FloatDataType | undefined;
 
   const getChannels = (value: string, nodeId: string) => {
     const channels = channelsByValue.get(value);
@@ -341,6 +341,9 @@ export function validateUNetModel(
         throw new Error(
           `Tensor ${node.bias} has ${bias.desc.dims[0]} channels, expected ${dims[0]}`
         );
+      }
+      if (weight.desc.dataType !== 'Float32' && weight.desc.dataType !== 'Float16') {
+        throw new Error(`Tensor ${node.weight} must have a floating-point data type`);
       }
       if (weight.desc.dataType !== bias.desc.dataType) {
         throw new Error(`Weight and bias dtype differ for ${node.id}`);

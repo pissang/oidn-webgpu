@@ -52,7 +52,16 @@ Pick the weights from what your renderer produces. The same files work in every 
 | `rt_hdr_calb_cnrm_large.tza`                                                     | HDR          | noise-free albedo + normal; slower, higher quality | `{ hdr: true }`                     |
 | `rtlightmap_hdr.tza` ([oidn-weights](https://github.com/RenderKit/oidn-weights)) | HDR lightmap | none                                               | `{ hdr: true, hdrTransfer: 'log' }` |
 
-The model size and auxiliary inputs are read from the file. HDR vs. LDR is not, so set `hdr` to match the weights.
+For the models above, pass `hdr` to match the weights. The library detects the model size and auxiliary inputs from the file.
+
+### OIDN 3 Viewport
+
+| TZA file | Use | Required inputs |
+| --- | --- | --- |
+| [`rtvsd_col_alb_nrm_i8.tza`](https://github.com/RenderKit/oidn-weights/blob/8dbb37d77409ddc85afe581898600b2d6e175358/rtvsd_col_alb_nrm_i8.tza) | Spatial, same-size output | Color, albedo, normal |
+| [`rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza`](https://github.com/RenderKit/oidn-weights/blob/8dbb37d77409ddc85afe581898600b2d6e175358/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza) | Temporal, 1× to 3× output | Color, diffuse and specular albedo, normal, roughness, depth, motion |
+
+Use [the Browser Viewport API](docs/web.md#oidn-3-viewport) or [the Native Viewport API](native/README.md#oidn-3-viewport) with these weights.
 
 ## Documentation
 
@@ -71,7 +80,7 @@ The model size and auxiliary inputs are read from the file. HDR vs. LDR is not, 
 
 ## Examples and users
 
-- Local examples in [`examples/`](examples/), on the current API: run `npm run dev` and open `/examples/basic.html`, `hdr.html`, `auxiliary.html` or `gpu.html`.
+- Run `npm run dev` and open a page in [`/examples/`](examples/). The `viewport.html` example accepts either OIDN 3 TZA file above.
 - [Basic example](https://oidn-web-example.vercel.app/) ([code](https://github.com/pissang/oidn-web-example/blob/main/src/main.js)), built on the earlier `oidn-web` 0.3 API
 - [three-gpu-pathtracer `OIDNDenoiser`](https://github.com/gkjohnson/three-gpu-pathtracer/blob/main/src/webgpu/API.md#oidndenoiser)
 - [Vector to 3D](https://www.figma.com/community/plugin/1264600219316901594/) Figma plugin

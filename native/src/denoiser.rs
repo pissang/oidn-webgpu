@@ -101,8 +101,10 @@ impl Model {
                 0x4c44_4f4d => {}
                 _ => return Err("invalid model metadata".into()),
             }
-            if reader.u32()? != 1 {
-                return Err("unsupported model metadata version".into());
+            match reader.u32()? {
+                1 => {}
+                2 => return Err("OIDN 3 weights require ViewportModel".into()),
+                _ => return Err("unsupported model metadata version".into()),
             }
             match reader.u32()? {
                 count @ 1..=3 => Ok(count as usize),
@@ -1287,6 +1289,7 @@ mod tests {
             label: String::new(),
         };
         let program = Program {
+            viewport: None,
             metadata: None,
             inputs: vec![],
             output: 1,

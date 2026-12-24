@@ -95,7 +95,7 @@ function tensorFloat32Values(tensor: HostTensor): Float32Array {
   return values;
 }
 
-function createMappedBuffer(
+export function createMappedBuffer(
   device: OIDNGPUDevice,
   label: string,
   data: Uint8Array,

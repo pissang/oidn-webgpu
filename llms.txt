@@ -3,8 +3,9 @@
 > Open Image Denoise (OIDN) on WebGPU: GPU denoising of path-traced images in browsers (npm package `oidn-webgpu`) and natively through wgpu (experimental Rust and C APIs). One TypeScript core plans the same WGSL kernels for every runtime.
 
 - Browser minimal API: `loadDenoiser(urlOrBytes, { device?, hdr? })` → `Denoiser`; optional `await denoiser.prepareForImage(width, height)`; `await denoiser.denoise({ color, albedo?, normal? }, { signal?, priority?: 'responsive' | 'throughput', progress?, inputScale?, profile? })` → `{ output, stats: { route, parts, durationMs, submitMs }, profile? }`; `denoiser.dispose()`. `aux` is inferred from the weights. GPUBuffer inputs need `STORAGE | COPY_SRC`; GPU `output.data` is owned by the denoiser and reused by the next call. Low-level tools are in `oidn-webgpu/advanced`. 0.6 forms (`initUNetFromURL`, `UNet`, `tileExecute`, `wholeImage`) are deprecated but still work and log one warning each; `maxTileSize`, `dynamicTile` and `tileOverlap` have no effect; see the migration guide.
+- OIDN 3 Viewport uses `loadViewportDenoiser`, Rust `ViewportModel`, or the C/C++ Viewport APIs. Spatial is single-frame. Temporal supports per-view sequences and 1× to 3× output. See the `#oidn-3-viewport` sections of the Browser and Native guides.
 - Weights (`.tza`) are not bundled. Choose them by inputs: `rt_ldr*` or `rt_hdr*`; `_alb_nrm` / `_calb_cnrm` add albedo + normal; `_small` / `_large` trade speed for quality.
-- Normals: browser inputs are [0, 1]-encoded (`n * 0.5 + 0.5`); native inputs are signed [-1, 1], like OIDN.
+- RT normals are [0, 1]-encoded in the browser and signed in Native. Viewport normals are signed in both runtimes.
 - Native APIs are experimental; the native guide records tested GPU configurations and output validation. Rust hosts must use wgpu `=30.0.1`. Registry crates bundle platform cores; the manual native release workflow publishes GitHub Release assets and the crate after all checks.
 
 ## Docs
@@ -29,6 +30,8 @@
 ## API sources
 
 - [src/main.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/main.ts): public exports, `loadDenoiser` and the deprecated `initUNetFromURL` / `initUNetFromBuffer`
+- [src/viewport/browser.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/viewport/browser.ts): Browser Viewport model, workspace and sequence API
+- [native/src/viewport.rs](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/native/src/viewport.rs): Rust Viewport buffers, frame encoding and submission tokens
 - [src/UNet.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/UNet.ts): `Denoiser`, `DenoiserOptions`, `DenoiseOptions`, `denoise`, `prepareForImage`, runtime info
 - [src/denoiserConfig.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/denoiserConfig.ts): option defaults, deprecated-alias resolution, per-call `priority` and the tiling policy
 - [src/advanced.ts](https://raw.githubusercontent.com/pissang/oidn-webgpu/main/src/advanced.ts): `oidn-webgpu/advanced` low-level exports
