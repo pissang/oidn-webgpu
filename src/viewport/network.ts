@@ -8,8 +8,10 @@ export type ViewportScalarDot = Exclude<ViewportDot, 'matrix'>;
 // Per-channel scale, bias and integer zero-point correction.
 const constantWords = 3;
 
-export function matrixConstants(conv: ViewportConv) {
-  return { ...read('weights', conv.name), type: `array<u32, ${conv.output * constantWords}>` };
+export function matrixConstants(conv: ViewportConv, options: ConvOptions) {
+  const words = conv.output * constantWords;
+  const type = options.headChannels === undefined ? `array<vec4u, ${words / 4}>` : `array<u32, ${words}>`;
+  return { ...read('weights', conv.name), type };
 }
 
 export function packViewportConv(
@@ -91,20 +93,42 @@ fn product(a: u32, w: u32) -> i32 {
 }
 
 export function convBindings(conv: ViewportConv, input: string, options: ConvOptions, dot: ViewportDot) {
-  const weights = dot === 'matrix' ? matrixConstants(conv) : read('weights', conv.name);
+  const weights = dot === 'matrix' ? matrixConstants(conv, options) : read('weights', conv.name);
   const bindings = [read('src', input), weights, write('dst', conv.name + '/out')];
   if (options.residual) bindings.push(read('res', options.residual.value));
   return bindings;
 }
 
-export function quantizeWGSL(conv: ViewportConv, options: ConvOptions, dot: ViewportDot) {
+// Intermediate matrix outputs are four adjacent channels of one pixel.
+// The correction, scale, bias and optional residual all share that grouping.
+function matrixQuantize4(conv: ViewportConv, options: ConvOptions, unsignedInput: boolean) {
+  const words = conv.output / 4;
+  const correction = unsignedInput ? '' : ` + bitcast<vec4i>(weights[${words * 2}u + word])`;
+  const residual = options.residual
+    ? 'value = fma(vec4f(unpack4xU8(res[index])), vec4f(params.residualScale), value);'
+    : '';
+  return /* wgsl */ `
+fn quantize4(accum: vec4i, word: u32, index: u32) -> u32 {
+  let total = accum${correction};
+  let scale = bitcast<vec4f>(weights[word]);
+  let bias = bitcast<vec4f>(weights[${words}u + word]);
+  var value = fma(vec4f(total), scale, bias);
+  ${residual}
+  return pack4xU8(vec4u(round(clamp(value, vec4f(0.0), vec4f(255.0)))));
+}`;
+}
+
+export function quantizeWGSL(
+  conv: ViewportConv, options: ConvOptions, dot: ViewportDot, unsignedInput = dot === 'unpack'
+) {
+  if (dot === 'matrix' && options.headChannels === undefined) return matrixQuantize4(conv, options, unsignedInput);
   const weightsWords = dot === 'matrix' ? 0 : conv.input * conv.output * conv.kernel * conv.kernel / 4;
   const residual = options.residual
     ? `value = fma(f32(codeAt(res[(sy * tensorWidth + sx) * ${conv.output / 4}u + o / 4u], o % 4u)), params.residualScale, value);`
     : '';
   return /* wgsl */ `
 fn quantize(accum: i32, o: u32, sx: u32, sy: u32, tensorWidth: u32) -> u32 {
-  let total = accum ${dot !== 'unpack' ? `+ bitcast<i32>(weights[${weightsWords + conv.output * 2}u + o])` : ''};
+  let total = accum ${!unsignedInput ? `+ bitcast<i32>(weights[${weightsWords + conv.output * 2}u + o])` : ''};
   var value = fma(f32(total), bitcast<f32>(weights[${weightsWords}u + o]), bitcast<f32>(weights[${weightsWords + conv.output}u + o]));
   ${residual}
   return ${options.headChannels !== undefined ? 'e3m4Encode(value)' : 'u32(round(clamp(value, 0.0, 255.0)))'};

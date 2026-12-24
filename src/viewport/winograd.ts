@@ -26,10 +26,10 @@ function patchSource(input: number, component: string, shaderF16: boolean) {
   const vector = shaderF16 ? 'vec4h' : 'vec4f';
   const helpers = /* wgsl */ `
 fn sampleValue(p: vec2i, k: u32) -> ${vector} {
-  var word = 0u;
-  if (all(p >= vec2i(0)) && p.x < i32(params.tensorWidth) && p.y < i32(params.tensorHeight)) {
-    word = src[(u32(p.y) * params.tensorWidth + u32(p.x)) * ${input / 4}u + k];
-  }
+  let size = vec2i(i32(params.tensorWidth), i32(params.tensorHeight));
+  let q = vec2u(clamp(p, vec2i(0), size - vec2i(1)));
+  let sample = src[(q.y * params.tensorWidth + q.x) * ${input / 4}u + k];
+  let word = select(0u, sample, all(vec2i(q) == p));
   return ${vector}(unpack4xI8(word ^ 0x80808080u));
 }
 `;
@@ -120,31 +120,23 @@ function matrixProducts(input: number, config: ViewportMatrix) {
 }
 
 function inverseSource(output: number, outputs: number) {
-  // At most nine exact partial sums contribute to each result. Converting
-  // before the inverse keeps their sum exact even if it exceeds 2^24.
-  const vertical = range(2).map(x => {
-    const column = range(4).map(y => `h${y}_${x}[j]`);
-    return inverse(column).map((v, y) =>
-      `codes${2 * y + x}[j] = quantize((${v}) >> 2u, c + j, x, y, params.tensorWidth);`).join('\n      ');
-  });
-  const stores = range(4).map(i => {
-    const x = `x + ${i % 2}u`;
-    const y = `y + ${i >> 1}u`;
-    return `if (${x} < params.tensorWidth && ${y} < params.tensorHeight) {
-      dst[((${y}) * params.tensorWidth + ${x}) * ${output / 4}u + c / 4u] = pack4xU8(codes${i});
-    }`;
+  // Convert the partial sums to i32 before the inverse. The intermediate
+  // sums of up to nine coefficients can exceed the exact range of f32.
+  const stores = range(2).map(x => {
+    const column = range(4).map(y => `h${y}_${x}`);
+    return inverse(column).map((v, y) => /* wgsl */ `
+    if (x + ${x}u < params.tensorWidth && y + ${y}u < params.tensorHeight) {
+      let index = ((y + ${y}u) * params.tensorWidth + x + ${x}u) * ${output / 4}u + word;
+      dst[index] = quantize4((${v}) >> vec4u(2u), word, index);
+    }`).join('');
   });
   return /* wgsl */ `
   if (lane < ${tiles * outputs / 4}u) {
     let p = lane / ${outputs / 4}u;
     let x = ((start % params.tileWidth) + p) * 2u;
     let y = py * 2u;
-    let c = firstChannel + lane % ${outputs / 4}u * 4u;
-    var codes0: vec4u; var codes1: vec4u; var codes2: vec4u; var codes3: vec4u;
-    for (var j = 0u; j < 4u; j++) {
-      ${vertical.join('\n      ')}
-    }
-    ${stores.join('\n    ')}
+    let word = firstChannel / 4u + lane % ${outputs / 4}u;
+    ${stores.join('')}
   }`;
 }
 
@@ -167,7 +159,7 @@ export function winogradJobs(
   const bindings = [
     { ...read('patches', work), type: `array<${component}>` },
     { ...read('expanded', conv.name + '/matrix'), type: `array<${component}, ${coefficients * conv.input * conv.output}>` },
-    matrixConstants(conv), write('dst', conv.name + '/out')
+    matrixConstants(conv, options), write('dst', conv.name + '/out')
   ];
   const body = /* wgsl */ `
   let start = id.y * params.tileWidth + (px / ${conv.output / outputs}u) * ${tiles}u;

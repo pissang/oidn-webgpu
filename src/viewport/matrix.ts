@@ -11,6 +11,10 @@ import {
 // one row at a time so that the result scratch stays at 16 x 32 floats.
 const width = 16;
 const height = 2;
+// Stage one complete pixel per lane. A vec4u read supplies 16 unsigned
+// channels, so two 8-wide products share each pair of barriers.
+const pointDepth = 16;
+
 // Bound each dispatch for paced execution while keeping enough groups
 // in flight to amortize dispatch overhead on pointwise layers.
 const dispatchWork = 4096e6;
@@ -31,12 +35,44 @@ export function selectViewportMatrix(config: NativeSubgroupMatrixConfig, limits:
   const batch = wide ? winogradCoefficients / 2 : winogradCoefficients;
   const threads = (transform ? subgroups : 1) * config.subgroupSize;
   const componentBytes = config.componentType === 'f16' ? 2 : 4;
-  const direct = (width + 2) * (height + 2) * config.size * componentBytes + width * directOutputs * 4;
+  const halo = (width + 2) * (height + 2) * config.size;
+  const direct = Math.max(halo, width * height * pointDepth) * componentBytes + width * directOutputs * 4;
   const sums = transform ? batch * winogradTile * outputs * 4 : 0;
   if (config.resultType !== 'f32' || (transform && threads < winogradTile * outputs / 4) ||
       threads > capacity || Math.max(direct, sums) > limits.maxComputeWorkgroupStorageSize ||
       limits.maxStorageBuffersPerShaderStage < 5) return undefined;
   return { ...config, winograd: { subgroups, outputs, batch } };
+}
+
+function pointChunks(input: number, config: NativeSubgroupMatrixConfig, multiply: string) {
+  const unpack = Array.from({ length: pointDepth / 4 }, (_, i) => /* wgsl */ `
+    {
+      let v = vec4<${config.componentType}>(unpack4xU8(words[${i}]));
+      let base = lane * ${pointDepth}u + ${i * 4}u;
+      aTile[base] = v.x;
+      aTile[base + 1u] = v.y;
+      aTile[base + 2u] = v.z;
+      aTile[base + 3u] = v.w;
+    }`).join('');
+  const products = Array.from({ length: pointDepth / config.size }, (_, i) => /* wgsl */ `
+    {
+      let chunk = step * ${pointDepth / config.size}u + ${i}u;
+      let aTileBase = ${i * config.size}u;
+      ${multiply}
+    }`).join('');
+  // Padded lanes still participate in the matrix operations. Replicate the
+  // last valid input on each axis and discard those lanes at the store.
+  return /* wgsl */ `
+  let sx = min(firstX + lane % ${width}u, tensorWidth - 1u);
+  let sy = min(firstY + lane / ${width}u, tensorHeight - 1u);
+  let pixelBase = (sy * tensorWidth + sx) * ${input / pointDepth}u;
+  for (var step = 0u; step < ${input / pointDepth}u; step++) {
+    let words = src[pixelBase + step];
+    ${unpack}
+    workgroupBarrier();
+    ${products}
+    workgroupBarrier();
+  }`;
 }
 
 export function matrixConvJobs(
@@ -49,6 +85,10 @@ export function matrixConvJobs(
   const taps = conv.kernel * conv.kernel;
   const haloWidth = m + conv.kernel - 1;
   const fragments = n / edge;
+  // Even the largest unsigned partial sum must be exact in f32.
+  const point = taps === 1 && config.subgroupSize === m * height && pointDepth % edge === 0 &&
+    conv.input % pointDepth === 0 && conv.input * 255 * 128 <= 2 ** 24;
+  const depth = point ? pointDepth : edge;
   const kWords = edge / 4;
   const inputWords = conv.input / 4;
   const radius = conv.kernel >> 1;
@@ -67,7 +107,7 @@ export function matrixConvJobs(
   const columns = m / edge;
   const blocks = columns * height;
   const accumulators = Array.from({ length: fragments * blocks }, (_, i) => declare(`sum${i}`)).join('\n  ');
-  const aWords = haloWidth * (height + conv.kernel - 1) * kWords;
+  const aWords = haloWidth * (height + conv.kernel - 1) * depth / 4;
   const aRead = /* wgsl */ `
       let pixel = i / ${kWords}u;
       let tx = i32(firstX) + i32(pixel % ${haloWidth}u) - ${radius};
@@ -90,7 +130,7 @@ export function matrixConvJobs(
       const acc = 'sum' + (j * fragments + i);
       return `${acc} = ${multiplyAdd}(a${j}, b${i}, ${acc});`;
     }).join('\n      ');
-    return `let a${j} = ${load(left, 'aTile', `aTileBase + (tile + ${offset}u) * ${edge}u`, `${edge}u`)};
+    return `let a${j} = ${load(left, 'aTile', `aTileBase + (tile + ${offset}u) * ${depth}u`, `${depth}u`)};
       ${ops}`;
   }).join('\n      ');
   const multiply = /* wgsl */ `
@@ -100,20 +140,18 @@ export function matrixConvJobs(
   `;
   const multiplyTaps = taps === 1 ? `let tap = 0u; ${multiply}`
     : `for (var tap = 0u; tap < ${taps}u; tap++) { ${multiply} }`;
-  const chunks = subgroupMatrixChunkLoop(inputWords / kWords, [
-    { array: 'aTile', vectors: aWords, read: aRead }
-  ], multiplyTaps, threads, `vec4<${component}>`, component, false);
+  const chunks = point ? pointChunks(conv.input, config, multiplyTaps)
+    : subgroupMatrixChunkLoop(inputWords / kWords, [
+      { array: 'aTile', vectors: aWords, read: aRead }
+    ], multiplyTaps, threads, `vec4<${component}>`, component, false);
   const emit = head === undefined ? /* wgsl */ `
-    let word = i % ${groupsOfWords}u;
-    let c = firstChannel + word * 4u;
-    if (x < tensorWidth && y < tensorHeight && c < ${conv.output}u) {
-      let base = p * ${n}u + word * 4u;
-      let codes = vec4u(
-        quantize(i32(cTile[base]), c, x, y, tensorWidth),
-        quantize(i32(cTile[base + 1u]), c + 1u, x, y, tensorWidth),
-        quantize(i32(cTile[base + 2u]), c + 2u, x, y, tensorWidth),
-        quantize(i32(cTile[base + 3u]), c + 3u, x, y, tensorWidth));
-      dst[(y * tensorWidth + x) * ${wordsPerPixel}u + c / 4u] = packCodes(codes);
+    let offset = i % ${groupsOfWords}u;
+    let word = firstChannel / 4u + offset;
+    if (x < tensorWidth && y < tensorHeight && word < ${wordsPerPixel}u) {
+      let base = p * ${n}u + offset * 4u;
+      let sums = vec4f(cTile[base], cTile[base + 1u], cTile[base + 2u], cTile[base + 3u]);
+      let index = (y * tensorWidth + x) * ${wordsPerPixel}u + word;
+      dst[index] = quantize4(vec4i(sums), word, index);
     }
   ` : /* wgsl */ `
     let phase = i % 4u;
@@ -164,8 +202,9 @@ export function matrixConvJobs(
   const helpers = /* wgsl */ `
 var<workgroup> aTile: array<${component}, ${aWords * 4}>;
 var<workgroup> cTile: array<f32, ${m * n}>;
-` + e3m4WGSL + quantizeWGSL(conv, options, 'matrix');
+` + e3m4WGSL + quantizeWGSL(conv, options, 'matrix', point);
   const bindings = convBindings(conv, input, options, 'matrix');
+  if (point) bindings[0].type = 'array<vec4u>';
   bindings.push({ name: 'expanded', value: conv.name + '/matrix', type: `array<${component}, ${panelSize}>` });
   const wgslExtensions = (component === 'f16' ? 'enable f16;\n' : '') + extensions;
   const jobs: ShaderJob[] = [];

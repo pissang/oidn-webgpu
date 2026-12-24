@@ -126,10 +126,11 @@ export const e3m4WGSL = /* wgsl */ `
 fn e3m4Encode(units: f32) -> u32 {
   let magnitude = clamp(abs(units), 0.0, 1984.0);
   let sign = (bitcast<u32>(units) >> 24u) & 128u;
-  if (magnitude < 32.0) { return sign | u32(round(magnitude)); }
-  let power = (bitcast<u32>(magnitude) >> 23u) - 127u;
-  let step = f32(1u << (power - 4u));
-  return sign | min(127u, (power - 4u) * 16u + u32(round(magnitude / step)));
+  // Values below 32 have unit spacing. Above that, each binade
+  // doubles the step while retaining four mantissa bits.
+  let shift = max(131u, bitcast<u32>(magnitude) >> 23u) - 131u;
+  let inverseStep = bitcast<f32>((127u - shift) << 23u);
+  return sign | min(127u, shift * 16u + u32(round(magnitude * inverseStep)));
 }
 fn e3m4Decode(code: u32) -> f32 {
   let exponent = (code >> 4u) & 7u;
