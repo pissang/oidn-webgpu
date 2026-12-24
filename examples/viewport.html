@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OIDN 3 Viewport</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #151821; color: #f1f3f9; }
+    body { max-width: 64rem; margin: 0 auto; padding: 3rem 1.25rem; }
+    h1 { margin: 0 0 1.5rem; font-size: clamp(1.8rem, 5vw, 3rem); }
+    .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 1rem; }
+    label { display: grid; gap: .4rem; }
+    input, select, button { font: inherit; }
+    button, select { padding: .5em .75em; }
+    #status { min-height: 1.5em; color: #b8c3db; }
+    .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; }
+    figure { margin: 0; }
+    canvas { width: 100%; aspect-ratio: 8 / 5; background: #1d2330; image-rendering: pixelated; display: block; }
+    figcaption { margin: .5em 0 .75em; font-size: .9rem; color: #d3daea; }
+  </style>
+</head>
+<body>
+  <h1>OIDN 3 Viewport</h1>
+  <div class="controls">
+    <label>Model type<select id="model-type"><option value="spatial">Spatial</option><option value="temporal">Temporal</option></select></label>
+    <label>Viewport model weights<input id="weights" type="file" accept=".tza"></label>
+    <label>Output scale<select id="scale" disabled>
+      <option value="1">1×</option><option value="1.5" selected>1.5×</option>
+      <option value="2">2×</option><option value="3">3×</option>
+    </select></label>
+    <button id="next" type="button" disabled>Next frame</button>
+    <button id="reset" type="button" disabled>Reset history</button>
+  </div>
+  <p id="status" role="status">Choose Spatial or Temporal Viewport weights.</p>
+  <div class="images">
+    <figure><figcaption>Noisy input</figcaption><canvas id="input" width="160" height="100"></canvas></figure>
+    <figure><figcaption>Denoised output</figcaption><canvas id="output" width="160" height="100"></canvas></figure>
+  </div>
+  <script type="module" src="./viewport.ts"></script>
+</body>
+</html>

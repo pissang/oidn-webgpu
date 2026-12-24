@@ -4,6 +4,9 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 
 ## [Unreleased]
 
+- Add [OIDN 3 Viewport](docs/web.md#oidn-3-viewport) through `loadDenoiser` (Spatial) and `loadTemporalDenoiser` (Temporal). Temporal maintains history per instance and supports 1× to 3× output, automatic resizing and history reset. Viewport accepts float32 and binary16 images, GPU buffers and GPU textures for input and output.
+- Reduce Spatial and Temporal frame time on devices with `shader-f16` or compatible subgroup matrices. The faster paths use more weight memory than [explicit integer modes](docs/web.md#oidn-3-viewport). Resizing or changing the upscale factor reuses existing pipelines when image formats and channel counts stay the same. Repeated texture inputs take less CPU time to submit.
+
 ## [0.7.1] - 2026-12-10
 
 0.7.1 redesigns the browser API around `loadDenoiser`, a `Denoiser` class with a promise-based `denoise` call, and fewer options. The names follow the native `Denoiser` and `DenoiserOptions`. These notes describe the changes from 0.6.2. 0.7.1 supersedes 0.7.0, which is deprecated. Every 0.6 form keeps running and logs a deprecation warning; see [Deprecated](#deprecated) and the [migration guide](docs/migration-0.7.md).

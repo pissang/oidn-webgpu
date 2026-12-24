@@ -45,7 +45,7 @@ const copy = (source, destination) => {
   if (!existsSync(source)) throw new Error(`Missing build output ${source}`);
   copyFileSync(source, destination);
 };
-for (const header of ['oidn_webgpu.h', 'oidn_webgpu_core.h', 'oidn_webgpu_gpu.h', 'oidn_webgpu_metal.h', 'oidn_webgpu_vulkan.h', 'oidn_webgpu_dx12.h', 'oidn_webgpu_gpu.hpp', 'oidn_webgpu_metal.hpp', 'oidn_webgpu_vulkan.hpp', 'oidn_webgpu_dx12.hpp']) {
+for (const header of ['oidn_webgpu.h', 'oidn_webgpu_viewport.hpp', 'oidn_webgpu_core.h', 'oidn_webgpu_gpu.h', 'oidn_webgpu_metal.h', 'oidn_webgpu_vulkan.h', 'oidn_webgpu_dx12.h', 'oidn_webgpu_gpu.hpp', 'oidn_webgpu_metal.hpp', 'oidn_webgpu_vulkan.hpp', 'oidn_webgpu_dx12.hpp']) {
   copy(path.join(root, 'native/include', header), path.join(output, 'include', header));
 }
 for (const library of libraries) copy(path.join(release, library), path.join(output, 'lib', library));

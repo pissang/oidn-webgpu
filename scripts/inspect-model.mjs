@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { parseTZA } from '../lib/tza.js';
+import { parseTZA, tzaVersion } from '../lib/tza.js';
+import { validateViewportModel } from '../lib/viewport/model.js';
 import {
   detectUNetModelSpec,
   validateUNetModel
@@ -34,16 +35,21 @@ const tensorSignature = [...tensors]
 let model;
 let compatibilityError;
 try {
-  const spec = detectUNetModelSpec(tensors);
-  const validated = validateUNetModel(tensors, spec);
-  model = {
-    descriptor: spec.id,
-    family: spec.family,
-    inputChannels: validated.inputChannels,
-    outputChannels: validated.outputChannels,
-    dataType: validated.tensorDataType,
-    receptiveField: spec.receptiveField
-  };
+  if (tzaVersion(arrayBuffer) === 3) {
+    const { spec } = validateViewportModel(tensors);
+    model = { family: 'oidn-viewport', kind: spec.kind, inputChannels: spec.inputChannels, filterKernel: spec.kernel };
+  } else {
+    const spec = detectUNetModelSpec(tensors);
+    const validated = validateUNetModel(tensors, spec);
+    model = {
+      descriptor: spec.id,
+      family: spec.family,
+      inputChannels: validated.inputChannels,
+      outputChannels: validated.outputChannels,
+      dataType: validated.tensorDataType,
+      receptiveField: spec.receptiveField
+    };
+  }
 } catch (error) {
   compatibilityError = error instanceof Error ? error.message : String(error);
   process.exitCode = 1;

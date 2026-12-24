@@ -1,3 +1,4 @@
+import { compileBrowserPipeline } from './browserPipeline.js';
 import { optimizeModelGraph } from './graphOptimizer.js';
 import { LayeredExecution } from './layeredExecution.js';
 import {
@@ -57,11 +58,6 @@ export function selectSubgroupMatrixConfig(
 ): NativeSubgroupMatrixConfig | undefined {
   return selectCoreSubgroupMatrixConfig(asOIDNDevice(device), accumulation);
 }
-
-const pendingPipelinesByDevice = new WeakMap<
-  OIDNGPUDevice,
-  Map<string, Promise<OIDNGPUComputePipeline>>
->();
 
 interface CompiledLayered {
   plan: LayeredPlan;
@@ -150,15 +146,6 @@ export class NativeUNetExecutor extends NativeUNetCore {
     return this._device as OIDNGPUAsyncDevice;
   }
 
-  private get _pipelinePromises() {
-    let pending = pendingPipelinesByDevice.get(this._device);
-    if (!pending) {
-      pending = new Map();
-      pendingPipelinesByDevice.set(this._device, pending);
-    }
-    return pending;
-  }
-
   getLastExecutionProfile() {
     return this._lastExecutionProfile;
   }
@@ -166,28 +153,10 @@ export class NativeUNetExecutor extends NativeUNetCore {
   private _pipelineAsync(key: string, code: string) {
     const ready = this._pipelineCache.get(key);
     if (ready) return Promise.resolve(ready);
-    const pending = this._pipelinePromises.get(key);
-    if (pending) return pending;
-    const promise = this._asyncDevice.createComputePipelineAsync({
-      label: `oidn/${key}`,
-      layout: 'auto',
-      compute: {
-        module: this._device.createShaderModule({
-          label: `oidn/${key}`,
-          code
-        }),
-        entryPoint: 'main'
-      }
-    }).then((pipeline: OIDNGPUComputePipeline) => {
+    return compileBrowserPipeline(this._asyncDevice, `oidn/${key}`, code).then(pipeline => {
       this._pipelineCache.set(key, pipeline);
-      this._pipelinePromises.delete(key);
       return pipeline;
-    }, (error: unknown) => {
-      this._pipelinePromises.delete(key);
-      throw error;
     });
-    this._pipelinePromises.set(key, promise);
-    return promise;
   }
 
   protected override _retireExecution(execution: CachedExecution) {

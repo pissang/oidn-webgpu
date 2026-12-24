@@ -8,6 +8,7 @@ API guide for the npm package `oidn-webgpu`. Sources of truth: [`src/main.ts`](.
 - [Input formats](#input-formats)
 - [Run: `denoise`](#run-denoise)
 - [Recipes](#recipes)
+- [OIDN 3 Viewport](#oidn-3-viewport)
 - [Performance](#performance)
 - [Inspect and profile](#inspect-and-profile)
 - [Experimental options](#experimental-options)
@@ -49,11 +50,11 @@ loadDenoiser(source: string | URL | ArrayBuffer | Uint8Array, options?: Denoiser
 ```
 
 - A string or `URL` is fetched; a non-OK HTTP status rejects.
-- The promise resolves after the TZA file is validated and shape-independent shaders are compiled.
+- The promise resolves after the TZA file is validated. For OIDN 2, it also compiles shape-independent shaders.
 - It rejects for an `aux` value that does not match the weights and for weights that fail validation.
-- Pick the weights file with the [table in the README](../README.md#choose-weights).
+- Use this loader for OIDN 2 and OIDN 3 Spatial weights. Use `loadTemporalDenoiser` for OIDN 3 Temporal weights. Pick the weights file with the [table in the README](../README.md#choose-weights).
 
-`DenoiserOptions`:
+`DenoiserOptions` for OIDN 2. Spatial options are in [OIDN 3 Viewport](#oidn-3-viewport).
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -69,7 +70,7 @@ Whether the model reads albedo and normal images (`aux`) is inferred from the we
 
 ## Input formats
 
-All images are RGBA, row-major, top row first, with the same width and height. `albedo` and `normal` are required exactly when the model reads auxiliary images (`aux`).
+For OIDN 2, all images are RGBA, row-major, top row first, with the same width and height. `albedo` and `normal` are required exactly when the model reads auxiliary images (`aux`).
 
 | Input | CPU, LDR weights | CPU, HDR weights | GPU, any weights |
 | --- | --- | --- | --- |
@@ -222,7 +223,97 @@ const lightmap = await loadDenoiser('/weights/rtlightmap_hdr.tza', {
 });
 ```
 
+## OIDN 3 Viewport
+
+Load the [Spatial weights](../README.md#oidn-3-viewport) with `loadDenoiser`. The same `Denoiser` type provides `denoise({ color, albedo, normal }, options)`, `prepareForImage`, `getRuntimeInfo` and `dispose`. Spatial requires both guides, uses linear color with automatic exposure, and produces an image of the input size.
+
+```ts
+import { loadDenoiser } from 'oidn-webgpu';
+
+const spatial = await loadDenoiser('/models/rtvsd_col_alb_nrm_i8.tza', { device });
+const { output } = await spatial.denoise({ color, albedo, normal }, { priority: 'throughput' });
+```
+
+Load Temporal weights with `loadTemporalDenoiser`. Its returned `TemporalDenoiser` maintains history across calls and supports simultaneous denoising and upscaling.
+
+```ts
+import { loadTemporalDenoiser } from 'oidn-webgpu';
+
+const temporal = await loadTemporalDenoiser('/models/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza', {
+  device,
+  priority: 'throughput'
+});
+const width = 1280, height = 720;
+const rgb = (data: GPUBuffer) => ({ data, width, height, channels: 3 });
+const scalar = (data: GPUBuffer) => ({ data, width, height, channels: 1 });
+
+await temporal.prepareForImage(width, height, { upscale: { width: 1920, height: 1080 } });
+const { output, stats } = await temporal.denoise({
+  color: colorTexture,
+  diffuseAlbedo: rgb(diffuseBuffer),
+  specularAlbedo: rgb(specularBuffer),
+  normal: rgb(normalBuffer),
+  roughness: scalar(roughnessBuffer),
+  depth: scalar(depthBuffer),
+  motion: rgb(motionBuffer)
+}, { jitter: [0.25, -0.125], output: outputTexture });
+// output is outputTexture (1920 × 1080)
+```
+
+The loaders validate the known model structure from the weights and reject weights for the wrong loader. For custom OIDN 2 U-Nets, continue to pass `modelSpec` to `loadDenoiser`.
+
+### Image and output contract
+
+- Each input is a `GPUTexture` or a descriptor `{ data, width, height, channels?, format?, rowStride?, offset? }`. The color determines the input size. All guides must have the same size.
+- `data` accepts a `Float32Array`, a `Uint16Array` of binary16 bits, a `GPUBuffer` or a `GPUTexture`. `format` defaults to `'float16'` for binary16 host arrays and 16-bit float textures, and `'float32'` otherwise. `rowStride` and `offset` are in bytes. The stride defaults to the packed row size rounded up to four bytes and must be a multiple of four. GPU buffers require `STORAGE` usage and a storage-aligned offset. Host offsets must be a multiple of four bytes, and arrays include row padding.
+- Color and buffer/host output have the same 1–4 channels, with a fourth channel filtered alongside RGB. An RGBA output texture repeats the last color channel if fewer than three are supplied and sets alpha to 1 unless color has four channels. The default is RGBA for buffer and host color. Albedo has 1–3 channels in [0, 1], extended by repeating the last channel if needed. Normals are three signed components in [−1, 1]. Roughness and depth have one channel. Motion has three channels. For Spatial, RGBA color and guides from the existing `Denoiser` API are also accepted, with the RGB components of the guides used. Specify `channels` for packed RGB or padded guides.
+- Input textures need `TEXTURE_BINDING` usage and one sample. Output textures need one sample, format `rgba32float` or `rgba16float`, and `STORAGE_BINDING` or `COPY_DST` usage. With GPU inputs and outputs, conversion and inference stay on the GPU.
+- `output` in the second argument accepts a texture or descriptor for a caller-owned destination and is returned by reference. If omitted, GPU color returns a library-owned `{ data: GPUBuffer, width, height, channels, format, rowStride }`. The buffer is reused on the next compatible run and released on a layout change or `dispose()`. CPU color returns a new host descriptor. Spatial also accepts and returns `ImageData` for the existing 8-bit image interface. Use an explicit destination to control ownership or to read back GPU input into a host array.
+- Temporal output can be 1× through 3× per axis. `upscale` accepts a number (dimensions rounded to the nearest integer) or `{ width, height }` for exact output dimensions. If omitted, the destination size determines the upscale. Without a destination or upscale, output matches the input. Explicit dimensions must agree with the destination. Exact dimensions allow the input size to be rounded down when rendering at one third of the output size.
+
+### History and preparation
+
+- Await each `denoise` call before starting another on the same instance or reusing its buffers. `prepareForImage(width, height, { upscale?, pixels? })` is optional. The default layout is RGBA float32 color, RGB float32 guides and single-channel float32 scalars. It prewarms the matching workspace and pipelines without advancing history. Use `pixels`, a map from role to `{ channels, format?, rowStride? }`, to prepare different layouts. Preparing or switching layouts can temporarily hold additional workspace memory.
+- Input size, output size or image layout changes automatically select a new workspace with empty history. Weight and pipeline caches are reused. After preparing and running once, resizing with unchanged image formats and channels requires no new pipelines.
+- Call `temporal.reset()` after camera cuts or when motion refers to a skipped frame. For independent histories (for example multiple cameras), `const other = temporal.createInstance()` creates a denoiser with empty history, sharing weights and pipelines on the same device. Each instance has its own workspace and history and can be disposed independently.
+- A cancelled frame rejects with `AbortError` and leaves the last committed history intact. Treat the cancelled output as invalid. On device loss, create a denoiser on the replacement device.
+- `getRuntimeInfo()` reports configuration, resources and the last execution. Temporal also reports the current workspace memory estimate. Resource and pipeline counts cover all instances sharing the model. Call `dispose()` on each instance when finished.
+
+### Options
+
+Loader options for Temporal and Spatial
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `device` | `GPUDevice` | Requested by the library | Share your renderer's GPU device |
+| `priority` | `'responsive' \| 'throughput'` | `'responsive'` | Temporal loader or per-call option for either model. Calls inherit the loader priority for Temporal. Responsive yields between batches, throughput submits the frame together |
+| `targetSubmitMs` | positive number | `12` | Target duration in milliseconds for responsive batches |
+| `maxMemoryBytes` | positive number | Device limits | Limit on planned bytes including weights, workspace and history |
+| `tileSize` | `[width, height]` | Automatic | Maximum output region size in multiples of 32 pixels |
+| `dot` | `'unpack' \| 'packed' \| 'matrix'` | Automatic | The default prefers subgroup matrices with float32 accumulation, then `shader-f16`, then `'unpack'`. Explicit `'matrix'` requires compatible subgroup matrices. `'unpack'` and `'packed'` reduce weight memory at a possible cost in frame time |
+
+Frame options for `denoise`
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `output` | Image descriptor or `GPUTexture` | Inferred | Destination and its dimensions |
+| `upscale` | number or `{ width, height }` | Output size or 1× | Temporal output size |
+| `jitter` | `[x, y]` | `[0, 0]` | Rasterizer offset in input pixels, each component in [−0.5, 0.5] |
+| `motionScale` | `[x, y]` | `[1, 1]` | Multiply motion XY componentwise |
+| `depth` | `{ mode: 'linear' }` or `{ mode: 'forward-z' \| 'reverse-z', near, far }` | Linear | Depth interpretation for Temporal. Hardware depth requires `0 < near < far`, where `far` may be `Infinity` |
+| `exposure` or `exposureView` | positive number or single-value image descriptor | Automatic | Exposure for model input. Automatic exposure estimates once per frame and smooths consecutive estimates in Temporal. Output stays in input radiance units. Spatial also accepts `inputScale` |
+| `frameId`, `previousFrameId` | nonnegative safe integers | Omitted | Check that motion points to the last successful frame |
+| `reset` | boolean | `false` | Run this frame without history |
+| `signal` | `AbortSignal` | Omitted | Cancel pending work |
+| `profile` | boolean | `false` | Return compute-pass times in `gpuSubmitMs` when the device provides timestamps |
+
+Motion XY points from the current pixel to the previous frame in input pixels, with positive X right and positive Y down. Motion Z is previous minus current linear depth. Supply XY motion without the jitter delta and pass the rasterizer's actual jitter using the same axes. Sky depth can be represented by infinity in linear depth mode.
+
+`denoise` returns `{ output, stats }`, with additional `memory`, `submits` and optional `gpuSubmitMs` for Viewport descriptor calls. `stats` reports route, part count and timings as for OIDN 2. Tiling can reduce workspace memory and add work where regions overlap. Full input, output and history surfaces must fit GPU storage binding limits. Host arrays and texture inputs can require staging buffers.
+
 ## Performance
+
+The following routing and tuning options apply to OIDN 2. See [Viewport history and preparation](#history-and-preparation) for OIDN 3.
 
 ### Warm up
 

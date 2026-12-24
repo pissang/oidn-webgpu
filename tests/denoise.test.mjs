@@ -118,6 +118,15 @@ test('loadDenoiser accepts an ArrayBuffer, a Uint8Array view, a string and a URL
   }
 });
 
+test('loadDenoiser keeps an explicit modelSpec and HDR settings for OIDN 2', async () => {
+  const modelSpec = { ...bundle.OIDN_UNET_SMALL_SPEC, id: 'custom-rt' };
+  const model = await loadDenoiser(weights('rt_hdr.tza'), { device: fakeDevice(), modelSpec, hdr: true, hdrTransfer: 'log' });
+  assert.equal(model.getRuntimeInfo().model, 'custom-rt');
+  assert.equal(model.getRuntimeInfo().hdr, true);
+  assert.equal(model.getRuntimeInfo().hdrTransfer, 'log');
+  model.dispose();
+});
+
 test('the bundle loads a denoiser through the same API', async () => {
   const denoiser = await bundle.loadDenoiser(weights('rt_ldr.tza'), { device: fakeDevice() });
   assert.ok(denoiser instanceof bundle.Denoiser);

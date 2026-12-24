@@ -29,12 +29,16 @@ _Static_assert(sizeof(oidnw_memory_desc) == 16, "memory extension ABI 3.1.0");
 _Static_assert(offsetof(oidnw_memory_desc, max_memory_mb) == 12, "memory extension limit offset");
 _Static_assert(sizeof(oidnw_gpu_route_info) == 24, "route extension ABI 3.1.0");
 _Static_assert(offsetof(oidnw_gpu_route_info, parts) == 16, "route extension parts offset");
+_Static_assert(sizeof(oidnw_viewport_desc) == 128, "Viewport description ABI 3.2.0");
+_Static_assert(sizeof(oidnw_viewport_params) == 64, "Viewport frame ABI 3.2.0");
+_Static_assert(sizeof(oidnw_gpu_viewport_images) == 144, "Viewport GPU views ABI 3.2.0");
+_Static_assert(sizeof(oidnw_gpu_viewport_submit_desc) == 48, "Viewport GPU submit ABI 3.2.0");
 
 int main(void) {
   if (!OIDNW_API_VERSION_IS_COMPATIBLE(oidnw_api_version())) return 1;
-  if (OIDNW_API_VERSION != 0x00030100u || OIDNW_API_VERSION_MAJOR != 3 ||
-      OIDNW_API_VERSION_MINOR != 1 || OIDNW_API_VERSION_PATCH != 0) return 1;
-  if (!OIDNW_API_VERSION_IS_COMPATIBLE(0x000301ffu) ||
+  if (OIDNW_API_VERSION != 0x00030200u || OIDNW_API_VERSION_MAJOR != 3 ||
+      OIDNW_API_VERSION_MINOR != 2 || OIDNW_API_VERSION_PATCH != 0) return 1;
+  if (OIDNW_API_VERSION_IS_COMPATIBLE(0x000301ffu) ||
       !OIDNW_API_VERSION_IS_COMPATIBLE(0x00030200u) ||
       OIDNW_API_VERSION_IS_COMPATIBLE(0x000300ffu) ||
       OIDNW_API_VERSION_IS_COMPATIBLE(0x000200ffu) ||
@@ -50,6 +54,22 @@ int main(void) {
   };
   for (size_t i = 0; i < sizeof versions / sizeof versions[0]; ++i)
     if (oidnw_api_version_is_compatible(versions[i].library, versions[i].header) != versions[i].compatible) return 1;
+  oidnw_viewport_desc viewport_desc;
+  oidnw_viewport_params viewport_params;
+  oidnw_viewport_desc_default(&viewport_desc);
+  oidnw_viewport_params_default(&viewport_params);
+  oidnw_viewport *viewport = NULL;
+  if (viewport_desc.next || viewport_desc.input_width || viewport_desc.max_memory_bytes ||
+      viewport_desc.inputs[0].row_stride || viewport_params.next || viewport_params.exposure ||
+      viewport_params.motion_scale[0] != 1.f || viewport_params.motion_scale[1] != 1.f ||
+      oidnw_viewport_create(NULL, NULL, 0, &viewport_desc, &viewport, NULL, 0) != OIDNW_ERROR_INVALID_ARGUMENT ||
+      viewport || oidnw_viewport_reset(NULL, NULL, 0) != OIDNW_ERROR_INVALID_ARGUMENT) return 1;
+  oidnw_gpu_viewport_model *viewport_model = NULL;
+  if (oidnw_gpu_viewport_model_create(NULL, 0, &viewport_model, NULL, 0) != OIDNW_ERROR_INVALID_ARGUMENT ||
+      viewport_model || oidnw_gpu_viewport_reset(NULL, NULL, 0) != OIDNW_ERROR_INVALID_ARGUMENT) return 1;
+  oidnw_gpu_viewport_model_destroy(NULL);
+  oidnw_gpu_viewport_destroy(NULL);
+  oidnw_viewport_destroy(NULL);
   oidnw_gpu_dx12_device_desc dx12;
   oidnw_gpu_dx12_device_desc_default(&dx12);
   if (dx12.next || dx12.flags || dx12.host_device || dx12.agility_sdk_version || dx12.agility_sdk_path || dx12.max_pending_submissions != 64) return 1;

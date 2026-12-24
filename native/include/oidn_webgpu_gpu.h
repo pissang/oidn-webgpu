@@ -171,6 +171,45 @@ int32_t oidnw_gpu_device_destroy_quiescent(oidnw_gpu_device *device, char *error
 void oidnw_gpu_buffer_destroy(oidnw_gpu_buffer *buffer);
 void oidnw_gpu_sync_destroy(oidnw_gpu_sync *sync);
 
+/* OIDN 3 Viewport GPU API, available since 3.2. Each workspace owns one
+ * temporal sequence. It uses the same platform imports and completion
+ * functions as oidnw_gpu_submit. */
+typedef struct oidnw_gpu_viewport_model oidnw_gpu_viewport_model;
+typedef struct oidnw_gpu_viewport oidnw_gpu_viewport;
+
+typedef struct oidnw_gpu_viewport_images {
+  oidnw_gpu_image inputs[7]; /* See oidnw_viewport_desc for the order. Zero unused entries. */
+  oidnw_gpu_image output; /* An imported buffer with an output role. */
+  oidnw_gpu_image exposure; /* Optional float32 scalar. Zero the view for scalar or auto exposure. */
+} oidnw_gpu_viewport_images;
+
+typedef struct oidnw_gpu_viewport_submit_desc {
+  const void *next; /* NULL */
+  const oidnw_viewport_params *params; /* NULL uses defaults. Use zero exposure with a GPU exposure image. */
+  const oidnw_gpu_timeline_point *waits;
+  size_t wait_count;
+  const oidnw_gpu_timeline_point *signals;
+  size_t signal_count;
+} oidnw_gpu_viewport_submit_desc;
+
+int32_t oidnw_gpu_viewport_model_create(const uint8_t *weights, size_t weights_size,
+  oidnw_gpu_viewport_model **model, char *error, size_t capacity);
+void oidnw_gpu_viewport_model_destroy(oidnw_gpu_viewport_model *model);
+
+int32_t oidnw_gpu_viewport_prepare(oidnw_gpu_device *device, const oidnw_gpu_viewport_model *model,
+  const oidnw_viewport_desc *desc, const oidnw_gpu_viewport_images *images,
+  oidnw_gpu_viewport **viewport, char *error, size_t capacity);
+/* Changes image bindings at the same dimensions and formats. Accepted
+ * submissions keep their previous views. */
+int32_t oidnw_gpu_viewport_rebind(oidnw_gpu_viewport *viewport,
+  const oidnw_gpu_viewport_images *images, char *error, size_t capacity);
+/* On success the submitted history is available to the next submission
+ * on the same queue. Wait on the sequence before reusing host allocations. */
+int32_t oidnw_gpu_viewport_submit(oidnw_gpu_viewport *viewport, const oidnw_gpu_viewport_submit_desc *desc,
+  uint64_t *sequence, char *error, size_t capacity);
+int32_t oidnw_gpu_viewport_reset(oidnw_gpu_viewport *viewport, char *error, size_t capacity);
+void oidnw_gpu_viewport_destroy(oidnw_gpu_viewport *viewport);
+
 #ifdef __cplusplus
 }
 #endif

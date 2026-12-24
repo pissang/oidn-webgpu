@@ -139,7 +139,7 @@ typedef struct oidnw_filter oidnw_filter;
  * structures linked through next, but must preserve existing structure layouts.
  * Removals and changes to existing layouts require a major version bump. */
 #define OIDNW_API_VERSION_MAJOR 3u
-#define OIDNW_API_VERSION_MINOR 1u
+#define OIDNW_API_VERSION_MINOR 2u
 #define OIDNW_API_VERSION_PATCH 0u
 #define OIDNW_API_VERSION ((OIDNW_API_VERSION_MAJOR << 16) | (OIDNW_API_VERSION_MINOR << 8) | OIDNW_API_VERSION_PATCH)
 static inline int oidnw_api_version_is_compatible(uint32_t library_version, uint32_t header_version) {
@@ -195,6 +195,74 @@ int32_t oidnw_filter_execute(oidnw_filter *filter, uint32_t width, uint32_t heig
 int32_t oidnw_filter_set_input_scale(oidnw_filter *filter, float scale,
   char *error, size_t capacity);
 void oidnw_filter_destroy(oidnw_filter *filter);
+
+/* OIDN 3 Viewport host-memory API, available since 3.2. */
+typedef struct oidnw_viewport oidnw_viewport;
+
+typedef enum oidnw_viewport_format {
+  OIDNW_VIEWPORT_FLOAT32 = 0,
+  OIDNW_VIEWPORT_FLOAT16 = 1
+} oidnw_viewport_format;
+
+typedef struct oidnw_viewport_pixels {
+  uint32_t channels; /* 0 selects the model default, or the color count for output. */
+  uint32_t format; /* oidnw_viewport_format */
+  uint32_t row_stride; /* bytes, multiple of 4. 0 rounds the natural row up to 4. */
+} oidnw_viewport_pixels;
+
+typedef struct oidnw_viewport_desc {
+  const void *next; /* NULL */
+  uint32_t input_width, input_height;
+  uint32_t output_width, output_height; /* both 0 selects the input size */
+  uint32_t max_memory_bytes; /* planned GPU bytes. 0 uses device limits */
+  /* Spatial uses color, albedo, normal. Temporal uses color, diffuse albedo,
+   * specular albedo, normal, roughness, depth, motion, in that order. */
+  oidnw_viewport_pixels inputs[7];
+  oidnw_viewport_pixels output;
+} oidnw_viewport_desc;
+
+typedef enum oidnw_viewport_depth_mode {
+  OIDNW_VIEWPORT_DEPTH_LINEAR = 0,
+  OIDNW_VIEWPORT_DEPTH_FORWARD_Z = 1,
+  OIDNW_VIEWPORT_DEPTH_REVERSE_Z = 2
+} oidnw_viewport_depth_mode;
+
+#define OIDNW_VIEWPORT_RESET 1u
+#define OIDNW_VIEWPORT_HAS_FRAME_ID 2u
+#define OIDNW_VIEWPORT_HAS_PREVIOUS_ID 4u
+
+typedef struct oidnw_viewport_params {
+  const void *next; /* NULL */
+  float exposure; /* 0 estimates exposure from the input. Otherwise positive and finite. */
+  float jitter[2]; /* input pixel units, each in [-0.5, 0.5] */
+  float motion_scale[2]; /* default (1, 1), applies to motion x/y */
+  uint32_t depth_mode; /* oidnw_viewport_depth_mode */
+  float near_z, far_z; /* hardware depth only */
+  uint32_t flags; /* OIDNW_VIEWPORT_* frame flags */
+  uint64_t frame_id, previous_frame_id; /* read when the corresponding flag is set */
+} oidnw_viewport_params;
+
+typedef struct oidnw_viewport_input { const void *data; size_t bytes; } oidnw_viewport_input;
+typedef struct oidnw_viewport_output { void *data; size_t bytes; } oidnw_viewport_output;
+
+void oidnw_viewport_desc_default(oidnw_viewport_desc *desc);
+void oidnw_viewport_params_default(oidnw_viewport_params *params);
+
+/* Prepares a fixed-size workspace for the supplied TZA. Create a workspace
+ * per temporal view. The library copies weights during this call. */
+int32_t oidnw_viewport_create(const oidnw_device *device, const uint8_t *weights,
+  size_t weights_size, const oidnw_viewport_desc *desc, oidnw_viewport **viewport,
+  char *error, size_t capacity);
+
+/* Uploads inputs and waits for the output. Each span includes the row stride
+ * for every row. Input pixels may alias output pixels. NULL params uses defaults.
+ * Motion points to the previous successful frame in input pixels. Motion Z
+ * is the previous minus current linear depth. */
+int32_t oidnw_viewport_execute(oidnw_viewport *viewport, const oidnw_viewport_input *inputs,
+  size_t input_count, const oidnw_viewport_output *output, const oidnw_viewport_params *params,
+  char *error, size_t capacity);
+int32_t oidnw_viewport_reset(oidnw_viewport *viewport, char *error, size_t capacity);
+void oidnw_viewport_destroy(oidnw_viewport *viewport);
 
 #ifdef __cplusplus
 }

@@ -1,14 +1,16 @@
-import { BufferUsage } from '../gpuTypes.js';
+import { BufferUsage, type OIDNGPUBuffer } from '../gpuTypes.js';
 import { detectUNetModelSpec, validateUNetModel } from '../modelSpec.js';
 import {
   type NativeUNetKernelSetting,
   type NativeUNetPrecisionSetting
 } from '../nativeUNetCore.js';
-import { parseTZA } from '../tza.js';
-import { RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
+import { parseTZA, tzaVersion } from '../tza.js';
+import { readRecordingCapabilities, RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
 import { RecordingUNet } from './strips.js';
 import { recordDenoiseExecution } from './denoise.js';
 import type { NativeTiling } from './route.js';
+import { recordViewportFrame, type ViewportProgramMeta } from './viewport.js';
+import { validateViewportModel } from '../viewport/model.js';
 
 const MIB = 1024 * 1024;
 /** META route codes: 0 network only, 1 whole image, 2 row strips, 3 rectangular tiles. */
@@ -68,7 +70,8 @@ export function recordNetwork(tza: Uint8Array, config: Uint8Array): Uint8Array {
   executor.execute(inputs, width, height);
   device.operations = [];
   const output = executor.execute(inputs, width, height) as RecordedBuffer;
-  return serializeProgram(device, inputs, output, false, width, height, model.outputChannels, executor,
+  return serializeProgram(device, inputs, output, false, width, height, model.outputChannels,
+    { precision: executor.precision, usedKernels: executor.usedKernels, weightBuffers: executor.weightBuffers },
     { route: 0, parts: 0 }, undefined);
 }
 
@@ -101,7 +104,8 @@ export function recordDenoise(tza: Uint8Array, config: Uint8Array): Uint8Array {
     inputScale,
     tiling: denoiseTiling(words, next)
   });
-  return serializeProgram(device, recorded.inputs, recorded.output, true, width, height, 4, executor,
+  return serializeProgram(device, recorded.inputs, recorded.output, true, width, height, 4,
+    { precision: executor.precision, usedKernels: executor.usedKernels, weightBuffers: executor.weightBuffers },
     { route: ROUTE_CODES[recorded.route], parts: recorded.parts }, recorded.frame);
 }
 
@@ -127,42 +131,12 @@ function createNativeExecutor(tza: Uint8Array, config: Uint8Array) {
   if (words[0] !== 1 && words[0] !== 2) throw new Error(`Unsupported native config version ${words[0]}`);
   const precisions: NativeUNetPrecisionSetting[] = ['auto', 'fp32', 'fp16'];
   const kernels: NativeUNetKernelSetting[] = ['auto', 'implicit-gemm', 'direct', 'subgroup-matrix'];
-  const features: string[] = [];
-  if (words[5] & 1) features.push('shader-f16');
-  if (words[5] & 2) features.push('subgroups');
-  if (words[5] & 4) features.push('chromium-experimental-subgroup-matrix');
-  if (words[5] & 8) features.push('wgpu-cooperative-matrix');
-  const configs: { componentType: string; resultComponentType: string; M: number; N: number; K: number }[] = [];
-  for (let index = 0; index < words[13]; index++) {
-    const base = 14 + index * 5;
-    configs.push({
-      componentType: words[base] === 1 ? 'f16' : 'f32',
-      resultComponentType: words[base + 1] === 1 ? 'f16' : 'f32',
-      M: words[base + 2],
-      N: words[base + 3],
-      K: words[base + 4]
-    });
-  }
   const options = 14 + words[13] * 5;
-  const device = new RecordingDevice({
-    features,
-    limits: {
-      maxComputeWorkgroupStorageSize: words[6],
-      maxComputeInvocationsPerWorkgroup: words[7],
-      maxComputeWorkgroupSizeX: words[8],
-      maxComputeWorkgroupSizeY: words[9],
-      maxComputeWorkgroupsPerDimension: words[10]
-    },
-    adapterInfo: {
-      subgroupMinSize: words[11],
-      subgroupMaxSize: words[12],
-      subgroupMatrixConfigs: configs
-    }
-  });
+  const device = new RecordingDevice(readRecordingCapabilities(words, 5));
 
-  const tensors = parseTZA(
-    tza.buffer.slice(tza.byteOffset, tza.byteOffset + tza.byteLength) as ArrayBuffer
-  );
+  const weights = tza.buffer.slice(tza.byteOffset, tza.byteOffset + tza.byteLength) as ArrayBuffer;
+  if (tzaVersion(weights) === 3) throw new Error('OIDN 3 weights require the Viewport entry point');
+  const tensors = parseTZA(weights);
   const model = validateUNetModel(tensors, detectUNetModelSpec(tensors));
   const doubleBuffer = words[options] === 0 ? undefined : words[options] === 2;
   const executor = new RecordingUNet(device, model, {
@@ -222,11 +196,19 @@ class ProgramWriter {
 export function inspectModelPacket(tza: Uint8Array): Uint8Array {
   const writer = new ProgramWriter();
   try {
-    const tensors = parseTZA(tza.buffer.slice(tza.byteOffset, tza.byteOffset + tza.byteLength) as ArrayBuffer);
-    const model = validateUNetModel(tensors, detectUNetModelSpec(tensors));
-    writer.u32(0x4c444f4d);
-    writer.u32(1);
-    writer.u32(model.inputChannels / 3);
+    const buffer = tza.buffer.slice(tza.byteOffset, tza.byteOffset + tza.byteLength) as ArrayBuffer;
+    const tensors = parseTZA(buffer);
+    if (tzaVersion(buffer) === 3) {
+      const model = validateViewportModel(tensors);
+      writer.u32(0x4c444f4d);
+      writer.u32(2);
+      writer.u32(model.spec.kind === 'temporal' ? 2 : 1);
+    } else {
+      const model = validateUNetModel(tensors, detectUNetModelSpec(tensors));
+      writer.u32(0x4c444f4d);
+      writer.u32(1);
+      writer.u32(model.inputChannels / 3);
+    }
   } catch (error) {
     writer.u32(0x4f525245);
     writer.string(error instanceof Error ? error.message : String(error));
@@ -242,13 +224,18 @@ function serializeProgram(
   width: number,
   height: number,
   outputChannels: number,
-  executor: RecordingUNet,
+  meta: {
+    precision: 'fp32' | 'fp16';
+    usedKernels: Set<string>;
+    weightBuffers: readonly OIDNGPUBuffer[];
+  },
   execution: { route: number; parts: number },
-  frame: RecordedBuffer | undefined
+  frame: RecordedBuffer | undefined,
+  viewport?: ViewportProgramMeta
 ) {
   const writer = new ProgramWriter();
   writer.u32(0x4e44494f);
-  writer.u32(2);
+  writer.u32(viewport ? 3 : 2);
   writer.u32(inputs.length);
   for (const input of inputs) writer.u32(input.id);
   writer.u32(output.id);
@@ -316,19 +303,32 @@ function serializeProgram(
   // Optional extension after v2 operations. Old replayers can ignore it.
   writer.u32(0x4154454d); // META
   writer.u32(2);
-  writer.u32(executor.precision === 'fp16' ? 2 : 1);
+  writer.u32(meta.precision === 'fp16' ? 2 : 1);
   writer.u32(execution.route);
   writer.u32(execution.parts);
   let kernels = 0;
-  for (const kernel of executor.usedKernels) {
+  for (const kernel of meta.usedKernels) {
     kernels |= kernel === 'direct' ? 1 : kernel === 'implicit-gemm' ? 2
       : kernel === 'subgroup-matrix' ? 4 : kernel === 'spatial' ? 8 : 16;
   }
   writer.u32(kernels);
   writer.u32(frame ? frame.id : 0xffffffff);
-  const weights = executor.weightBuffers as RecordedBuffer[];
+  const weights = meta.weightBuffers as RecordedBuffer[];
   writer.u32(weights.length);
   for (const buffer of weights) writer.u32(buffer.id);
+  if (viewport) {
+    // Program v3 appends VWPT after META. History id pairs are read/write
+    // for the recorded parity, and the frame buffer stores 12 f32 words.
+    writer.u32(0x54505756);
+    writer.u32(viewport.kind);
+    writer.u32(viewport.inputWidth);
+    writer.u32(viewport.inputHeight);
+    writer.u32(viewport.pairs.length / 2);
+    for (const id of viewport.pairs) writer.u32(id);
+    writer.u32(viewport.totalBytes % 4294967296);
+    writer.u32(Math.floor(viewport.totalBytes / 4294967296));
+    writer.u32(viewport.largestBinding);
+  }
   return writer.finish();
 }
 
@@ -347,6 +347,21 @@ export function recordNetworkPacket(tza: Uint8Array, config: Uint8Array): Uint8A
 export function recordDenoisePacket(tza: Uint8Array, config: Uint8Array): Uint8Array {
   try {
     return recordDenoise(tza, config);
+  } catch (error) {
+    const writer = new ProgramWriter();
+    writer.u32(0x4f525245);
+    writer.string(error instanceof Error ? error.message : String(error));
+    return writer.finish();
+  }
+}
+
+export function recordViewportPacket(tza: Uint8Array, config: Uint8Array): Uint8Array {
+  try {
+    const recorded = recordViewportFrame(tza, config);
+    return serializeProgram(recorded.device, recorded.inputs, recorded.output, true,
+      recorded.width, recorded.height, recorded.channels,
+      { precision: 'fp32', usedKernels: new Set<string>(), weightBuffers: recorded.weightBuffers },
+      { route: recorded.regions === 1 ? 1 : 3, parts: recorded.regions }, recorded.frame, recorded.viewport);
   } catch (error) {
     const writer = new ProgramWriter();
     writer.u32(0x4f525245);

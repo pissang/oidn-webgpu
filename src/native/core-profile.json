@@ -35,6 +35,15 @@
         "bytes"
       ],
       "returns": "bytes"
+    },
+    {
+      "export": "recordViewportPacket",
+      "symbol": "oidnw_core_record_viewport",
+      "params": [
+        "bytes",
+        "bytes"
+      ],
+      "returns": "bytes"
     }
   ]
 }

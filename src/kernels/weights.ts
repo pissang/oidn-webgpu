@@ -29,7 +29,7 @@ function halfBitsToNumber(bits: number) {
 const halfConversionView = new DataView(new ArrayBuffer(4));
 
 /** IEEE binary16 bits of a number, rounding to nearest even like Float16Array. */
-function numberToHalfBits(value: number) {
+export function numberToHalfBits(value: number) {
   halfConversionView.setFloat32(0, value);
   const bits = halfConversionView.getUint32(0);
   const sign = (bits >>> 16) & 0x8000;
@@ -95,7 +95,7 @@ function tensorFloat32Values(tensor: HostTensor): Float32Array {
   return values;
 }
 
-function createMappedBuffer(
+export function createMappedBuffer(
   device: OIDNGPUDevice,
   label: string,
   data: Uint8Array,
@@ -113,12 +113,16 @@ function createMappedBuffer(
   return buffer;
 }
 
+export function uniformBufferBytes(wordCount: number) {
+  return roundUp(wordCount, 4) * 4;
+}
+
 export function createUniformBuffer(
   device: OIDNGPUDevice,
   label: string,
   values: readonly number[]
 ) {
-  const data = new Uint32Array(roundUp(values.length, 4));
+  const data = new Uint32Array(uniformBufferBytes(values.length) / 4);
   data.set(values);
   return createMappedBuffer(
     device,

@@ -107,15 +107,15 @@ pub(crate) unsafe fn chained_max_memory_mb(next: *const std::ffi::c_void) -> Out
     Ok(max_memory_mb)
 }
 
-struct Gpu {
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+pub(crate) struct Gpu {
+    pub(crate) adapter: wgpu::Adapter,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
 }
 
 /// Opaque `oidnw_device`.
 pub struct OidnwDevice {
-    gpu: Arc<Gpu>,
+    pub(crate) gpu: Arc<Gpu>,
 }
 
 struct Execution {
@@ -193,7 +193,7 @@ pub(crate) unsafe fn guard(error: *mut c_char, capacity: usize, body: impl FnOnc
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oidnw_api_version() -> u32 {
-    3 << 16 | 1 << 8
+    3 << 16 | 2 << 8
 }
 
 #[unsafe(no_mangle)]
@@ -665,7 +665,7 @@ mod tests {
         unsafe {
             let mut error = [0i8; 1024];
             let mut device = std::ptr::null_mut();
-            assert_eq!(oidnw_api_version(), 0x00030100);
+            assert_eq!(oidnw_api_version(), 0x00030200);
             assert_eq!(
                 oidnw_device_create(OIDNW_BACKEND_AUTO, &mut device, error.as_mut_ptr(), error.len()),
                 OIDNW_OK

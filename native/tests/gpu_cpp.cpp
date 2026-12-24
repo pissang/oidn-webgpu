@@ -103,11 +103,11 @@ int32_t oidnw_gpu_get_limits(const oidnw_gpu_device *, oidnw_gpu_limits *out, ch
 
 int main() {
   using namespace oidnw::gpu;
-  for (auto version : {OIDNW_API_VERSION, 0x000301ffu, 0x00030200u}) {
+  for (auto version : {OIDNW_API_VERSION, 0x000302ffu, 0x00030300u}) {
     library_version = version;
     require_version();
   }
-  for (auto version : {0x0002ffffu, 0x000300ffu, 0x00040000u}) {
+  for (auto version : {0x0002ffffu, 0x000301ffu, 0x00040000u}) {
     library_version = version;
     try { require_version(); ensure(false); }
     catch (const error &e) { ensure(e.code == OIDNW_ERROR_INVALID_ARGUMENT); }

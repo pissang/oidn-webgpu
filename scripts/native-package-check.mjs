@@ -54,7 +54,7 @@ try {
   const lib = path.join(directory, 'lib');
   const include = path.join(directory, 'include');
   for (const name of ['oidn_webgpu_gpu.h', 'oidn_webgpu_metal.h', 'oidn_webgpu_vulkan.h', 'oidn_webgpu_dx12.h',
-    'oidn_webgpu_gpu.hpp', 'oidn_webgpu_metal.hpp', 'oidn_webgpu_vulkan.hpp', 'oidn_webgpu_dx12.hpp']) {
+    'oidn_webgpu_gpu.hpp', 'oidn_webgpu_viewport.hpp', 'oidn_webgpu_metal.hpp', 'oidn_webgpu_vulkan.hpp', 'oidn_webgpu_dx12.hpp']) {
     assert(existsSync(path.join(include, name)), `missing GPU header ${name}`);
   }
   for (const name of ['gpu-integration.md', 'gpu_cpp_lifecycle.hpp', 'cuda_dx12_gpu.cu']) {

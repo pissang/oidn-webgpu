@@ -34,7 +34,7 @@ Use a GPU API whenever your images are already on the GPU. The images stay in yo
 | Offline tools, tests, any language with C FFI | CPU C filter | CPU arrays; each call uploads, denoises, reads back and blocks | Native 0.1.0 | [CPU C filter](#cpu-c-filter) |
 | Your own non-wgpu GPU executor | Core planner | Host-defined | Native 0.1.0 | [Core planner](#core-planner) |
 
-All APIs take linear RGBA32F images with the same [image contract](#image-contract). Shader runtime checks (bounds checks and workgroup initialization) are on by default in the Rust `Denoiser::new`, the GPU C API and the CUDA adapter, and off by default in the CPU C filter; disabling them can be faster. Weights are not bundled: choose a `.tza` file from the [weights table](https://github.com/pissang/oidn-webgpu#choose-weights) and ship it with your application.
+These RT APIs take linear RGBA32F images. Shader runtime checks default to enabled in Rust, the GPU C API and the CUDA adapter, and disabled in the CPU C filter. Ship a `.tza` file with your application. See the [RT image contract](#image-contract) and [weights table](https://github.com/pissang/oidn-webgpu#choose-weights).
 
 ## Get the library
 
@@ -564,6 +564,47 @@ Check every `int32_t` status (`OIDNW_OK` = 0); [`examples/denoise.c`](examples/d
 
 Use `OIDNW_BACKEND_VULKAN` for cooperative-matrix kernels on Windows and Linux. `oidnw_device_info` reports the adapter name, backend and enabled `OIDNW_FEATURE_*` bits.
 
+## OIDN 3 Viewport
+
+Use the [Viewport weight files](https://github.com/pissang/oidn-webgpu#oidn-3-viewport) for Spatial or Temporal. The [Viewport image and motion contract](https://github.com/pissang/oidn-webgpu/blob/main/docs/web.md#oidn-3-viewport) also applies to Native. The APIs below accept linear float32 or binary16 buffers with an optional row stride in bytes. Spatial produces a same-size image. Temporal can upscale by 1× to 3× and needs a prepared workspace per view.
+
+### Rust
+
+```rust
+use oidn_webgpu::{ViewportLayout, ViewportModel, ViewportOptions, ViewportParams, ViewportViews};
+
+let model = ViewportModel::from_tza(&weights)?;
+let layout = ViewportLayout::new(model.kind(), [1280, 720], [1920, 1080]);
+let mut viewport = model.prepare(&device, &layout, ViewportOptions::default(), Some(ViewportViews {
+    inputs: &input_views,
+    output: (&output_buffer).into(),
+    exposure: None,
+}))?;
+
+let token = viewport.encode(&mut encoder, ViewportParams::default())?;
+queue.submit([encoder.finish()]);
+viewport.confirm(&token)?;
+```
+
+- Use `prepare_with_adapter` with the adapter that created your device to enable automatic cooperative matrix selection. Enable `EXPERIMENTAL_COOPERATIVE_MATRIX` and `SUBGROUP` when requesting the device. Setting `ViewportOptions::packed_dot` to `true` uses less weight memory than cooperative matrices and can take longer per frame.
+- Use `ViewportLayout::inputs` in the model's documented AOV order. GPU views require storage-buffer usage and device-aligned offsets. Set `exposure` to a scalar buffer view for GPU exposure, or pass it per frame through `ViewportParams::exposure`.
+- Submit on the device's queue, then confirm the token. If you discard the encoder, abandon its token. Resolve the pending token before encoding, resetting or rebinding the workspace. `submit` encodes, submits and confirms in one call.
+- Call `reset` after a cut, a skipped frame that breaks the motion chain, or a GPU execution error. Rebind to replace images with the same size and formats. To change size or format, prepare a new workspace. Keep the model to reuse compatible GPU pipelines. The model holds the cache for each device used until it is dropped.
+- `ViewportOptions::max_memory_bytes` includes planned weights, workspace and history. `0` uses the device limits. `PreparedViewport::info()` reports planned bytes, largest binding and region count. Input, output and history buffers must fit device binding limits even when the frame runs in multiple regions.
+
+### C and C++
+
+| Images | Workspace and frame calls | Header |
+| --- | --- | --- |
+| Imported Metal, Vulkan or DX12 buffers | `oidnw_gpu_viewport_model_create`, `oidnw_gpu_viewport_prepare`, `oidnw_gpu_viewport_submit` | [`oidn_webgpu_gpu.h`](include/oidn_webgpu_gpu.h) |
+| CPU arrays | `oidnw_viewport_create`, `oidnw_viewport_execute` | [`oidn_webgpu.h`](include/oidn_webgpu.h) |
+| C++17 | `oidnw::gpu::viewport_workspace` or `oidnw::viewport` | [`oidn_webgpu_viewport.hpp`](include/oidn_webgpu_viewport.hpp) |
+
+- Start with `oidnw_viewport_desc_default` and `oidnw_viewport_params_default`. A stride of zero selects the natural row rounded up to four bytes. CPU image spans include all row padding. CPU execution uploads, waits for the GPU, and copies the output back.
+- GPU Viewport takes the existing [platform imports](#platform-imports) and [wait/signal points](#frame-loop). Input and output buffers have distinct roles. Use the existing completion function on the returned submission number before reusing imported views. Rebind can replace images while earlier submissions retain their views.
+- The C and C++ Viewport APIs automatically use compatible cooperative matrices when enabled on the device.
+- The Viewport calls require C ABI 3.2 or newer within ABI major 3. The [core planner header](include/oidn_webgpu_core.h) describes Viewport program replay for independent GPU hosts.
+
 ## Execution routes
 
 The denoiser tries these routes in order until the workspace fits both the device limits and any nonzero `max_memory_mb` limit.
@@ -594,7 +635,7 @@ desc.next = &memory;
 
 ## Versioning
 
-`oidnw_api_version()` returns `major << 16 | minor << 8 | patch`; `OIDNW_API_VERSION` in the header is 3.1.0 (`0x00030100`). It covers the CPU filter and GPU C API.
+The CPU and GPU C APIs share version 3.2.0 (`0x00030200`). `oidnw_api_version()` returns `major << 16 | minor << 8 | patch`.
 
 - Before calling the API, dynamic loaders must check `OIDNW_API_VERSION_IS_COMPATIBLE(oidnw_api_version())`. Compatibility requires the library's major to equal the header's major and its minor to be at least the header's minor; patch is ignored. For example, a 3.0 consumer accepts a 3.1 library, while a 3.1 consumer rejects a 3.0 library. The C++ wrappers perform this check.
 - `OIDNW_API_VERSION_MAJOR`, `OIDNW_API_VERSION_MINOR` and `OIDNW_API_VERSION_PATCH` expose the header version components.
@@ -608,7 +649,7 @@ Hosts with their own non-wgpu GPU executor can link the planner-only static libr
 
 ## Image contract
 
-All APIs use the same image conventions as OIDN.
+The RT APIs use the following image conventions.
 
 - **Layout:** tightly packed linear RGBA32F; no textures or row strides. GPU APIs bind exactly `width * height * 16` bytes at an offset aligned to the device's storage-buffer offset alignment. The output must be a different buffer from every input (the CPU filter allows aliasing).
 - **Which images:** exactly the images the model reads (`input_count`): 1 = color, 2 = color + albedo, 3 = color + albedo + normal. Unused GPU bindings are `{NULL, 0}`.

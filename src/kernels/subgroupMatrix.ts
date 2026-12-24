@@ -103,7 +103,7 @@ export function subgroupMatrixSharedBytes(
 }
 
 /** WGSL spelling of the subgroup-matrix operations for one configuration. */
-function subgroupMatrixDialect(config: NativeSubgroupMatrixConfig) {
+export function subgroupMatrixDialect(config: NativeSubgroupMatrixConfig) {
   const size = config.size;
   const naga = config.dialect === 'naga';
   const matrixType = (scalar: string, tint: string, role: string) => naga
@@ -114,9 +114,9 @@ function subgroupMatrixDialect(config: NativeSubgroupMatrixConfig) {
     left: matrixType(config.componentType, 'left', 'A'),
     right: matrixType(config.componentType, 'right', 'B'),
     result,
-    load: (type: string, array: string, offset: string, stride: string) => naga
-      ? `coopLoadT<${type}>(&${array}[${offset}], ${stride})`
-      : `subgroupMatrixLoad<${type}, row_major>(&${array}, ${offset}, ${stride})`,
+    load: (type: string, array: string, offset: string, stride: string, columnMajor = false) => naga
+      ? `${columnMajor ? 'coopLoad' : 'coopLoadT'}<${type}>(&${array}[${offset}], ${stride})`
+      : `subgroupMatrixLoad<${type}, ${columnMajor ? 'col_major' : 'row_major'}>(&${array}, ${offset}, ${stride})`,
     store: (array: string, offset: string, value: string, stride: string) => naga
       ? `coopStoreT(${value}, &${array}[${offset}], ${stride});`
       : `subgroupMatrixStore<row_major>(&${array}, ${offset}, ${value}, ${stride});`,
@@ -148,7 +148,7 @@ interface SubgroupMatrixStage {
  * prefetches the next chunk into registers while the body runs, then stores
  * it into the other half of each array: one barrier per chunk instead of two.
  */
-function subgroupMatrixChunkLoop(
+export function subgroupMatrixChunkLoop(
   chunks: number,
   stages: readonly SubgroupMatrixStage[],
   body: string,
@@ -235,7 +235,7 @@ function subgroupMatrixChunkLoop(
 }
 
 /** Fixed native tap offsets preserve the chunk/tap reduction order. */
-function subgroupMatrixTapLoop(config: NativeSubgroupMatrixConfig, body: string) {
+export function subgroupMatrixTapLoop(config: NativeSubgroupMatrixConfig, body: string) {
   // Explicit taps reduce native matrix latency on M4 Max. Keep the browser
   // shader's loop form and both paths' original accumulation order.
   return config.dialect === 'naga'
