@@ -283,6 +283,27 @@ test('Native Viewport selects FP16 panels only for capable devices and budgets',
   assert.throws(() => record({ budget: 1 }), /persistent resources/);
 });
 
+test('Native Viewport splits large frames into work-bounded compute passes', () => {
+  const model = modelArchive(tensorsFor(VIEWPORT_TEMPORAL));
+  const workgroup = [limits.maxComputeInvocationsPerWorkgroup, limits.maxComputeWorkgroupSizeX,
+    limits.maxComputeWorkgroupSizeY];
+  const dispatch = limits.maxComputeWorkgroupsPerDimension;
+  const recordSize = (width, height, packed) => {
+    const config = [4, width, height, width, height, limits.maxBufferSize, limits.maxStorageBufferBindingSize,
+      limits.maxStorageBuffersPerShaderStage, dispatch, ...workgroup, 0, 0, 0, Number(packed)];
+    for (const channels of [4, 3, 3, 3, 1, 1, 3, 4, 1]) config.push(channels, 0, 0);
+    config.push(1, limits.maxComputeWorkgroupStorageSize, ...workgroup, dispatch, 0, 0, 0);
+    return recordViewportFrame(model, new Uint8Array(new Uint32Array(config).buffer));
+  };
+  const small = recordSize(64, 64, false);
+  assert.equal(small.device.operations.length, 1);
+  const portrait = recordSize(1080, 1920, false);
+  assert.ok(portrait.device.operations.length >= 6);
+  assert.ok(portrait.device.operations.every(op => op.kind === 0 && op.commands.length > 0 && op.commands.length <= 256));
+  const scalar = recordSize(1080, 1920, true);
+  assert.ok(scalar.device.operations.length > portrait.device.operations.length);
+});
+
 test('Viewport transformed weight panels reproduce a direct 3x3 convolution for all four pixels', () => {
   const conv = VIEWPORT_TEMPORAL.blocks[0].spatial;
   const raw = new Uint8Array(conv.input * conv.output * 9);

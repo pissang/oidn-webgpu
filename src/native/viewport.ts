@@ -7,6 +7,11 @@ import { validateViewportModel } from '../viewport/model.js';
 import { planViewportFrame, viewportCapabilities } from '../viewport/plan.js';
 import { readRecordingCapabilities, RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
 
+// Bound each native compute pass by GPU work so Metal emits multiple short
+// command buffers instead of one monolithic pass on large frames.
+const NATIVE_VIEWPORT_PASS_WORK = 16e9;
+const NATIVE_VIEWPORT_SCALAR_PASS_WORK = 4e9;
+
 export interface ViewportProgramMeta {
   kind: number;
   inputWidth: number;
@@ -52,7 +57,8 @@ export function recordViewportFrame(tza: Uint8Array, config: Uint8Array) {
     maxComputeWorkgroupStorageSize: capabilities?.limits.maxComputeWorkgroupStorageSize ?? 0
   };
   const device = new RecordingDevice({
-    limits, features: capabilities?.features ?? [], adapterInfo: capabilities?.adapterInfo ?? {}
+    limits, features: capabilities?.features ?? [], adapterInfo: capabilities?.adapterInfo ?? {},
+    preserveSubmitBoundaries: true
   });
   const plan = planViewportFrame(model, layout, limits, {
     maxMemoryBytes: words[12] || undefined,
@@ -70,9 +76,23 @@ export function recordViewportFrame(tza: Uint8Array, config: Uint8Array) {
     external.set(role, { buffer, size });
   }
   const dispatches = workspace.bind(external, 0);
-  const encoder = device.createCommandEncoder();
-  encodeViewportRange(encoder, dispatches, 0, dispatches.length);
-  device.queue.submit([encoder.finish()]);
+  const passWork = plan.dot === 'matrix' || plan.dot === 'tiled'
+    ? NATIVE_VIEWPORT_PASS_WORK
+    : NATIVE_VIEWPORT_SCALAR_PASS_WORK;
+  for (let first = 0; first < dispatches.length;) {
+    let work = 0;
+    let end = first;
+    while (end < dispatches.length) {
+      const next = plan.jobs[end].work;
+      if (end > first && work + next > passWork) break;
+      work += next;
+      end++;
+    }
+    const encoder = device.createCommandEncoder();
+    encodeViewportRange(encoder, dispatches, first, end);
+    device.queue.submit([encoder.finish()]);
+    first = end;
+  }
   const pairs: number[] = [];
   for (const item of plan.persistent) {
     if (item.history && item.name.startsWith('previous')) {

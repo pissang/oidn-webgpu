@@ -245,7 +245,7 @@ class RecordingQueue implements OIDNGPUQueue {
 
   submit(commandBuffers: OIDNGPUCommandBuffer[]) {
     const operations = this._device.operations;
-    let batch = operations[operations.length - 1];
+    let batch = this._device.preserveSubmitBoundaries ? undefined : operations[operations.length - 1];
     for (const commandBuffer of commandBuffers) {
       for (const recorded of (commandBuffer as RecordedCommandBuffer).commands) {
         // A queue write must remain between its preceding and following submits.
@@ -292,12 +292,14 @@ export interface RecordingDeviceDescriptor {
   features: string[];
   limits: OIDNGPULimits;
   adapterInfo: OIDNGPUAdapterInfo;
+  preserveSubmitBoundaries?: boolean;
 }
 
 export class RecordingDevice implements OIDNGPUDevice {
   readonly features: OIDNGPUFeatures;
   readonly limits: OIDNGPULimits;
   readonly adapterInfo: OIDNGPUAdapterInfo;
+  readonly preserveSubmitBoundaries: boolean;
   readonly queue: OIDNGPUQueue;
   readonly buffers: RecordedBuffer[] = [];
   readonly shaders: RecordedShaderModule[] = [];
@@ -309,6 +311,7 @@ export class RecordingDevice implements OIDNGPUDevice {
     this.features = new RecordedFeatures(descriptor.features);
     this.limits = descriptor.limits;
     this.adapterInfo = descriptor.adapterInfo;
+    this.preserveSubmitBoundaries = descriptor.preserveSubmitBoundaries === true;
     this.queue = new RecordingQueue(this);
   }
 
