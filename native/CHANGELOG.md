@@ -4,6 +4,8 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+## [0.4.0-alpha.1] - 2026-12-25
+
 - [Viewport](README.md#oidn-3-viewport) Spatial and Temporal now use `SHADER_F16` acceleration automatically on compatible devices without cooperative matrices. This can increase weight memory and initial preparation time.
 - With cooperative matrices, Spatial and Temporal can use less workspace, process wider images in one region and finish frames faster.
 
