@@ -3,7 +3,7 @@ import type { FrameLayout } from './frame.js';
 import type { ViewportModel } from './model.js';
 import { floatEmbedWGSL } from './network.js';
 import {
-  frameParams, pixelReader, read, recordReader, shader, shaderMath, write, type ViewportShaderOptions
+  dispatchSpan, frameParams, pixelReader, read, recordReader, shader, shaderMath, write, type ShaderJob, type ViewportShaderOptions
 } from './shader.js';
 
 export interface ViewportRegion {
@@ -272,19 +272,23 @@ fn catmull(t: f32) -> vec4f {
 }`, regionUniform(layout, region));
 }
 
-export function featureJob(layout: FrameLayout, region: ViewportRegion) {
+function featureWords(temporal: boolean) {
+  return temporal ? 10 : 5;
+}
+
+function featureJob(layout: FrameLayout, region: ViewportRegion, height: number, firstRow?: number) {
   const temporal = layout.kind === 'temporal';
   const bindings = [read('color'), read('material'), read('exposureValue', 'nextExposure'), write('features')];
   if (temporal) bindings.push(read('frame'), read('geometry'), read('motion'), read('materialExtra'));
   const words = materialWords(temporal);
   const strides: Record<string, number> = { colorStride: layout.pixels.color.rowWords };
   if (temporal) strides.motionStride = layout.pixels.motion.rowWords;
-  return shader('features', bindings, region.width, region.height, 1, 32, /* wgsl */ `
+  return shader('features', bindings, region.width, height, 1, 32, /* wgsl */ `
   let p = vec2i(i32(px), i32(py)) + regionOrigin();
-  let dest = (py * params.width + px) * ${temporal ? 10 : 5}u;
+  let dest = (id.y * params.width + px) * ${featureWords(temporal)}u;
   let valid = inside(p, fullOutput());
   if (!valid) {
-    for (var i = 0u; i < ${temporal ? 10 : 5}u; i++) { features[dest + i] = 0u; }
+    for (var i = 0u; i < ${featureWords(temporal)}u; i++) { features[dest + i] = 0u; }
     return;
   }
   ${temporal ? 'let pos = sourcePosition(p, jitter());' : 'let pos = vec2f(p);'}
@@ -319,22 +323,47 @@ export function featureJob(layout: FrameLayout, region: ViewportRegion) {
   `}
 `, shaderMath + (temporal ? frameParams : '') + regionWGSL +
     pixelReader('color', layout.pixels.color) + (temporal ? pixelReader('motion', layout.pixels.motion) : '') +
-    hdrForwardWGSL('pu') + encodeWGSL, regionUniform(layout, region, strides));
+    hdrForwardWGSL('pu') + encodeWGSL, { ...regionUniform(layout, region, strides), firstRow });
 }
 
 const encodeWGSL = /* wgsl */ `
 fn encode(v: f32) -> f32 { return HDRForward(clamp(notNan(v), 0.0, maxF32)); }
 `;
 
-export function embedJob(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, shaderF16: boolean) {
+export function embeddingJobs(
+  model: ViewportModel, layout: FrameLayout, region: ViewportRegion, shaderF16: boolean,
+  tiled: boolean, allocate: (name: string, bytes: number) => void
+) {
+  const { width, height } = region;
+  const [first, second] = model.spec.embed;
+  const work = first.input * first.output + second.input * second.output;
+  // Each embedded pixel consumes a 2x2 block. Only the feature buffer is
+  // local to the band, so history reads and embedded writes stay aligned.
+  const rows = tiled ? 2 * dispatchSpan(height / 2, 2 * width * work) : height;
+  allocate('features', width * rows * featureWords(layout.kind === 'temporal') * 4);
+  allocate('embedded', width * height * second.output);
+  const jobs: ShaderJob[] = [];
+  for (let y = 0; y < height; y += rows) {
+    const count = Math.min(rows, height - y);
+    jobs.push(featureJob(layout, region, count, tiled ? y : undefined),
+      embedJob(model, layout, region, shaderF16, work, count / 2, tiled ? y / 2 : undefined));
+  }
+  return jobs;
+}
+
+function embedJob(
+  model: ViewportModel, layout: FrameLayout, region: ViewportRegion, shaderF16: boolean,
+  work: number, height: number, firstRow?: number
+) {
   const temporal = layout.kind === 'temporal';
   const [first, second] = model.spec.embed;
   const pairs = Math.ceil(first.input / 2);
+  const featureStride = featureWords(temporal);
   const bindings = [read('features'), read('wa', first.name), read('wb', second.name), write('dst', 'embedded')];
   if (temporal) bindings.push(read('warped'));
   const width = region.width / 2;
-  const height = region.height / 2;
   const dispatch = regionUniform(layout, region);
+  dispatch.firstRow = firstRow;
   dispatch.groupPerItem = true;
   // Features arrive as binary16 and the hidden layer already rounds to
   // binary16. Keeping both in that format doubles patch reuse at the
@@ -345,19 +374,21 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
   const roundHidden = shaderF16 ? 'vec4h' : 'quantizeToF16';
   const unroll = (size: number, body: (i: number) => string) =>
     Array.from({ length: size }, (_, i) => body(i)).join('\n  ');
-  return shader('embed', bindings, width / groups, height, 1, 4 * groups * (first.input * first.output + second.input * second.output), /* wgsl */ `
+  return shader('embed', bindings, width / groups, height, 1, 4 * groups * work, /* wgsl */ `
   for (var item = lane; item < ${pairs * 4 * groups}u; item += 64u) {
     let phase = item / ${pairs}u;
     let k = item % ${pairs}u;
     let x = (px * ${groups}u + phase / 4u) * 2u + phase % 2u;
-    let y = py * 2u + (phase / 2u) % 2u;
-    let pixel = y * (params.width * ${2 * groups}u) + x;
+    let dy = (phase / 2u) % 2u;
+    let stride = params.width * ${2 * groups}u;
+    let pixel = (id.y * 2u + dy) * stride + x;
     var value = vec2f(0.0);
     ${temporal ? /* wgsl */ `
-    if (k < 10u) { value = unpack2x16float(features[pixel * 10u + k]); }
+    if (k < ${featureStride}u) { value = unpack2x16float(features[pixel * ${featureStride}u + k]); }
+    let y = py * 2u + dy;
     let p = vec2i(i32(x), i32(y)) + regionOrigin();
     if (k >= 9u && inside(p, fullOutput())) {
-      let j = pixel * 6u;
+      let j = (y * stride + x) * 6u;
       let rg = unpack2x16float(warped[j + 4u]);
       let b = unpack2x16float(warped[j + 5u]).x;
       switch k {
@@ -366,7 +397,7 @@ export function embedJob(model: ViewportModel, layout: FrameLayout, region: View
         default: { value = unpack2x16float(warped[j + k - 9u]); }
       }
     }
-    ` : 'value = unpack2x16float(features[pixel * '+pairs+'u + k]);'}
+    ` : 'value = unpack2x16float(features[pixel * '+featureStride+'u + k]);'}
     featurePairs[item] = vec2<${scalar}>(value);
   }
   workgroupBarrier();

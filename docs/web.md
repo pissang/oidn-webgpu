@@ -288,7 +288,7 @@ Loader options for Temporal and Spatial
 | `device` | `GPUDevice` | Requested by the library | Share your renderer's GPU device |
 | `priority` | `'responsive' \| 'throughput'` | `'responsive'` | Temporal loader or per-call option for either model. Calls inherit the loader priority for Temporal. Responsive yields between batches, throughput submits the frame together |
 | `targetSubmitMs` | positive number | `12` | Target duration in milliseconds for responsive batches |
-| `maxMemoryBytes` | positive number | Device limits | Limit on planned bytes including weights, workspace and history |
+| `maxMemoryBytes` | positive number | Device limits | Cap planned memory for weights, workspace and history. With automatic `shader-f16`, setting a cap can increase initial preparation time to reduce tiling |
 | `tileSize` | `[width, height]` | Automatic | Maximum output region size in multiples of 32 pixels |
 | `dot` | `'unpack' \| 'packed' \| 'matrix'` | Automatic | The default prefers subgroup matrices with float32 accumulation, then `shader-f16`, then `'unpack'`. Explicit `'matrix'` requires compatible subgroup matrices. `'unpack'` and `'packed'` reduce weight memory at a possible cost in frame time |
 

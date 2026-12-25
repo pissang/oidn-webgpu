@@ -156,7 +156,7 @@ export class BrowserViewport {
 
   private async prepareWorkspace(layout: FrameLayout) {
     if (this.disposed || !this.model) throw new Error('Viewport denoiser is disposed');
-    const plan = planViewportFrame(this.model, layout, this.device.limits, this.options, this.packed);
+    const plan = planViewportFrame(this.model, layout, this.device.limits, this.options, this.packed, this.pipelines.size === 0);
     let workspace: ViewportWorkspace | undefined;
     const weights = new Map(this.weights);
     const pipelines = new Map(this.pipelines);
@@ -196,7 +196,8 @@ export class BrowserViewport {
       textures = this.textures.prepare(layout);
       void textures.catch(() => {});
       const device = this.device as unknown as OIDNGPUAsyncDevice;
-      for (const { label, code } of plan.jobs) {
+      const jobs = plan.prewarm.length ? plan.jobs.concat(plan.prewarm) : plan.jobs;
+      for (const { label, code } of jobs) {
         if (pipelines.has(code) || pending.has(code)) continue;
         const promise = compileBrowserPipeline(device, 'viewport/' + label, code);
         pending.set(code, promise);

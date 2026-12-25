@@ -101,27 +101,35 @@ export function convBindings(conv: ViewportConv, input: string, options: ConvOpt
 
 // Intermediate panel outputs are four adjacent channels of one pixel.
 // The correction, scale, bias and optional residual all share that grouping.
-function panelQuantize4(conv: ViewportConv, options: ConvOptions, unsignedInput: boolean) {
+export function panelValuesWGSL(
+  conv: ViewportConv, stage: 'expand' | 'output', residual = false, unsignedInput = false
+) {
   const words = conv.output / 4;
-  const correction = unsignedInput ? '' : ` + bitcast<vec4i>(weights[${words * 2}u + word])`;
-  const residual = options.residual
+  const weights = stage === 'expand' ? 'expandWeights' : 'weights';
+  const correction = unsignedInput ? '' : ` + bitcast<vec4i>(${weights}[${words * 2}u + word])`;
+  const add = residual
     ? 'value = fma(vec4f(unpack4xU8(res[index])), vec4f(params.residualScale), value);'
     : '';
   return /* wgsl */ `
-fn quantize4(accum: vec4i, word: u32, index: u32) -> u32 {
+fn ${stage === 'expand' ? 'expandValue' : 'panelValue'}(accum: vec4i, word: u32, index: u32) -> vec4f {
   let total = accum${correction};
-  let scale = bitcast<vec4f>(weights[word]);
-  let bias = bitcast<vec4f>(weights[${words}u + word]);
+  let scale = bitcast<vec4f>(${weights}[word]);
+  let bias = bitcast<vec4f>(${weights}[${words}u + word]);
   var value = fma(vec4f(total), scale, bias);
-  ${residual}
-  return pack4xU8(vec4u(round(clamp(value, vec4f(0.0), vec4f(255.0)))));
+  ${add}
+  return round(clamp(value, vec4f(0.0), vec4f(255.0)));
 }`;
 }
 
 export function quantizeWGSL(
   conv: ViewportConv, options: ConvOptions, dot: ViewportScalarDot | 'panel', unsignedInput = dot === 'unpack'
 ) {
-  if (dot === 'panel' && options.headChannels === undefined) return panelQuantize4(conv, options, unsignedInput);
+  if (dot === 'panel' && options.headChannels === undefined) {
+    return panelValuesWGSL(conv, 'output', !!options.residual, unsignedInput) + /* wgsl */ `
+fn quantize4(accum: vec4i, word: u32, index: u32) -> u32 {
+  return pack4xU8(vec4u(panelValue(accum, word, index)));
+}`;
+  }
   const weightsWords = dot === 'panel' ? 0 : conv.input * conv.output * conv.kernel * conv.kernel / 4;
   const residual = options.residual
     ? `value = fma(f32(codeAt(res[(sy * tensorWidth + sx) * ${conv.output / 4}u + o / 4u], o % 4u)), params.residualScale, value);`

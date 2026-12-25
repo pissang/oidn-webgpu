@@ -4,14 +4,14 @@ import { roundUp } from '../kernels/common.js';
 import type { FrameLayout } from './frame.js';
 import { viewportFrameBytes } from './frame.js';
 import {
-  embedJob, exposureBinEdge, exposureJobs, featureJob, geometryJob, materialJob, materialWords, warpJob, type ViewportRegion
+  embeddingJobs, exposureBinEdge, exposureJobs, geometryJob, materialJob, materialWords, warpJob, type ViewportRegion
 } from './input.js';
 import {
   viewportAlignment, viewportLevels, viewportScalar, type ViewportConv, type ViewportModel
 } from './model.js';
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot, type ViewportScalarDot } from './network.js';
-import { pointwiseJobs, supportsViewportTiles } from './tiled.js';
+import { planExpansion, pointwiseJobs, supportsViewportTiles, type Expansion } from './tiled.js';
 import { winogradJobs } from './winograd.js';
 import { matrixConvJobs, selectViewportMatrix } from './matrix.js';
 import { downsampleJob, filterJob, firstPyramidJob, outputJob } from './reconstruct.js';
@@ -69,6 +69,7 @@ export interface ViewportGrid {
 export interface ViewportPlan {
   layout: FrameLayout;
   jobs: ShaderJob[];
+  prewarm: ShaderJob[];
   persistent: Persistent[];
   uniforms: DispatchUniform[];
   slots: { capacity: number; values: string[] }[];
@@ -90,6 +91,7 @@ export function viewportWeights(model: ViewportModel, limits: ViewportLimits, op
     matrix: dot === 'matrix' ? matrix : undefined,
     tiled: options.dot === undefined && !matrix && !!options.tiled && !!options.shaderF16 && supportsViewportTiles(limits),
     shaderF16: options.shaderF16 ?? false,
+    expansions: new Map<string, Expansion>(),
     panels: new Map<string, PanelKind>()
   };
   const weights: Persistent[] = [];
@@ -107,6 +109,13 @@ export function viewportWeights(model: ViewportModel, limits: ViewportLimits, op
     if (block.expand) add(block.expand);
     if (block.project) add(block.project);
     if (block.head) add(block.head.conv, true);
+
+    // A single tiled consumer can use the expanded channels immediately.
+    const consumer = block.project ?? block.head?.conv;
+    if (kernels.tiled && block.expand && consumer &&
+        kernels.panels.get(block.expand.name) === 'direct' && kernels.panels.get(consumer.name) === 'direct') {
+      kernels.expansions.set(block.name, planExpansion(block.expand, consumer, block.pool, limits));
+    }
   }
   const selected: ViewportPlan['dot'] = kernels.tiled ? 'tiled' : dot;
   return { weights, kernels, dot: selected };
@@ -131,6 +140,7 @@ function viewportPersistent(layout: FrameLayout) {
 }
 
 interface ConvKernels {
+  expansions: Map<string, Expansion>;
   dot: ViewportScalarDot;
   matrix?: ReturnType<typeof selectViewportMatrix>;
   shaderF16: boolean;
@@ -138,7 +148,20 @@ interface ConvKernels {
   panels: Map<string, PanelKind>;
 }
 
-function regionalJobs(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, kernels: ConvKernels) {
+interface ConvSchedule extends ConvKernels {
+  compact: boolean;
+  patchLimit: number;
+  prewarm?: ShaderJob[];
+}
+
+interface LayerInputs {
+  residual?: string;
+  headChannels?: number;
+  skip?: string;
+  expand?: Expansion;
+}
+
+function regionalJobs(model: ViewportModel, layout: FrameLayout, region: ViewportRegion, kernels: ConvSchedule) {
   const temporal = layout.kind === 'temporal';
   const { width, height } = region;
   const scratch = new Map<string, number>();
@@ -149,20 +172,21 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     start('warped', width * height * 24);
     jobs.push(warpJob(layout, region));
   }
-  start('features', width * height * (temporal ? 40 : 20));
-  start('embedded', width * height * 32);
-  jobs.push(featureJob(layout, region), embedJob(model, layout, region, kernels.shaderF16));
+  jobs.push(...embeddingJobs(model, layout, region, kernels.shaderF16, kernels.tiled, start));
   let w = width / 2;
   let h = height / 2;
   let activation = 'embedded';
   const skips = [activation];
   const heads: { value: string; channels: number }[] = [];
 
-  const conv = (layer: ViewportConv, src: string, extra?: { residual?: string; headChannels?: number; skip?: string }) => {
-    const { residual, headChannels, skip } = extra ?? {};
+  // Only Winograd changes when a resize crosses the memory budget.
+  // One stripe of each alternate pipeline is enough to populate the cache.
+  const prewarm = kernels.prewarm?.length === 0 ? kernels.prewarm : undefined;
+  const conv = (layer: ViewportConv, src: string, extra?: LayerInputs) => {
+    const { residual, headChannels, skip, expand } = extra ?? {};
     const output = layer.name + '/out';
     start(output, headChannels === undefined
-      ? w * h * layer.output
+      ? w * h * layer.output / (expand?.pool ? 4 : 1)
       : w * h * 16 * Math.ceil(headChannels / 4));
     const options = {
       dot: kernels.dot, headChannels, residual: residual === undefined ? undefined : {
@@ -173,9 +197,12 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     const matrix = kernels.matrix;
     const panel = kernels.panels.get(layer.name);
     if (panel === 'winograd' || panel === 'winograd-i32') {
-      jobs.push(...winogradJobs(layer, src, shape, options, matrix, kernels.shaderF16, start, panel === 'winograd-i32', skip));
+      const transform = { ...options, matrix, shaderF16: kernels.shaderF16, integer: panel === 'winograd-i32',
+        skip, compact: kernels.compact, patchLimit: kernels.patchLimit };
+      jobs.push(...winogradJobs(layer, src, shape, transform, start));
+      if (prewarm) prewarm.push(...winogradJobs(layer, src, shape, { ...transform, compact: !kernels.compact }));
     } else if (matrix && panel === 'direct') jobs.push(...matrixConvJobs(layer, src, shape, options, matrix));
-    else if (panel === 'direct') jobs.push(...pointwiseJobs(layer, src, shape, options));
+    else if (panel === 'direct') jobs.push(...pointwiseJobs(layer, src, shape, options, start, expand));
     else jobs.push(...quantConvJobs(layer, src, shape, options));
     return output;
   };
@@ -194,20 +221,24 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
       }
     }
     const spatial = conv(block.spatial, activation, { skip: fusedSkip });
-    const expanded = block.expand ? conv(block.expand, spatial) : spatial;
-    activation = block.project ? conv(block.project, expanded, { residual: spatial }) : expanded;
+    const expand = kernels.expansions.get(block.name);
+    const expanded = block.expand && !expand ? conv(block.expand, spatial) : spatial;
+    activation = block.project ? conv(block.project, expanded, { residual: spatial, expand }) : expanded;
     if (block.head) {
       const { level, channels } = block.head;
-      heads[level] = { value: conv(block.head.conv, activation, { headChannels: channels }), channels };
+      const value = conv(block.head.conv, activation, { headChannels: channels, expand: block.project ? undefined : expand });
+      heads[level] = { value, channels };
     }
     if (block.pool) {
       w /= 2;
       h /= 2;
-      const pooled = block.name + '/pool';
-      start(pooled, w * h * block.spatial.output);
-      jobs.push(poolingJob(activation, pooled, w, h, block.spatial.output));
-      activation = pooled;
-      skips.push(pooled);
+      if (!expand?.pool) {
+        const pooled = block.name + '/pool';
+        start(pooled, w * h * block.spatial.output);
+        jobs.push(poolingJob(activation, pooled, w, h, block.spatial.output));
+        activation = pooled;
+      }
+      skips.push(activation);
     }
     if (block.name === 'enc3') skips.pop(); // the bottleneck consumes this value directly
   }
@@ -225,7 +256,7 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
 }
 
 function graph(
-  model: ViewportModel, layout: FrameLayout, regions: ViewportRegion[], kernels: ConvKernels
+  model: ViewportModel, layout: FrameLayout, regions: ViewportRegion[], kernels: ConvSchedule
 ) {
   const temporal = layout.kind === 'temporal';
   const inputPixels = layout.input[0] * layout.input[1];
@@ -252,6 +283,18 @@ function graph(
     }
   });
   jobs.push(outputJob(layout));
+  const slots = scratchSlots(jobs, scratch, kernels.tiled);
+  const uniforms = [...new Map(jobs.map(({ uniform }) => [uniform.name, uniform])).values()];
+  const bytes = slotBytes(slots) + uniforms.reduce((n, u) => n + uniformBufferBytes(u.values.length), 0);
+  const largest = slots.reduce((n, slot) => Math.max(n, slot.capacity), 0);
+  return { jobs, slots, uniforms, bytes, largest };
+}
+
+function slotBytes(slots: ViewportPlan['slots']) {
+  return slots.reduce((n, slot) => n + slot.capacity, 0);
+}
+
+function scratchSlots(jobs: ShaderJob[], scratch: Map<string, number>, tryReverse: boolean) {
   const intervals = new Map<string, ActivationInterval>();
   jobs.forEach((job, i) => {
     for (const binding of job.bindings) {
@@ -262,12 +305,22 @@ function graph(
       else intervals.set(binding.value, { value: binding.value, bytes, firstWrite: i, lastRead: i });
     }
   });
-  return { jobs, slots: allocateActivationSlots([...intervals.values()], true) };
+  const live = [...intervals.values()];
+  const slots = allocateActivationSlots(live, true);
+  if (!tryReverse) return slots;
+  // The greedy allocator can grow different slots as the decoder returns
+  // to full resolution. Reversing lifetimes preserves all conflicts and
+  // lets the largest decoder values choose their slots first.
+  const backward = live.map(({ value, bytes, firstWrite, lastRead }) => ({
+    value, bytes, firstWrite: jobs.length - lastRead, lastRead: jobs.length - firstWrite
+  })).sort((a, b) => a.firstWrite - b.firstWrite);
+  const reverse = allocateActivationSlots(backward, true);
+  return slotBytes(reverse) < slotBytes(slots) ? reverse : slots;
 }
 
 export function planViewportFrame(
   model: ViewportModel, layout: FrameLayout, limits: ViewportLimits, options: ViewportPlanOptions = {},
-  prepared = viewportWeights(model, limits, options)
+  prepared = viewportWeights(model, limits, options), warmVariants = false
 ): ViewportPlan {
   const budget = options.maxMemoryBytes ?? Infinity;
   if (!(budget > 0)) throw new Error('Viewport memory budget must be positive');
@@ -299,40 +352,46 @@ export function planViewportFrame(
     core = [Math.min(full[0], options.tileSize[0]), Math.min(full[1], options.tileSize[1])];
   }
   const halo = windowHalo(model);
+  // Reusing a stripe avoids repeating the transform for each output panel.
+  // Try local transforms before accepting the extra halo work of a smaller region.
+  const budgeted = kernels.tiled && budget < Infinity;
+  const variants: ConvSchedule[] = [{ ...kernels, compact: false, patchLimit: bound }];
+  if (budgeted) {
+    variants.push({ ...kernels, compact: true, patchLimit: bound });
+    if (warmVariants) for (const variant of variants) variant.prewarm = [];
+  }
+  const history = persistent.reduce((n, item) => n + (item.history ? item.bytes : 0), 0);
   let smallest = Infinity;
   let smallestBinding = Infinity;
+  const fits = ({ bytes, largest }: ReturnType<typeof graph>) => {
+    const total = permanent + bytes;
+    const largestBinding = Math.max(fixedLargest, largest);
+    smallest = Math.min(smallest, total);
+    smallestBinding = Math.min(smallestBinding, largestBinding);
+    return total <= budget && largestBinding <= bound;
+  };
   for (const candidate of regionCandidates(layout, core, halo)) {
     const regions = regionsFor(layout, candidate, halo);
     const largest = regions.reduce((a, b) => a.width * a.height >= b.width * b.height ? a : b);
-    const sample = graph(model, layout, [largest], kernels);
-    const sampleBytes = sample.slots.reduce((total, slot) => total + slot.capacity, permanent);
-    const sampleBinding = sample.slots.reduce((n, slot) => Math.max(n, slot.capacity), fixedLargest);
-    if (sampleBytes > budget || sampleBinding > bound) {
-      smallest = Math.min(smallest, sampleBytes);
-      smallestBinding = Math.min(smallestBinding, sampleBinding);
-      continue;
-    }
-    const { jobs, slots } = regions.length === 1 ? sample : graph(model, layout, regions, kernels);
-    const uniforms = [...new Map(jobs.map(({ uniform }) => [uniform.name, uniform])).values()];
-    const scratch = slots.reduce((total, slot) => total + slot.capacity, 0);
-    const total = permanent + scratch + uniforms.reduce((bytes, uniform) => bytes + uniformBufferBytes(uniform.values.length), 0);
-    const largestBinding = slots.reduce((n, slot) => Math.max(n, slot.capacity), fixedLargest);
-    smallest = Math.min(smallest, total);
-    smallestBinding = Math.min(smallestBinding, largestBinding);
-    const dispatchFits = jobs.every(job => job.groupX <= limits.maxComputeWorkgroupsPerDimension &&
-      job.groupY <= limits.maxComputeWorkgroupsPerDimension);
-    if (total <= budget && largestBinding <= bound && dispatchFits) {
+    for (const variant of variants) {
+      // Reject oversized regions before building a potentially large grid.
+      if (regions.length > 1 && !fits(graph(model, layout, [largest], variant))) continue;
+      const plan = graph(model, layout, regions, variant);
+      if (!fits(plan)) continue;
+      const { jobs, slots, uniforms } = plan;
+      const limit = limits.maxComputeWorkgroupsPerDimension;
+      if (jobs.some(job => job.groupX > limit || job.groupY > limit)) continue;
+      const total = permanent + plan.bytes;
+      const largestBinding = Math.max(fixedLargest, plan.largest);
+      const prewarm = variant.prewarm ?? [];
       const grid: ViewportGrid = {
         columns: Math.ceil(w / candidate[0]), rows: Math.ceil(h / candidate[1]), overlap: halo,
         inputPixelCount: regions.reduce((sum, region) => sum + region.width * region.height, 0),
         inputShapeCount: new Set(regions.map(region => `${region.width}x${region.height}`)).size,
         tileWidth: candidate[0], tileHeight: candidate[1]
       };
-      return { layout, jobs, slots, persistent, uniforms, regions: regions.length, grid, dot, memory: {
-        weights: weightBytes,
-        history: persistent.reduce((n, item) => n + (item.history ? item.bytes : 0), 0),
-        scratch: total - persistent.reduce((n, item) => n + (item.data || item.history ? item.bytes : 0), 0),
-        external, total, largestBinding
+      return { layout, jobs, prewarm, slots, persistent, uniforms, regions: regions.length, grid, dot, memory: {
+        weights: weightBytes, history, scratch: total - weightBytes - history, external, total, largestBinding
       } };
     }
   }

@@ -21,6 +21,20 @@ export interface ShaderJob {
 export const workgroupX = 8;
 export const workgroupY = 8;
 
+// Bound each dispatch for paced execution while keeping enough groups
+// in flight to amortize dispatch overhead on pointwise layers.
+const dispatchWork = 4096e6;
+
+export function dispatchLimit(workPerItem: number) {
+  return Math.max(1, Math.floor(dispatchWork / workPerItem));
+}
+
+// Minimize peak scratch for paired passes without adding dispatches.
+export function dispatchSpan(items: number, workPerItem: number) {
+  const limit = dispatchLimit(workPerItem);
+  return Math.ceil(items / Math.ceil(items / limit));
+}
+
 export function read(name: string, value = name): ShaderBinding {
   return { name, value };
 }

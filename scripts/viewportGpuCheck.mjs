@@ -459,16 +459,39 @@ await withViewportChrome(async (page, chrome) => {
 
       for (const [inputSize, outputSize] of [[[1280, 720], [1280, 720]], [[1280, 720], [1920, 1080]]]) {
         const bench = await open('temporal', { dot: 'packed' }, { inputSize, outputSize });
+        const auto = await open('temporal', {}, { inputSize, outputSize });
+        const compact = !experimental && device.features.has('shader-f16')
+          ? await open('temporal', { maxMemoryBytes: auto.workspace.memory.total - 1 }, { inputSize, outputSize })
+          : undefined;
         const images = fixture(inputSize);
         const frame = { images, exposure: .375 };
         const times = [];
+        const agreement = [];
+        const candidates = compact ? [auto, compact] : [auto];
+        if (compact) check(compact.workspace.memory.total < auto.workspace.memory.total,
+          'Budgeted temporal workspace did not shrink');
         for (let i = 0; i < 4; i++) {
           const run = await bench.workspace.run(frame);
           check(run.output.every(value => Number.isFinite(value)), 'Non-finite large output');
           times.push(run.durationMs);
+          if (i >= 2) continue;
+          for (const candidate of candidates) {
+            const actual = await candidate.workspace.run(frame);
+            if (candidate === compact) check(actual.regions === 1, 'Budgeted temporal frame was split');
+            const comparison = compare(actual.output, run.output);
+            check(comparison.different === 0, 'Large temporal output differs from packed');
+            agreement.push(comparison);
+          }
+        }
+        auto.weights.dispose();
+        if (compact) {
+          const before = compact.weights.getRuntimeInfo().pipelines;
+          await prepare(compact.weights, true, { inputSize: [97, 53] });
+          check(compact.weights.getRuntimeInfo().pipelines === before, 'Budgeted resize compiled more pipelines');
+          compact.weights.dispose();
         }
         (diagnostics.sizes ??= []).push({ inputSize, outputSize, prepareMs: bench.prepareMs,
-          durationMs: times, memory: bench.weights.getRuntimeInfo().memory });
+          durationMs: times, agreement, memory: bench.weights.getRuntimeInfo().memory });
         bench.weights.dispose();
       }
     }

@@ -2,7 +2,7 @@ import { subgroupMatrixChunkLoop, subgroupMatrixDialect } from '../kernels/subgr
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import type { ViewportConv } from './model.js';
 import { convBindings, convolutionUniform, quantizeWGSL, type ConvOptions, type ConvShape } from './network.js';
-import { e3m4WGSL, shader, type ShaderJob } from './shader.js';
+import { dispatchLimit, e3m4WGSL, shader, type ShaderJob } from './shader.js';
 import {
   directOutputs, winogradCoefficients, winogradEdge, winogradTile, type ViewportMatrix
 } from './matrixWeights.js';
@@ -14,10 +14,6 @@ const height = 2;
 // Stage one complete pixel per lane. A vec4u read supplies 16 unsigned
 // channels, so two 8-wide products share each pair of barriers.
 const pointDepth = 16;
-
-// Bound each dispatch for paced execution while keeping enough groups
-// in flight to amortize dispatch overhead on pointwise layers.
-export const dispatchWork = 4096e6;
 
 export function selectViewportMatrix(config: NativeSubgroupMatrixConfig, limits: {
   maxComputeWorkgroupStorageSize: number;
@@ -102,7 +98,7 @@ export function matrixConvJobs(
   const wordsPerPixel = Math.ceil((head ?? conv.output) / 4);
   const pixelWork = n * conv.input * taps * m * height;
   const tileRows = Math.ceil(shape.height / height);
-  const rows = Math.max(1, Math.floor(dispatchWork / (groups * pixelWork)));
+  const rows = dispatchLimit(groups * pixelWork);
 
   const columns = m / edge;
   const blocks = columns * height;

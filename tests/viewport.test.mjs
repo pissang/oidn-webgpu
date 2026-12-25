@@ -8,7 +8,7 @@ import {
 import { validateViewportModel, VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL } from '../lib/viewport/model.js';
 import { selectViewportMatrix } from '../lib/viewport/matrix.js';
 import { packMatrixPanel } from '../lib/viewport/matrixWeights.js';
-import { planViewportFrame } from '../lib/viewport/plan.js';
+import { planViewportFrame, viewportWeights } from '../lib/viewport/plan.js';
 import { recordViewportPacket } from '../lib/native/program.js';
 
 function archive(entries, version = 3) {
@@ -360,4 +360,113 @@ test('Viewport bounds transformed and direct sums separately before selecting ti
     assert.equal(plan.memory.weights, bytes);
     assert.equal(plan.memory.total, bytes + plan.memory.history + plan.memory.scratch);
   }
+});
+
+function tiledPlanner(spec) {
+  const model = validateViewportModel(tensorsFor(spec));
+  const options = { tiled: true, shaderF16: true };
+  const size = [2560, 1440];
+  const layout = normalizeFrameLayout(spec.kind, size, size, new Map());
+  const prepared = viewportWeights(model, limits, options);
+  return maxMemoryBytes => planViewportFrame(model, layout, limits, { ...options, maxMemoryBytes }, prepared, true);
+}
+
+function assertSlotLifetimes({ jobs, slots }) {
+  const uses = new Map();
+  jobs.forEach((job, i) => {
+    for (const { value } of job.bindings) {
+      if (!uses.has(value)) uses.set(value, { first: i });
+      uses.get(value).last = i;
+    }
+  });
+  for (const slot of slots) {
+    const spans = slot.values.map(value => uses.get(value)).sort((a, b) => a.first - b.first);
+    for (let i = 1; i < spans.length; i++) assert.ok(spans[i - 1].last < spans[i].first);
+  }
+}
+
+test('Viewport streams features and fuses pointwise layers within the default binding limit', () => {
+  for (const spec of [VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL]) {
+    const plan = tiledPlanner(spec)();
+    assert.equal(plan.regions, 1);
+    assert.ok(plan.memory.largestBinding <= limits.maxStorageBufferBindingSize);
+    const bands = plan.jobs.filter(job => job.label === 'features');
+    assert.ok(bands.length > 1);
+    for (const batch of bands) assert.equal(plan.jobs[plan.jobs.indexOf(batch) + 1].label, 'embed');
+    assert.ok(plan.jobs.every(job => !job.label.endsWith('.expd_conv') && !job.label.endsWith('/pool')));
+    assert.ok(plan.slots.every(slot => slot.values.every(value => !value.endsWith('.expd_conv/out'))));
+    for (const block of spec.blocks.filter(block => block.expand)) {
+      const consumer = block.project ?? block.head.conv;
+      const jobs = plan.jobs.filter(job => job.label === consumer.name);
+      assert.ok(jobs.length > 0);
+      for (const job of jobs) {
+        assert.ok(job.bindings.some(binding => binding.value === block.expand.name + '/matrix'));
+        assert.ok(job.bindings.some(binding => binding.value === consumer.name + '/matrix'));
+      }
+    }
+  }
+});
+
+test('Viewport tries a smaller workspace before splitting and prewarms only alternate transforms', () => {
+  for (const spec of [VIEWPORT_SPATIAL, VIEWPORT_TEMPORAL]) {
+    const capped = tiledPlanner(spec);
+    const plan = capped();
+    const roomy = capped(plan.memory.total);
+    assert.deepEqual(roomy.jobs.map(job => job.label), plan.jobs.map(job => job.label));
+    assert.equal(plan.prewarm.length, 0);
+    const compact = capped(plan.memory.total - 1);
+    const layers = spec.blocks.map(block => block.spatial.name);
+    assert.deepEqual(roomy.prewarm.map(job => job.label), layers);
+    assert.deepEqual(compact.prewarm.map(job => job.label), layers.flatMap(name => [name + '/patch', name]));
+    assert.equal(compact.regions, 1);
+    assert.ok(compact.memory.total < plan.memory.total);
+    assert.equal(compact.memory.weights, plan.memory.weights);
+    assert.equal(compact.memory.history, plan.memory.history);
+    assert.ok(compact.jobs.every(job => !job.label.endsWith('/patch')));
+    assert.ok(compact.slots.every(slot => slot.values.every(value => !value.endsWith('/patches'))));
+    assert.ok(compact.jobs.some(job => job.label === 'dec0.spat_conv' && job.bindings.some(b => b.name === 'skip')));
+    const budget = compact.memory.total - 1;
+    const split = capped(budget);
+    assert.ok(split.regions > 1 && split.memory.total <= budget);
+    const shaders = p => new Set([...p.jobs, ...p.prewarm].map(job => job.code));
+    assert.deepEqual(shaders(compact), shaders(roomy));
+    assert.deepEqual(shaders(split), shaders(roomy));
+    for (const frame of [plan, compact, split]) assertSlotLifetimes(frame);
+  }
+});
+
+test('Viewport shortens patch stripes before splitting wide frames across regions', () => {
+  const size = [7680, 384];
+  const model = validateViewportModel(tensorsFor(VIEWPORT_SPATIAL));
+  const layout = normalizeFrameLayout('spatial', size, size, new Map());
+  const plan = planViewportFrame(model, layout, limits, { tiled: true, shaderF16: true });
+  assert.equal(plan.regions, 1);
+  assert.ok(plan.memory.largestBinding <= limits.maxStorageBufferBindingSize);
+  const stripes = plan.jobs.filter(job => job.label === 'enc0.spat_conv/patch');
+  assert.ok(stripes.length > 1);
+  assert.equal(stripes.reduce((rows, job) => rows + job.groupY, 0), size[1] / 4);
+  assert.ok(stripes.at(-1).groupY < stripes[0].groupY);
+});
+
+test('Spatial keeps separate expansion batches when the device cannot bind both panels', () => {
+  const model = validateViewportModel(tensorsFor(VIEWPORT_SPATIAL));
+  const size = [2560, 1440];
+  const layout = normalizeFrameLayout('spatial', size, size, new Map());
+  const plan = maxStorageBuffersPerShaderStage => planViewportFrame(model, layout,
+    { ...limits, maxStorageBuffersPerShaderStage }, { tiled: true, shaderF16: true });
+  const separate = plan(5);
+  assert.equal(separate.dot, 'tiled');
+  assert.equal(separate.regions, 1);
+  assert.ok(separate.jobs.some(job => job.label === 'enc0/pool'));
+  assert.ok(separate.jobs.every(job => job.bindings.filter(b => b.name !== 'params').length <= 5));
+  for (const [producer, consumer] of [['enc0.expd_conv', 'enc0.proj_conv'], ['dec0.expd_conv', 'dec0.fe_conv']]) {
+    const batches = separate.jobs.filter(job => job.label === producer);
+    assert.ok(batches.length > 1);
+    for (const batch of batches) {
+      const next = separate.jobs[separate.jobs.indexOf(batch) + 1];
+      assert.equal(next.label, consumer);
+      assert.equal(batch.groupY, next.groupY);
+    }
+  }
+  assert.equal(plan(4).dot, 'unpack');
 });

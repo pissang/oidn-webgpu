@@ -4,8 +4,10 @@ import {
   directOutputs, winogradCoefficients as coefficients, winogradEdge as edge, winogradTile as tiles, type ViewportMatrix
 } from './matrixWeights.js';
 import { convolutionUniform, panelConstants, quantizeWGSL, type ConvOptions, type ConvShape } from './network.js';
-import { read, write, shader, type ShaderJob } from './shader.js';
-import { spatialThreads, spatialTiles, spatialWords, tiledPanel, tiledTransform } from './tiled.js';
+import { dispatchSpan, read, write, shader, type ShaderJob } from './shader.js';
+import {
+  patchWords, spatialThreads, spatialTiles, spatialWords, tiledPanel, tiledTransform, transformDepth
+} from './tiled.js';
 
 // Process a stripe of 2x2 output tiles at a time. Reuse its transformed
 // activations across all output panels without allocating a full image.
@@ -22,7 +24,7 @@ function inverse(x: string[]) {
   return [`${x[0]} + ${x[1]} + ${x[2]}`, `${x[1]} - ${x[2]} - ${x[3]}`];
 }
 
-function patchSource(input: number, component: string, shaderF16: boolean, tiled: boolean, skip: boolean) {
+function patchSource(input: number, component: string, shaderF16: boolean, tiled: boolean, skip: boolean, depth: number) {
   // Each transformed value is an integer in [-512, 512], even when
   // the matrix API only accepts f32 operands.
   const vector = shaderF16 ? 'vec4h' : 'vec4f';
@@ -50,25 +52,32 @@ fn sampleValue(p: vec2i, k: u32) -> ${vector} {
   const vertical = range(4).map(x => {
     const column = range(4).map(y => `h${y}_${x}`);
     return transform(column).map((v, y) => {
+      if (depth) return `sums[${(y * 4 + x) * spatialTiles * depth}u + lane] = bitcast<vec2i>(${v});`;
       const offset = (y * 4 + x) * (tiled ? 1 : stripeRows) * input / 4;
       const stride = tiled ? 'params.tileWidth * params.height' : 'params.tileWidth';
       return `patches[base + ${stride} * ${offset}u] = vec4<${component}>(${v});`;
     }).join('\n  ');
   });
-  // Eight words per tile across four adjacent tiles. The destination
-  // groups the eight input channels of each left matrix contiguously.
-  const body = /* wgsl */ `
+  // A local transform covers one input block per lane. The separate pass
+  // groups eight input channels of each left matrix contiguously.
+  const coordinates = depth ? /* wgsl */ `
+  let k = offset + lane % ${depth}u;
+  let tx = start % params.tileWidth + lane / ${depth}u;` : /* wgsl */ `
   let item = px * ${patchThreads}u + lane;
   let k = item % 8u + (item / 32u) % ${input / 32}u * 8u;
   let tx = item / ${input}u * 4u + item / 8u % 4u;
-  let pos = vec2i(i32(tx * 2u), i32(py * 2u)) - vec2i(1);
   let tile = id.y * params.tileWidth + tx;
-  let base = tile / ${tiles}u * ${tiles * input / 4}u + k / 2u * ${tiles * 2}u + tile % ${tiles}u * 2u + k % 2u;
+  let base = tile / ${tiles}u * ${tiles * input / 4}u + k / ${patchWords}u * ${tiles * patchWords}u
+    + tile % ${tiles}u * ${patchWords}u + k % ${patchWords}u;`;
+  const transformTile = /* wgsl */ `
+  ${coordinates}
+  let pos = vec2i(i32(tx * 2u), i32(py * 2u)) - vec2i(1);
   ${range(coefficients).map(i => `var h${i >> 2}_${i % 4}: ${vector};`).join('\n  ')}
   ${horizontal.join('\n  ')}
   ${vertical.join('\n  ')}
 `;
-  return { body, helpers };
+  const body = depth ? `if (lane < ${depth * spatialTiles}u) { ${transformTile} }` : transformTile;
+  return { body, helpers, depth };
 }
 
 function matrixProducts(input: number, config: ViewportMatrix) {
@@ -129,15 +138,19 @@ function matrixProducts(input: number, config: ViewportMatrix) {
   ${batches.join('\n  ')}`;
 }
 
-function horizontalInverse() {
+function horizontalInverse(compact: boolean) {
   const horizontal = range(4).map(y => {
-    const row = range(4).map(x => `sums[lane + ${(y * 4 + x) * spatialWords / coefficients}u]`);
+    const row = range(4).map(x => {
+      const index = (y * 4 + x) * spatialWords / coefficients;
+      return compact ? `vec4i(sums[lane * 2u + ${index * 2}u], sums[lane * 2u + ${index * 2 + 1}u])`
+        : `sums[lane + ${index}u]`;
+    });
     return inverse(row).map((v, x) => `let h${y}_${x} = ${v};`).join('\n    ');
   });
   return horizontal.join('\n    ');
 }
 
-function inverseSource(output: number, outputs: number, tiled: boolean) {
+function inverseSource(output: number, outputs: number, tiled: boolean, compact: boolean) {
   // Convert the partial sums to i32 before the inverse. The intermediate
   // sums of up to nine coefficients can exceed the exact range of f32.
   const stores = range(2).map(x => {
@@ -149,7 +162,7 @@ function inverseSource(output: number, outputs: number, tiled: boolean) {
     }`).join('');
   });
   return /* wgsl */ `
-  if (lane < ${(tiled ? spatialTiles : tiles) * outputs / 4}u) {${tiled ? `\n    ${horizontalInverse()}` : ''}
+  if (lane < ${(tiled ? spatialTiles : tiles) * outputs / 4}u) {${tiled ? `\n    ${horizontalInverse(compact)}` : ''}
     let p = lane / ${outputs / 4}u;
     let x = ((start % params.tileWidth) + p) * 2u;
     let y = py * 2u;
@@ -158,40 +171,58 @@ function inverseSource(output: number, outputs: number, tiled: boolean) {
   }`;
 }
 
+interface TransformOptions extends ConvOptions {
+  matrix?: ViewportMatrix;
+  shaderF16: boolean;
+  integer: boolean;
+  skip?: string;
+  compact: boolean;
+  patchLimit: number;
+}
+
+// Without an allocator, emit only the first stripe for pipeline preparation.
 export function winogradJobs(
-  conv: ViewportConv, input: string, shape: ConvShape, options: ConvOptions,
-  config: ViewportMatrix | undefined, shaderF16: boolean, allocate: (name: string, bytes: number) => void,
-  integer = false, skip?: string
+  conv: ViewportConv, input: string, shape: ConvShape, options: TransformOptions,
+  allocate?: (name: string, bytes: number) => void
 ) {
+  const { matrix: config, shaderF16, integer, skip, compact, patchLimit } = options;
   const outputs = config ? config.winograd.outputs : directOutputs;
   const positions = config ? tiles : spatialTiles;
   const panelSize = positions * outputs;
   const component = config ? config.componentType : 'f16';
   const half = component === 'f16' ? 'enable f16;\n' : '';
   const work = conv.name + '/patches';
-  const tileWidth = Math.ceil(shape.width / (2 * tiles)) * tiles;
+  const alignment = compact ? positions : tiles;
+  const tileWidth = Math.ceil(shape.width / (2 * alignment)) * alignment;
   const tileRows = Math.ceil(shape.height / 2);
-  const rows = config ? stripeRows : Math.min(tileRows, tiledStripeRows);
-  const elements = tileWidth * rows * conv.input * coefficients;
-  allocate(work, elements * (component === 'f16' ? 2 : 4));
+  // A wide, short tensor may fit in one binding even when a full stripe
+  // of transformed patches does not. The matrix layout has a fixed plane stride.
+  const rowBytes = tileWidth * conv.input * coefficients * (component === 'f16' ? 2 : 4);
+  const rows = compact ? dispatchSpan(tileRows, tileWidth * conv.input * conv.output * coefficients)
+    : config ? stripeRows : Math.min(tileRows, tiledStripeRows, Math.max(1, Math.floor(patchLimit / rowBytes)));
+  if (!compact && allocate) allocate(work, rows * rowBytes);
   const patchHalf = shaderF16 || component === 'f16';
-  const patch = patchSource(conv.input, component, patchHalf, !config, skip !== undefined);
-  const patchBindings = [read('src', input), { ...write('patches', work), type: `array<vec4<${component}>>` }];
-  if (skip) patchBindings.push(read('skip', skip));
+  const patch = patchSource(conv.input, component, patchHalf, !config, skip !== undefined,
+    compact ? transformDepth(conv.input) : 0);
+  const sources = [read('src', input)];
+  if (skip) sources.push(read('skip', skip));
+  const patchBindings = [...sources, { ...write('patches', work), type: `array<vec4<${component}>>` }];
   const size = coefficients * conv.input * conv.output;
+  const patches = { ...read('patches', work), type: config ? `array<${component}>` : `array<array<vec4h, ${patchWords}>>` };
   const bindings = [
-    { ...read('patches', work), type: config ? `array<${component}>` : 'array<vec4h>' },
+    ...(compact ? sources : [patches]),
     config ? { ...read('expanded', conv.name + '/matrix'), type: `array<${component}, ${size}>` } : tiledPanel(conv, size),
     panelConstants(conv, options), write('dst', conv.name + '/out')
   ];
   const body = /* wgsl */ `
   let start = id.y * params.tileWidth + (px / ${conv.output / outputs}u) * ${positions}u;
   let firstChannel = (px % ${conv.output / outputs}u) * ${outputs}u;
-  ${config ? matrixProducts(conv.input, config) : tiledTransform(conv, integer)}
-  ${inverseSource(conv.output, outputs, !config)}
+  ${config ? matrixProducts(conv.input, config) : tiledTransform(conv, integer, compact ? patch : undefined)}
+  ${inverseSource(conv.output, outputs, !config, compact)}
 `;
-  const sums = config ? `array<f32, ${config.winograd.batch * panelSize}>` : `array<vec4i, ${spatialWords}>`;
-  const helpers = `var<workgroup> sums: ${sums};\n` + quantizeWGSL(conv, options, 'panel');
+  const sums = config ? `array<f32, ${config.winograd.batch * panelSize}>`
+    : compact ? `array<vec2i, ${spatialWords * 2}>` : `array<vec4i, ${spatialWords}>`;
+  const helpers = `var<workgroup> sums: ${sums};\n` + quantizeWGSL(conv, options, 'panel') + (compact ? patch.helpers : '');
   const extensions = half + (config ? subgroupMatrixDialect(config).extensions : '');
   const threads = config ? config.winograd.subgroups * config.subgroupSize : spatialThreads;
   const jobs: ShaderJob[] = [];
@@ -200,11 +231,12 @@ export function winogradJobs(
     const dispatch = convolutionUniform(shape, options, start);
     dispatch.words!.tileWidth = tileWidth;
     dispatch.groupPerItem = true;
-    jobs.push(shader(conv.name + '/patch', patchBindings, tileWidth * conv.input / 4 / patchThreads, count,
+    if (!compact) jobs.push(shader(conv.name + '/patch', patchBindings, tileWidth * conv.input / 4 / patchThreads, count,
       2, patchThreads * 64, patch.body, patch.helpers, { ...dispatch, threads: patchThreads, extensions: patchHalf ? 'enable f16;' : '' }));
     jobs.push(shader(conv.name, bindings, tileWidth / positions * conv.output / outputs, count,
       2, panelSize * conv.input * coefficients, body, helpers,
       { ...dispatch, subgroup: !!config, threads, extensions }));
+    if (!allocate) break;
   }
   return jobs;
 }
