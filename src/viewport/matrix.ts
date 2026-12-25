@@ -1,8 +1,8 @@
 import { subgroupMatrixChunkLoop, subgroupMatrixDialect } from '../kernels/subgroupMatrix.js';
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import type { ViewportConv } from './model.js';
-import { convBindings, convolutionUniform, quantizeWGSL, type ConvOptions, type ConvShape } from './network.js';
-import { dispatchLimit, e3m4WGSL, shader, type ShaderJob } from './shader.js';
+import { convBindings, quantizeWGSL, type ConvOptions, type ConvShape } from './network.js';
+import { e3m4WGSL } from './shader.js';
 import {
   directOutputs, winogradCoefficients, winogradEdge, winogradTile, type ViewportMatrix
 } from './matrixWeights.js';
@@ -61,7 +61,7 @@ function pointChunks(input: number, config: NativeSubgroupMatrixConfig, multiply
   return /* wgsl */ `
   let sx = min(firstX + lane % ${width}u, tensorWidth - 1u);
   let sy = min(firstY + lane / ${width}u, tensorHeight - 1u);
-  let pixelBase = (sy * tensorWidth + sx) * ${input / pointDepth}u;
+  let pixelBase = (sy * tensorWidth + sx - params.inputBase) * ${input / pointDepth}u;
   for (var step = 0u; step < ${input / pointDepth}u; step++) {
     let words = src[pixelBase + step];
     ${unpack}
@@ -71,9 +71,9 @@ function pointChunks(input: number, config: NativeSubgroupMatrixConfig, multiply
   }`;
 }
 
-export function matrixConvJobs(
+export function matrixPass(
   conv: ViewportConv, input: string, shape: ConvShape, options: ConvOptions, config: NativeSubgroupMatrixConfig
-): ShaderJob[] {
+) {
   const { left, right, load, store, multiplyAdd, declare, extensions } = subgroupMatrixDialect(config);
   const edge = config.size;
   const m = width;
@@ -97,8 +97,6 @@ export function matrixConvJobs(
   const groupsOfWords = head === undefined ? n / 4 : n / 16;
   const wordsPerPixel = Math.ceil((head ?? conv.output) / 4);
   const pixelWork = n * conv.input * taps * m * height;
-  const tileRows = Math.ceil(shape.height / height);
-  const rows = dispatchLimit(groups * pixelWork);
 
   const columns = m / edge;
   const blocks = columns * height;
@@ -111,7 +109,7 @@ export function matrixConvJobs(
       var word = 0u;
       if (tx >= 0 && tx < i32(tensorWidth) && ty >= 0 && ty < i32(tensorHeight)) {
         let index = stageChunk * ${kWords}u + i % ${kWords}u;
-        word = src[(u32(ty) * tensorWidth + u32(tx)) * ${inputWords}u + index];
+        word = src[(u32(ty) * tensorWidth + u32(tx) - params.inputBase) * ${inputWords}u + index];
       }
       value = vec4<${component}>(unpack4xI8(word ^ 0x80808080u));
   `;
@@ -146,7 +144,7 @@ export function matrixConvJobs(
     if (x < tensorWidth && y < tensorHeight && word < ${wordsPerPixel}u) {
       let base = p * ${n}u + offset * 4u;
       let sums = vec4f(cTile[base], cTile[base + 1u], cTile[base + 2u], cTile[base + 3u]);
-      let index = (y * tensorWidth + x) * ${wordsPerPixel}u + word;
+      let index = (y * tensorWidth + x - params.outputBase) * ${wordsPerPixel}u + word;
       dst[index] = quantize4(vec4i(sums), word, index);
     }
   ` : /* wgsl */ `
@@ -198,20 +196,13 @@ export function matrixConvJobs(
   const helpers = /* wgsl */ `
 var<workgroup> aTile: array<${component}, ${aWords * 4}>;
 var<workgroup> cTile: array<f32, ${m * n}>;
-` + e3m4WGSL + quantizeWGSL(conv, options, 'panel', point);
+` + (head === undefined ? '' : e3m4WGSL) + quantizeWGSL(conv, options, 'panel', point);
   const bindings = convBindings(conv, input, options, 'matrix');
   if (point) bindings[0].type = 'array<vec4u>';
   bindings.push({ name: 'expanded', value: conv.name + '/matrix', type: `array<${component}, ${panelSize}>` });
   const wgslExtensions = (component === 'f16' ? 'enable f16;\n' : '') + extensions;
-  const jobs: ShaderJob[] = [];
-  for (let start = 0; start < tileRows; start += rows) {
-    const dispatch = convolutionUniform(shape, options, start);
-    dispatch.groupPerItem = true;
-    dispatch.threads = threads;
-    dispatch.extensions = wgslExtensions;
-    jobs.push(shader(conv.name, bindings, groups, Math.min(rows, tileRows - start),
-      conv.kernel === 1 ? 3 : 2, pixelWork, body, helpers,
-      dispatch));
-  }
-  return jobs;
+  return {
+    conv, options, bindings, groups, pixelsPerRow: shape.width * height, work: pixelWork,
+    body, helpers, threads, extensions: wgslExtensions
+  };
 }

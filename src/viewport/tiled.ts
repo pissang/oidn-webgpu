@@ -1,5 +1,6 @@
 import { gemmSharedSizes, gemmTile } from '../kernels/gemm.js';
-import { directOutputs, winogradCoefficients, winogradEdge, winogradTile } from './matrixWeights.js';
+import { matrixPass } from './matrix.js';
+import { directOutputs, winogradCoefficients, winogradEdge, winogradTile, type ViewportMatrix } from './matrixWeights.js';
 import type { ViewportConv } from './model.js';
 import { convolutionUniform, panelConstants, panelValuesWGSL, quantizeWGSL, type ConvOptions, type ConvShape } from './network.js';
 import { dispatchSpan, e3m4WGSL, read, shader, write, type ShaderJob } from './shader.js';
@@ -283,7 +284,10 @@ ${panelValuesWGSL(expand, 'expand')}
 ${options.headChannels ? e3m4WGSL : ''}
 ${quantizeWGSL(conv, options, 'panel')}`;
   const work = fusedPixels * (expand.output * expand.input + panels * directOutputs * conv.input);
-  return { conv, options, bindings, panels: 1, work, body, helpers, threads: fusedThreads };
+  return {
+    conv, options, bindings, groups: 1, pixelsPerRow: fusedPixels, work, body, helpers,
+    threads: fusedThreads, extensions: 'enable f16;'
+  };
 }
 
 function pointwisePass(conv: ViewportConv, src: string, options: ConvOptions) {
@@ -298,33 +302,40 @@ function pointwisePass(conv: ViewportConv, src: string, options: ConvOptions) {
   const helpers = `var<workgroup> sharedInput: array<vec4h, ${sharedInputs}>;\n` +
     (options.headChannels ? e3m4WGSL : '') + quantizeWGSL(conv, options, 'panel');
   const work = tileM * directOutputs * conv.input;
-  return { conv, options, bindings, panels, work, body, helpers, threads };
+  return {
+    conv, options, bindings, groups: panels, pixelsPerRow: tileM, work, body, helpers, threads, extensions: 'enable f16;'
+  };
 }
 
 // If a pair cannot share a workgroup, keep one dispatch of expanded
 // codes live. Residual and head indices always address the full region.
-export function pointwiseJobs(
+export function directJobs(
   conv: ViewportConv, src: string, shape: ConvShape, options: ConvOptions,
-  allocate: (name: string, bytes: number) => void, expansion?: Expansion
+  allocate: (name: string, bytes: number) => void, matrix?: ViewportMatrix, expansion?: Expansion
 ) {
   const fused = expansion && expansion.fusedThreads > 0;
   const expand = fused ? undefined : expansion?.conv;
   const input = expand ? expand.name + '/out' : src;
-  const passes = fused ? [fusedPass(conv, src, options, expansion)] : [pointwisePass(conv, input, options)];
-  if (expand) passes.unshift(pointwisePass(expand, src, { dot: options.dot }));
+  const makePass = (layer: ViewportConv, source: string, settings: ConvOptions) => matrix
+    ? matrixPass(layer, source, shape, settings, matrix)
+    : pointwisePass(layer, source, settings);
+  const passes = fused ? [fusedPass(conv, src, options, expansion)] : [makePass(conv, input, options)];
+  if (expand) passes.unshift(makePass(expand, src, { dot: options.dot }));
   const pixels = shape.width * shape.height;
-  const count = Math.ceil(pixels / (fused ? fusedPixels : tileM));
-  const workPerGroup = passes.reduce((max, pass) => Math.max(max, pass.work * pass.panels), 0);
-  const chunk = dispatchSpan(count, workPerGroup);
-  if (expand) allocate(input, Math.min(pixels, chunk * tileM) * expand.output);
+  const { pixelsPerRow } = passes[0];
+  const count = Math.ceil(pixels / pixelsPerRow);
+  const workPerRow = passes.reduce((max, pass) => Math.max(max, pass.work * pass.groups), 0);
+  const chunk = dispatchSpan(count, workPerRow);
+  if (expand) allocate(input, Math.min(pixels, chunk * pixelsPerRow) * expand.output);
   const jobs: ShaderJob[] = [];
   for (let start = 0; start < count; start += chunk) {
     for (const pass of passes) {
       const dispatch = convolutionUniform(shape, pass.options, start);
-      dispatch.words!.inputBase = expand && pass.conv !== expand ? start * tileM : 0;
-      dispatch.words!.outputBase = pass.conv === expand ? start * tileM : 0;
-      jobs.push(shader(pass.conv.name, pass.bindings, pass.panels, Math.min(chunk, count - start), 3,
-        pass.work, pass.body, pass.helpers, { ...dispatch, groupPerItem: true, threads: pass.threads, extensions: 'enable f16;' }));
+      dispatch.words!.inputBase = expand && pass.conv !== expand ? start * pixelsPerRow : 0;
+      dispatch.words!.outputBase = pass.conv === expand ? start * pixelsPerRow : 0;
+      jobs.push(shader(pass.conv.name, pass.bindings, pass.groups, Math.min(chunk, count - start),
+        pass.conv.kernel === 1 ? 3 : 2, pass.work, pass.body, pass.helpers,
+        { ...dispatch, groupPerItem: true, threads: pass.threads, extensions: pass.extensions }));
     }
   }
   return jobs;

@@ -13,9 +13,9 @@ import {
 } from './model.js';
 import type { NativeSubgroupMatrixConfig } from '../nativeUNetCore.js';
 import { packViewportConv, poolingJob, quantConvJobs, skipJob, type ViewportDot, type ViewportScalarDot } from './network.js';
-import { planExpansion, pointwiseJobs, supportsViewportTiles, type Expansion } from './tiled.js';
+import { directJobs, planExpansion, supportsViewportTiles, type Expansion } from './tiled.js';
 import { winogradJobs } from './winograd.js';
-import { matrixConvJobs, selectViewportMatrix } from './matrix.js';
+import { selectViewportMatrix } from './matrix.js';
 import { downsampleJob, filterJob, firstPyramidJob, outputJob } from './reconstruct.js';
 import { regionCandidates, regionsFor, windowHalo } from './regions.js';
 import { workgroupX, workgroupY, type DispatchUniform, type ShaderJob } from './shader.js';
@@ -114,11 +114,13 @@ export function viewportWeights(model: ViewportModel, limits: ViewportLimits, op
     if (block.project) add(block.project);
     if (block.head) add(block.head.conv, true);
 
-    // A single tiled consumer can use the expanded channels immediately.
+    // Pair only direct passes so that both cover the same pixels per dispatch.
     const consumer = block.project ?? block.head?.conv;
-    if (kernels.tiled && block.expand && consumer &&
+    if (block.expand && consumer &&
         kernels.panels.get(block.expand.name) === 'direct' && kernels.panels.get(consumer.name) === 'direct') {
-      kernels.expansions.set(block.name, planExpansion(block.expand, consumer, block.pool, limits));
+      kernels.expansions.set(block.name, kernels.tiled
+        ? planExpansion(block.expand, consumer, block.pool, limits)
+        : { conv: block.expand, fusedThreads: 0, pool: false });
     }
   }
   const selected: ViewportPlan['dot'] = kernels.tiled ? 'tiled' : dot;
@@ -176,7 +178,7 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
     start('warped', width * height * 24);
     jobs.push(warpJob(layout, region));
   }
-  jobs.push(...embeddingJobs(model, layout, region, kernels.shaderF16, kernels.tiled, start));
+  jobs.push(...embeddingJobs(model, layout, region, kernels.shaderF16, kernels.tiled || !!kernels.matrix, start));
   let w = width / 2;
   let h = height / 2;
   let activation = 'embedded';
@@ -205,8 +207,7 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
         skip, compact: kernels.compact, patchLimit: kernels.patchLimit };
       jobs.push(...winogradJobs(layer, src, shape, transform, start));
       if (prewarm) prewarm.push(...winogradJobs(layer, src, shape, { ...transform, compact: !kernels.compact }));
-    } else if (matrix && panel === 'direct') jobs.push(...matrixConvJobs(layer, src, shape, options, matrix));
-    else if (panel === 'direct') jobs.push(...pointwiseJobs(layer, src, shape, options, start, expand));
+    } else if (panel === 'direct') jobs.push(...directJobs(layer, src, shape, options, start, matrix, expand));
     else jobs.push(...quantConvJobs(layer, src, shape, options));
     return output;
   };
@@ -216,7 +217,8 @@ function regionalJobs(model: ViewportModel, layout: FrameLayout, region: Viewpor
       w *= 2;
       h *= 2;
       const skip = skips.pop()!;
-      if (kernels.tiled && kernels.panels.has(block.spatial.name)) fusedSkip = skip;
+      const panel = kernels.panels.get(block.spatial.name);
+      if (panel === 'winograd' || panel === 'winograd-i32') fusedSkip = skip;
       else {
         const value = block.name + '/skip';
         start(value, w * h * block.spatial.input);

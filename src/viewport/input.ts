@@ -332,21 +332,21 @@ fn encode(v: f32) -> f32 { return HDRForward(clamp(notNan(v), 0.0, maxF32)); }
 
 export function embeddingJobs(
   model: ViewportModel, layout: FrameLayout, region: ViewportRegion, shaderF16: boolean,
-  tiled: boolean, allocate: (name: string, bytes: number) => void
+  banded: boolean, allocate: (name: string, bytes: number) => void
 ) {
   const { width, height } = region;
   const [first, second] = model.spec.embed;
   const work = first.input * first.output + second.input * second.output;
   // Each embedded pixel consumes a 2x2 block. Only the feature buffer is
   // local to the band, so history reads and embedded writes stay aligned.
-  const rows = tiled ? 2 * dispatchSpan(height / 2, 2 * width * work) : height;
+  const rows = banded ? 2 * dispatchSpan(height / 2, 2 * width * work) : height;
   allocate('features', width * rows * featureWords(layout.kind === 'temporal') * 4);
   allocate('embedded', width * height * second.output);
   const jobs: ShaderJob[] = [];
   for (let y = 0; y < height; y += rows) {
     const count = Math.min(rows, height - y);
-    jobs.push(featureJob(layout, region, count, tiled ? y : undefined),
-      embedJob(model, layout, region, shaderF16, work, count / 2, tiled ? y / 2 : undefined));
+    jobs.push(featureJob(layout, region, count, banded ? y : undefined),
+      embedJob(model, layout, region, shaderF16, work, count / 2, banded ? y / 2 : undefined));
   }
   return jobs;
 }

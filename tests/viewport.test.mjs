@@ -334,13 +334,16 @@ test('Viewport chooses an exact kernel per layer and budgets the selected weight
   const model = validateViewportModel(tensors);
   const layout = normalizeFrameLayout('temporal', [95, 65], [153, 109], new Map());
   const matrix = { componentType: 'f16', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'naga' };
-  const weight = tensors.get('enc0.spat_conv.weight').data;
+  const weight = tensors.get('dec0.spat_conv.weight').data;
   for (const [value, kind] of [[1, 'winograd'], [100, 'direct'], [127, 'packed']]) {
     weight.fill(value);
     const plan = planViewportFrame(model, layout, limits, { matrix });
-    const panel = plan.persistent.find(item => item.name === 'enc0.spat_conv/matrix');
+    const panel = plan.persistent.find(item => item.name === 'dec0.spat_conv/matrix');
     assert.equal(panel !== undefined, kind !== 'packed');
-    assert.equal(plan.jobs.some(job => job.label === 'enc0.spat_conv/patch'), kind === 'winograd');
+    const patch = plan.jobs.find(job => job.label === 'dec0.spat_conv/patch');
+    assert.equal(!!patch, kind === 'winograd');
+    assert.equal(plan.jobs.some(job => job.label === 'dec0/skip'), !patch);
+    if (patch) assert.ok(patch.bindings.some(binding => binding.name === 'skip'));
     const bytes = plan.persistent.reduce((sum, item) => sum + (item.data?.byteLength ?? 0), 0);
     assert.equal(plan.memory.weights, bytes);
     assert.equal(plan.memory.total, bytes + plan.memory.history + plan.memory.scratch);
@@ -484,24 +487,29 @@ test('Viewport shortens patch stripes before splitting wide frames across region
   }
 });
 
-test('Spatial keeps separate expansion batches when the device cannot bind both panels', () => {
+test('Spatial streams expansion batches for matrices and for tiles with five storage bindings', () => {
   const model = validateViewportModel(tensorsFor(VIEWPORT_SPATIAL));
   const size = [2560, 1440];
   const layout = normalizeFrameLayout('spatial', size, size, new Map());
-  const plan = maxStorageBuffersPerShaderStage => planViewportFrame(model, layout,
-    { ...limits, maxStorageBuffersPerShaderStage }, { shaderF16: true });
-  const separate = plan(5);
-  assert.equal(separate.dot, 'tiled');
-  assert.equal(separate.regions, 1);
-  assert.ok(separate.jobs.some(job => job.label === 'enc0/pool'));
-  assert.ok(separate.jobs.every(job => job.bindings.filter(b => b.name !== 'params').length <= 5));
-  for (const [producer, consumer] of [['enc0.expd_conv', 'enc0.proj_conv'], ['dec0.expd_conv', 'dec0.fe_conv']]) {
-    const batches = separate.jobs.filter(job => job.label === producer);
-    assert.ok(batches.length > 1);
-    for (const batch of batches) {
-      const next = separate.jobs[separate.jobs.indexOf(batch) + 1];
-      assert.equal(next.label, consumer);
-      assert.equal(batch.groupY, next.groupY);
+  const plan = (maxStorageBuffersPerShaderStage, matrix) => planViewportFrame(model, layout,
+    { ...limits, maxStorageBuffersPerShaderStage }, { shaderF16: true, matrix });
+  const matrix = { componentType: 'f16', resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'naga' };
+  for (const config of [undefined, matrix]) {
+    const separate = plan(5, config);
+    assert.equal(separate.dot, config ? 'matrix' : 'tiled');
+    assertSlotLifetimes(separate);
+    assert.ok(separate.jobs.filter(job => job.label === 'features').length > 1);
+    assert.equal(separate.regions, 1);
+    assert.ok(separate.jobs.some(job => job.label === 'enc0/pool'));
+    assert.ok(separate.jobs.every(job => job.bindings.filter(b => b.name !== 'params').length <= 5));
+    for (const [producer, consumer] of [['enc0.expd_conv', 'enc0.proj_conv'], ['dec0.expd_conv', 'dec0.fe_conv']]) {
+      const batches = separate.jobs.filter(job => job.label === producer);
+      assert.ok(batches.length > 1);
+      for (const batch of batches) {
+        const next = separate.jobs[separate.jobs.indexOf(batch) + 1];
+        assert.equal(next.label, consumer);
+        assert.equal(batch.groupY, next.groupY);
+      }
     }
   }
   assert.equal(plan(4).dot, 'unpack');

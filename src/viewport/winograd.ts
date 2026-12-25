@@ -43,8 +43,8 @@ function patchSource(input: number, component: string, shaderF16: boolean, skip:
   const sample = skip ? /* wgsl */ `
   let a = skip[(q.y * params.tensorWidth + q.x) * ${input / 4}u + k];
   let b = src[(q.y / 2u * (params.tensorWidth / 2u) + q.x / 2u) * ${input / 4}u + k];
-  let value = min(vec4h(unpack4xU8(a)) + vec4h(unpack4xU8(b)), vec4h(255));
-  return select(vec4h(0), value, all(vec2i(q) == p)) - vec4h(128);` : /* wgsl */ `
+  let value = min(${vector}(unpack4xU8(a)) + ${vector}(unpack4xU8(b)), ${vector}(255));
+  return select(${vector}(0), value, all(vec2i(q) == p)) - ${vector}(128);` : /* wgsl */ `
   let sample = src[(q.y * params.tensorWidth + q.x) * ${input / 4}u + k];
   let word = select(0u, sample, all(vec2i(q) == p));
   return ${vector}(unpack4xI8(word ^ 0x80808080u));`;
@@ -123,8 +123,12 @@ function matrixProducts(input: number, config: ViewportMatrix) {
       return store('sums', `subgroup * ${panelSize}u + ${offset}u`, `c${sum}`, `${outputs}u`);
     });
     const horizontal = range(batch / 4).map(y => {
-      const row = range(4).map(x => `i32(sums[index + ${(y * 4 + x) * panelSize}u])`);
-      return inverse(row).map((v, x) => `h${first / 4 + y}_${x}[j] = ${v};`).join('\n      ');
+      const row = range(4).map(x => {
+        const offset = (y * 4 + x) * panelSize;
+        const values = range(4).map(j => `sums[lane * 4u + ${offset + j}u]`);
+        return `vec4i(vec4f(${values.join(', ')}))`;
+      });
+      return inverse(row).map((v, x) => `h${first / 4 + y}_${x} = ${v};`).join('\n    ');
     });
     // Each batch contains complete rows of coefficients. Keep their
     // horizontal inverse in registers before reusing the shared array.
@@ -133,10 +137,7 @@ function matrixProducts(input: number, config: ViewportMatrix) {
   ${stores.join('\n  ')}
   workgroupBarrier();
   if (lane < ${panelSize / 4}u) {
-    for (var j = 0u; j < 4u; j++) {
-      let index = lane * 4u + j;
-      ${horizontal.join('\n      ')}
-    }
+    ${horizontal.join('\n    ')}
   }`;
   });
   return /* wgsl */ `
