@@ -5,7 +5,7 @@ User-visible changes to the browser library `oidn-webgpu` are documented in this
 ## [Unreleased]
 
 - Add [OIDN 3 Viewport](docs/web.md#oidn-3-viewport) through `loadDenoiser` (Spatial) and `loadTemporalDenoiser` (Temporal). Temporal maintains history per instance and supports 1× to 3× output, automatic resizing and history reset. Viewport accepts float32 and binary16 images, GPU buffers and GPU textures for input and output.
-- Reduce Spatial and Temporal frame time on devices with `shader-f16` or compatible subgroup matrices. These paths use more weight memory than [explicit integer modes](docs/web.md#oidn-3-viewport).
+- Reduce Spatial and Temporal frame time on devices with `shader-f16` or compatible subgroup matrices. These paths use more weight memory than [explicit integer modes](docs/web.md#oidn-3-viewport). Subgroup matrices can now process wider images without splitting them into tiles.
 - With automatic `shader-f16`, both models can process 2560 × 1440 in one region with a 128 MiB storage buffer binding limit. Wide images may use fewer tiles and more total memory. Initial preparation can take longer, especially when `maxMemoryBytes` is set.
 - Resizing or changing the upscale factor reuses existing pipelines when image formats and channel counts stay the same. Repeated texture inputs take less CPU time to submit.
 

@@ -398,10 +398,10 @@ impl Program {
 }
 
 /// Device capabilities passed to the planner (config words 5..).
-fn capability_words(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Vec<u32> {
+fn capability_words(device: &wgpu::Device, adapter: Option<&wgpu::Adapter>) -> Vec<u32> {
     let features = device.features();
     let limits = device.limits();
-    let info = adapter.get_info();
+    let info = device.adapter_info();
     let mut bits = 0;
     if features.contains(wgpu::Features::SHADER_F16) {
         bits |= 1;
@@ -410,7 +410,9 @@ fn capability_words(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Vec<u32> 
         bits |= 2;
     }
     let mut matrices = Vec::new();
-    if features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX) {
+    if let Some(adapter) = adapter
+        && features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+    {
         bits |= 8;
         let scalar = |scalar| match scalar {
             wgpu::CooperativeScalarType::F32 => Some(0),
@@ -454,7 +456,7 @@ fn capability_words(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Vec<u32> 
 /// Planner config words (see `src/native/program.ts`).
 fn config_words(device: &wgpu::Device, adapter: &wgpu::Adapter, config: &NetworkConfig) -> Vec<u32> {
     let mut words = vec![2, config.width, config.height, config.precision as u32, config.kernel as u32];
-    words.extend(capability_words(device, adapter));
+    words.extend(capability_words(device, Some(adapter)));
     words.push(match config.double_buffer {
         None => 0,
         Some(false) => 1,

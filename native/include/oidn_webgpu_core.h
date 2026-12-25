@@ -127,8 +127,8 @@ void oidnw_core_collect(void);
  *   specular albedo, normal, roughness, depth, motion.
  * Version 4 appends the capability block used by the U-Net config, from
  * feature bits through matrix configurations. A packed-dot flag of 1
- * explicitly selects the packed kernel. With 0, compatible devices use
- * cooperative matrices for layers whose accumulators are exact in float32.
+ * explicitly selects the packed kernel. With 0, the planner prefers compatible
+ * cooperative matrices, then shader-f16 acceleration, then integer execution.
  *
  * Replay uses the version 2 program structure with version word 3, the same
  * META section, and the following trailing u32 words:

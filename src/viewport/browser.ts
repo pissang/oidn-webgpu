@@ -4,7 +4,6 @@ import { summarizeTimes } from '../denoiseRun.js';
 import { normalizePriority } from '../denoiserConfig.js';
 import { scopedGPUWork } from '../gpuErrorScope.js';
 import type { OIDNGPUAsyncDevice, OIDNGPUBuffer, OIDNGPUComputePassEncoder, OIDNGPUComputePipeline, OIDNGPUDevice } from '../gpuTypes.js';
-import { selectSubgroupMatrixConfig } from '../kernels/subgroupMatrix.js';
 import { LayeredPacing } from '../layeredPacing.js';
 import type { DenoiserSource } from '../main.js';
 import { OIDNResourceTracker } from '../resourceTracker.js';
@@ -15,14 +14,17 @@ import {
   type ViewportFrameParams, type ViewportRole
 } from './frame.js';
 import type { ViewportModel } from './model.js';
-import { planViewportFrame, viewportWeights, type ViewportGrid, type ViewportMemory, type ViewportPlan, type ViewportPlanOptions } from './plan.js';
+import {
+  planViewportFrame, viewportCapabilities, viewportWeights,
+  type ViewportGrid, type ViewportMemory, type ViewportPlan, type ViewportPlanOptions
+} from './plan.js';
 import { ViewportProfile } from './profile.js';
 import {
   allocateViewportTextureStaging, encodeViewportTextureCopies, releaseViewportTextureStaging, ViewportTextureCopies,
   type ViewportTextureImage, type ViewportTextureStaging
 } from './texture.js';
 
-export interface ViewportOptions extends Omit<ViewportPlanOptions, 'matrix' | 'shaderF16' | 'tiled'> {
+export interface ViewportOptions extends Omit<ViewportPlanOptions, 'matrix' | 'shaderF16'> {
   device?: GPUDevice;
   priority?: Priority;
   targetSubmitMs?: number;
@@ -108,9 +110,8 @@ export class BrowserViewport {
     this.priority = normalizePriority(options, 'responsive');
     this.target = options.targetSubmitMs ?? 12;
     if (!(Number.isFinite(this.target) && this.target > 0)) throw new Error('Viewport targetSubmitMs must be positive and finite');
-    const matrix = selectSubgroupMatrixConfig(device as unknown as OIDNGPUDevice);
     this.packed = viewportWeights(model, device.limits, {
-      ...options, matrix, tiled: true, shaderF16: device.features.has('shader-f16')
+      ...options, ...viewportCapabilities(device as unknown as OIDNGPUDevice)
     });
     observeViewportDevice(device, new WeakRef(this));
   }

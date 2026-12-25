@@ -80,27 +80,42 @@ fn viewport_gpu_frames() {
             .prepare_with_adapter(&device, &adapter, &layout, ViewportOptions::default(), None)
             .unwrap();
         upload(&queue, &prepared, temporal);
-        let mut packed = model
-            .prepare(
-                &device,
-                &layout,
-                ViewportOptions {
-                    packed_dot: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .unwrap();
-        upload(&queue, &packed, temporal);
+        let prepare = |options| {
+            let workspace = model.prepare(&device, &layout, options, None).unwrap();
+            upload(&queue, &workspace, temporal);
+            workspace
+        };
+        let run = |workspace: &mut oidn_webgpu::PreparedViewport, params| {
+            workspace.submit(&queue, params).unwrap();
+            read(&device, &queue, workspace)
+        };
+        let mut standard = prepare(ViewportOptions::default());
+        let mut packed = prepare(ViewportOptions {
+            packed_dot: true,
+            ..Default::default()
+        });
         let first_params = ViewportParams {
             jitter: [-0.25, 0.25],
             frame_id: Some(20),
             ..Default::default()
         };
-        prepared.submit(&queue, first_params).unwrap();
-        let first = read(&device, &queue, &prepared);
-        packed.submit(&queue, first_params).unwrap();
-        assert_eq!(first, read(&device, &queue, &packed));
+        let first = run(&mut prepared, first_params);
+        assert_eq!(first, run(&mut standard, first_params));
+        assert_eq!(first, run(&mut packed, first_params));
+
+        // On small frames FP16 panels cost more than the scratch space they save.
+        let standard_bytes = standard.info().workspace_bytes;
+        let packed_bytes = packed.info().workspace_bytes;
+        if standard_bytes > packed_bytes {
+            for budget in [standard_bytes - 1, packed_bytes] {
+                let mut capped = prepare(ViewportOptions {
+                    max_memory_bytes: budget.try_into().unwrap(),
+                    ..Default::default()
+                });
+                assert!(capped.info().workspace_bytes <= budget);
+                assert_eq!(first, run(&mut capped, first_params));
+            }
+        }
         assert!(first.iter().all(|x| x.is_finite() && *x >= 0.0));
         assert!(first.iter().any(|&x| x > 0.1));
         eprintln!(
@@ -130,8 +145,8 @@ fn viewport_gpu_frames() {
                 frame_id: Some(21),
                 ..Default::default()
             };
-            prepared.submit(&queue, second_params).unwrap();
-            let second = read(&device, &queue, &prepared);
+            let second = run(&mut prepared, second_params);
+            assert_eq!(second, run(&mut standard, second_params));
             assert_ne!(first, second);
             assert!(second.iter().all(|x| x.is_finite() && *x >= 0.0));
             let reverse_z = ViewportParams {
@@ -142,19 +157,13 @@ fn viewport_gpu_frames() {
                 },
                 ..Default::default()
             };
-            prepared.submit(&queue, reverse_z).unwrap();
-            assert!(
-                read(&device, &queue, &prepared)
-                    .iter()
-                    .all(|x| x.is_finite())
-            );
+            assert!(run(&mut prepared, reverse_z).iter().all(|x| x.is_finite()));
             second
         } else {
             first.clone()
         };
         prepared.reset().unwrap();
-        prepared.submit(&queue, first_params).unwrap();
-        assert_eq!(first, read(&device, &queue, &prepared));
+        assert_eq!(first, run(&mut prepared, first_params));
         samples.insert(
             if temporal { "temporal" } else { "spatial" }.to_string(),
             serde_json::json!({ "first": first, "second": second }),

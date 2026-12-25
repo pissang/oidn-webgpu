@@ -9,9 +9,8 @@ import {
   patchWords, spatialThreads, spatialTiles, spatialWords, tiledPanel, tiledTransform, transformDepth
 } from './tiled.js';
 
-// Process a stripe of 2x2 output tiles at a time. Reuse its transformed
-// activations across all output panels without allocating a full image.
-const stripeRows = 8;
+// Each matrix stripe stores 16 half or 8 float rows per column, channel and coefficient.
+const matrixStripeBytes = 32;
 const tiledStripeRows = 24;
 const patchThreads = 64;
 const range = (count: number) => Array.from({ length: count }, (_, i) => i);
@@ -24,7 +23,18 @@ function inverse(x: string[]) {
   return [`${x[0]} + ${x[1]} + ${x[2]}`, `${x[1]} - ${x[2]} - ${x[3]}`];
 }
 
-function patchSource(input: number, component: string, shaderF16: boolean, tiled: boolean, skip: boolean, depth: number) {
+// Pack half pairs explicitly because Naga cannot bitcast vec4h to vec2i.
+const patchPacking = /* wgsl */ `
+fn packPatch(v: vec4h) -> vec2i {
+  return bitcast<vec2i>(vec2u(pack2x16float(vec2f(v.xy)), pack2x16float(vec2f(v.zw))));
+}
+fn unpackPatch(v: vec2i) -> vec4f {
+  let bits = bitcast<vec2u>(v);
+  return vec4f(unpack2x16float(bits.x), unpack2x16float(bits.y));
+}
+`;
+
+function patchSource(input: number, component: string, shaderF16: boolean, skip: boolean, depth: number) {
   // Each transformed value is an integer in [-512, 512], even when
   // the matrix API only accepts f32 operands.
   const vector = shaderF16 ? 'vec4h' : 'vec4f';
@@ -39,6 +49,7 @@ function patchSource(input: number, component: string, shaderF16: boolean, tiled
   let word = select(0u, sample, all(vec2i(q) == p));
   return ${vector}(unpack4xI8(word ^ 0x80808080u));`;
   const helpers = /* wgsl */ `
+${depth ? patchPacking : ''}
 fn sampleValue(p: vec2i, k: u32) -> ${vector} {
   let size = vec2i(i32(params.tensorWidth), i32(params.tensorHeight));
   let q = vec2u(clamp(p, vec2i(0), size - vec2i(1)));${sample}
@@ -52,10 +63,9 @@ fn sampleValue(p: vec2i, k: u32) -> ${vector} {
   const vertical = range(4).map(x => {
     const column = range(4).map(y => `h${y}_${x}`);
     return transform(column).map((v, y) => {
-      if (depth) return `sums[${(y * 4 + x) * spatialTiles * depth}u + lane] = bitcast<vec2i>(${v});`;
-      const offset = (y * 4 + x) * (tiled ? 1 : stripeRows) * input / 4;
-      const stride = tiled ? 'params.tileWidth * params.height' : 'params.tileWidth';
-      return `patches[base + ${stride} * ${offset}u] = vec4<${component}>(${v});`;
+      if (depth) return `sums[${(y * 4 + x) * spatialTiles * depth}u + lane] = packPatch(${v});`;
+      const offset = (y * 4 + x) * input / 4;
+      return `patches[base + params.tileWidth * params.height * ${offset}u] = vec4<${component}>(${v});`;
     }).join('\n  ');
   });
   // A local transform covers one input block per lane. The separate pass
@@ -92,7 +102,7 @@ function matrixProducts(input: number, config: ViewportMatrix) {
   // Subgroups divide the 16 transform coefficients evenly.
   const products = range(planes).map(i => {
     const plane = `(subgroup + ${i * subgroups}u)`;
-    const aBase = `(${plane} * ${stripeRows}u * params.tileWidth + start) * ${input}u + k * ${tiles}u`;
+    const aBase = `(${plane} * params.height * params.tileWidth + start) * ${input}u + k * ${tiles}u`;
     const bBase = `(${plane} * ${outputs}u + firstChannel * ${coefficients}u) * ${input}u + k * ${outputs}u`;
     const a = range(m).map(j =>
       `let a${j} = ${load(left, 'patches', `${aBase} + ${j * edge * edge}u`, `${edge}u`)};`);
@@ -180,29 +190,38 @@ interface TransformOptions extends ConvOptions {
   patchLimit: number;
 }
 
+function planStripes(conv: ViewportConv, shape: ConvShape, options: TransformOptions) {
+  const alignment = options.compact ? spatialTiles : tiles;
+  const tileWidth = Math.ceil(shape.width / (2 * alignment)) * alignment;
+  const tileRows = Math.ceil(shape.height / 2);
+  if (options.compact) {
+    const rows = dispatchSpan(tileRows, tileWidth * conv.input * conv.output * coefficients);
+    return { tileWidth, tileRows, rows, bytes: 0 };
+  }
+  // Reuse a stripe across output panels, shortening it for wide frames.
+  const componentBytes = options.matrix?.componentType === 'f32' ? 4 : 2;
+  const rowBytes = tileWidth * conv.input * coefficients * componentBytes;
+  const target = options.matrix ? matrixStripeBytes / componentBytes : tiledStripeRows;
+  const rows = Math.min(tileRows, target, Math.max(1, Math.floor(options.patchLimit / rowBytes)));
+  return { tileWidth, tileRows, rows, bytes: rows * rowBytes };
+}
+
 // Without an allocator, emit only the first stripe for pipeline preparation.
 export function winogradJobs(
   conv: ViewportConv, input: string, shape: ConvShape, options: TransformOptions,
   allocate?: (name: string, bytes: number) => void
 ) {
-  const { matrix: config, shaderF16, integer, skip, compact, patchLimit } = options;
+  const { matrix: config, shaderF16, integer, skip, compact } = options;
   const outputs = config ? config.winograd.outputs : directOutputs;
   const positions = config ? tiles : spatialTiles;
   const panelSize = positions * outputs;
   const component = config ? config.componentType : 'f16';
   const half = component === 'f16' ? 'enable f16;\n' : '';
   const work = conv.name + '/patches';
-  const alignment = compact ? positions : tiles;
-  const tileWidth = Math.ceil(shape.width / (2 * alignment)) * alignment;
-  const tileRows = Math.ceil(shape.height / 2);
-  // A wide, short tensor may fit in one binding even when a full stripe
-  // of transformed patches does not. The matrix layout has a fixed plane stride.
-  const rowBytes = tileWidth * conv.input * coefficients * (component === 'f16' ? 2 : 4);
-  const rows = compact ? dispatchSpan(tileRows, tileWidth * conv.input * conv.output * coefficients)
-    : config ? stripeRows : Math.min(tileRows, tiledStripeRows, Math.max(1, Math.floor(patchLimit / rowBytes)));
-  if (!compact && allocate) allocate(work, rows * rowBytes);
+  const { tileWidth, tileRows, rows, bytes } = planStripes(conv, shape, options);
+  if (bytes && allocate) allocate(work, bytes);
   const patchHalf = shaderF16 || component === 'f16';
-  const patch = patchSource(conv.input, component, patchHalf, !config, skip !== undefined,
+  const patch = patchSource(conv.input, component, patchHalf, skip !== undefined,
     compact ? transformDepth(conv.input) : 0);
   const sources = [read('src', input)];
   if (skip) sources.push(read('skip', skip));

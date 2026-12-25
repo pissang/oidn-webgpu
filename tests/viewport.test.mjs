@@ -10,6 +10,7 @@ import { selectViewportMatrix } from '../lib/viewport/matrix.js';
 import { packMatrixPanel } from '../lib/viewport/matrixWeights.js';
 import { planViewportFrame, viewportWeights } from '../lib/viewport/plan.js';
 import { recordViewportPacket } from '../lib/native/program.js';
+import { recordViewportFrame } from '../lib/native/viewport.js';
 
 function archive(entries, version = 3) {
   const bytes = new Uint8Array(4096);
@@ -252,6 +253,36 @@ test('Viewport recorder returns an error packet for mismatched config and unsupp
   assert.match(message, /Unsupported Viewport config version/);
 });
 
+test('Native Viewport selects FP16 panels only for capable devices and budgets', () => {
+  const model = modelArchive(tensorsFor(VIEWPORT_SPATIAL));
+  const workgroup = [limits.maxComputeInvocationsPerWorkgroup, limits.maxComputeWorkgroupSizeX,
+    limits.maxComputeWorkgroupSizeY];
+  const dispatch = limits.maxComputeWorkgroupsPerDimension;
+  const record = ({ version = 4, features = 1, packed = false, budget = 0 } = {}) => {
+    const config = [version, 65, 37, 65, 37, limits.maxBufferSize, limits.maxStorageBufferBindingSize,
+      limits.maxStorageBuffersPerShaderStage, dispatch, ...workgroup, budget, 0, 0, Number(packed)];
+    for (const channels of [3, 3, 3, 3, 1]) config.push(channels, 0, 0);
+    if (version === 4) config.push(features, limits.maxComputeWorkgroupStorageSize, ...workgroup, dispatch, 0, 0, 0);
+    return recordViewportFrame(model, new Uint8Array(new Uint32Array(config).buffer));
+  };
+  const hasPanels = ({ device }) => device.buffers.some(buffer => buffer.label.endsWith('/matrix'));
+  const standard = record();
+  assert.ok(hasPanels(standard));
+  assert.ok(standard.device.pipelines.every(pipeline => !pipeline.label.endsWith('.expd_conv')));
+  assert.equal(hasPanels(record({ packed: true })), false);
+  assert.equal(hasPanels(record({ features: 0 })), false);
+
+  const compact = record({ budget: standard.viewport.totalBytes - 1 });
+  assert.ok(hasPanels(compact));
+  assert.ok(compact.device.pipelines.every(pipeline => !pipeline.label.endsWith('/patch')));
+  const legacy = record({ version: 3 });
+  assert.equal(hasPanels(legacy), false);
+  const tight = record({ budget: legacy.viewport.totalBytes });
+  assert.equal(hasPanels(tight), false);
+  assert.ok(tight.viewport.totalBytes <= legacy.viewport.totalBytes);
+  assert.throws(() => record({ budget: 1 }), /persistent resources/);
+});
+
 test('Viewport transformed weight panels reproduce a direct 3x3 convolution for all four pixels', () => {
   const conv = VIEWPORT_TEMPORAL.blocks[0].spatial;
   const raw = new Uint8Array(conv.input * conv.output * 9);
@@ -319,7 +350,7 @@ test('Viewport chooses an exact kernel per layer and budgets the selected weight
 test('Viewport standard tiles respect limits, explicit modes and matrix precedence', () => {
   const model = validateViewportModel(tensorsFor(VIEWPORT_TEMPORAL));
   const layout = normalizeFrameLayout('temporal', [101, 73], [151, 109], new Map());
-  const options = { tiled: true, shaderF16: true };
+  const options = { shaderF16: true };
   const plan = (overrides = {}, caps = {}) =>
     planViewportFrame(model, layout, { ...limits, ...caps }, { ...options, ...overrides });
   const standard = plan();
@@ -332,7 +363,7 @@ test('Viewport standard tiles respect limits, explicit modes and matrix preceden
   assert.ok(triple.regions > 1);
   const shaders = p => new Set(p.jobs.map(job => job.code));
   assert.deepEqual(shaders(triple), shaders(standard));
-  for (const fallback of [plan({ shaderF16: false }), plan({ tiled: false }), plan({ dot: 'unpack' }),
+  for (const fallback of [plan({ shaderF16: false }), plan({ dot: 'unpack' }),
     plan({}, { maxComputeWorkgroupStorageSize: 16383 }), plan({}, { maxComputeWorkgroupSizeX: 64 }),
     plan({}, { maxComputeInvocationsPerWorkgroup: 64 })]) {
     assert.equal(fallback.dot, 'unpack');
@@ -349,7 +380,7 @@ test('Viewport bounds transformed and direct sums separately before selecting ti
   const tensors = tensorsFor(VIEWPORT_TEMPORAL);
   const model = validateViewportModel(tensors);
   const layout = normalizeFrameLayout('temporal', [95, 65], [153, 109], new Map());
-  const options = { shaderF16: true, tiled: true };
+  const options = { shaderF16: true };
   const name = 'dec0.spat_conv';
   for (const [value, pattern] of [[1, /var sum0 = vec4f/], [100, /var sum0 = vec4i/], [127, /fn product/]]) {
     tensors.get(name + '.weight').data.fill(value);
@@ -364,7 +395,7 @@ test('Viewport bounds transformed and direct sums separately before selecting ti
 
 function tiledPlanner(spec) {
   const model = validateViewportModel(tensorsFor(spec));
-  const options = { tiled: true, shaderF16: true };
+  const options = { shaderF16: true };
   const size = [2560, 1440];
   const layout = normalizeFrameLayout(spec.kind, size, size, new Map());
   const prepared = viewportWeights(model, limits, options);
@@ -436,16 +467,21 @@ test('Viewport tries a smaller workspace before splitting and prewarms only alte
 });
 
 test('Viewport shortens patch stripes before splitting wide frames across regions', () => {
-  const size = [7680, 384];
   const model = validateViewportModel(tensorsFor(VIEWPORT_SPATIAL));
-  const layout = normalizeFrameLayout('spatial', size, size, new Map());
-  const plan = planViewportFrame(model, layout, limits, { tiled: true, shaderF16: true });
-  assert.equal(plan.regions, 1);
-  assert.ok(plan.memory.largestBinding <= limits.maxStorageBufferBindingSize);
-  const stripes = plan.jobs.filter(job => job.label === 'enc0.spat_conv/patch');
-  assert.ok(stripes.length > 1);
-  assert.equal(stripes.reduce((rows, job) => rows + job.groupY, 0), size[1] / 4);
-  assert.ok(stripes.at(-1).groupY < stripes[0].groupY);
+  for (const componentType of [undefined, 'f16', 'f32']) {
+    const size = componentType ? [8704, 128] : [7680, 384];
+    const matrix = componentType && { componentType, resultType: 'f32', size: 8, subgroupSize: 32, dialect: 'naga' };
+    const layout = normalizeFrameLayout('spatial', size, size, new Map());
+    const plan = planViewportFrame(model, layout, limits, { shaderF16: true, matrix });
+    assert.equal(plan.dot, matrix ? 'matrix' : 'tiled');
+    assert.equal(plan.regions, 1);
+    assert.ok(plan.memory.largestBinding <= limits.maxStorageBufferBindingSize);
+    const stripes = plan.jobs.filter(job => job.label === 'enc0.spat_conv/patch');
+    assert.ok(stripes.length > 1);
+    assert.equal(stripes.reduce((rows, job) => rows + job.groupY, 0), size[1] / 4);
+    assert.ok(stripes.at(-1).groupY < stripes[0].groupY);
+    assertSlotLifetimes(plan);
+  }
 });
 
 test('Spatial keeps separate expansion batches when the device cannot bind both panels', () => {
@@ -453,7 +489,7 @@ test('Spatial keeps separate expansion batches when the device cannot bind both 
   const size = [2560, 1440];
   const layout = normalizeFrameLayout('spatial', size, size, new Map());
   const plan = maxStorageBuffersPerShaderStage => planViewportFrame(model, layout,
-    { ...limits, maxStorageBuffersPerShaderStage }, { tiled: true, shaderF16: true });
+    { ...limits, maxStorageBuffersPerShaderStage }, { shaderF16: true });
   const separate = plan(5);
   assert.equal(separate.dot, 'tiled');
   assert.equal(separate.regions, 1);

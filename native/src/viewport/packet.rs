@@ -12,7 +12,7 @@ pub(super) fn config_bytes(
 ) -> Result<Vec<u8>> {
     let limits = device.limits();
     let mut config = vec![
-        if adapter.is_some() { 4 } else { 3 },
+        4,
         layout.input_size[0],
         layout.input_size[1],
         layout.output_size[0],
@@ -41,9 +41,7 @@ pub(super) fn config_bytes(
     {
         config.extend([image.channels, image.format as u32, image.row_stride]);
     }
-    if let Some(adapter) = adapter {
-        config.extend(capability_words(device, adapter));
-    }
+    config.extend(capability_words(device, adapter));
     Ok(config.into_iter().flat_map(u32::to_le_bytes).collect())
 }
 

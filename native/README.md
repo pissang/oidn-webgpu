@@ -586,11 +586,12 @@ queue.submit([encoder.finish()]);
 viewport.confirm(&token)?;
 ```
 
-- Use `prepare_with_adapter` with the adapter that created your device to enable automatic cooperative matrix selection. Enable `EXPERIMENTAL_COOPERATIVE_MATRIX` and `SUBGROUP` when requesting the device. Setting `ViewportOptions::packed_dot` to `true` uses less weight memory than cooperative matrices and can take longer per frame.
+- Request `SHADER_F16` to accelerate Spatial and Temporal with either `prepare` or `prepare_with_adapter`. For cooperative matrices, request `EXPERIMENTAL_COOPERATIVE_MATRIX` and `SUBGROUP` and pass the device's adapter to `prepare_with_adapter`. Compatible matrices take priority.
+- Both accelerated paths use more weight memory and can take longer to prepare. Set `ViewportOptions::packed_dot` to `true` to reduce weight memory at a possible cost in frame time.
 - Use `ViewportLayout::inputs` in the model's documented AOV order. GPU views require storage-buffer usage and device-aligned offsets. Set `exposure` to a scalar buffer view for GPU exposure, or pass it per frame through `ViewportParams::exposure`.
 - Submit on the device's queue, then confirm the token. If you discard the encoder, abandon its token. Resolve the pending token before encoding, resetting or rebinding the workspace. `submit` encodes, submits and confirms in one call.
 - Call `reset` after a cut, a skipped frame that breaks the motion chain, or a GPU execution error. Rebind to replace images with the same size and formats. To change size or format, prepare a new workspace. Keep the model to reuse compatible GPU pipelines. The model holds the cache for each device used until it is dropped.
-- `ViewportOptions::max_memory_bytes` includes planned weights, workspace and history. `0` uses the device limits. `PreparedViewport::info()` reports planned bytes, largest binding and region count. Input, output and history buffers must fit device binding limits even when the frame runs in multiple regions.
+- `ViewportOptions::max_memory_bytes` includes planned weights, workspace and history. `0` uses the device limits. If the non-matrix FP16 path exceeds the budget, Viewport tries integer execution. `PreparedViewport::info()` reports planned bytes, largest binding and region count. Input, output and history buffers must fit device binding limits even when the frame runs in multiple regions.
 
 ### C and C++
 
@@ -602,7 +603,7 @@ viewport.confirm(&token)?;
 
 - Start with `oidnw_viewport_desc_default` and `oidnw_viewport_params_default`. A stride of zero selects the natural row rounded up to four bytes. CPU image spans include all row padding. CPU execution uploads, waits for the GPU, and copies the output back.
 - GPU Viewport takes the existing [platform imports](#platform-imports) and [wait/signal points](#frame-loop). Input and output buffers have distinct roles. Use the existing completion function on the returned submission number before reusing imported views. Rebind can replace images while earlier submissions retain their views.
-- The C and C++ Viewport APIs automatically use compatible cooperative matrices when enabled on the device.
+- The C and C++ APIs prefer compatible cooperative matrices, then FP16, then integer execution, depending on the features enabled on the device.
 - The Viewport calls require C ABI 3.2 or newer within ABI major 3. The [core planner header](include/oidn_webgpu_core.h) describes Viewport program replay for independent GPU hosts.
 
 ## Execution routes

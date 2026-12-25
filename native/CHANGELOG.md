@@ -4,6 +4,9 @@ Changes to the native library: the Rust crate `oidn-webgpu-native` and the C/C++
 
 ## [Unreleased]
 
+- [Viewport](README.md#oidn-3-viewport) Spatial and Temporal now use `SHADER_F16` acceleration automatically on compatible devices without cooperative matrices. This can increase weight memory and initial preparation time.
+- With cooperative matrices, Viewport can use less workspace and process wider images in one region.
+
 ## [0.4.0-alpha.0] - 2026-12-24
 
 - Add [OIDN 3 Viewport](README.md#oidn-3-viewport) to Rust, the core planner, and C/C++ CPU and GPU APIs. Spatial is single-frame. Temporal carries history across frames and supports 1× to 3× output.

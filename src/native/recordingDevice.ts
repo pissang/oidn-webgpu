@@ -17,7 +17,7 @@ import type {
 } from '../gpuTypes.js';
 
 /** Decodes the capability block shared by native convolution planners. */
-export function readRecordingCapabilities(words: Uint32Array, start: number) {
+export function readRecordingCapabilities(words: Uint32Array, start: number): RecordingDeviceDescriptor {
   const features: string[] = [];
   if (words[start] & 1) features.push('shader-f16');
   if (words[start] & 2) features.push('subgroups');

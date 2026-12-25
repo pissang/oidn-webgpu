@@ -1,11 +1,10 @@
-import { selectSubgroupMatrixConfig } from '../kernels/subgroupMatrix.js';
 import { BufferUsage, type OIDNGPUBuffer } from '../gpuTypes.js';
 import { OIDNResourceTracker } from '../resourceTracker.js';
 import { parseTZA, tzaVersion } from '../tza.js';
 import { encodeViewportRange, ViewportWorkspace, type ViewportBinding } from '../viewport/execution.js';
 import { normalizeFrameLayout, viewportRoles, type ViewportPixelLayout } from '../viewport/frame.js';
 import { validateViewportModel } from '../viewport/model.js';
-import { planViewportFrame } from '../viewport/plan.js';
+import { planViewportFrame, viewportCapabilities } from '../viewport/plan.js';
 import { readRecordingCapabilities, RecordingDevice, type RecordedBuffer } from './recordingDevice.js';
 
 export interface ViewportProgramMeta {
@@ -49,17 +48,17 @@ export function recordViewportFrame(tza: Uint8Array, config: Uint8Array) {
   const limits = {
     maxBufferSize: words[5], maxStorageBufferBindingSize: words[6], maxStorageBuffersPerShaderStage: words[7],
     maxComputeWorkgroupsPerDimension: words[8], maxComputeInvocationsPerWorkgroup: words[9],
-    maxComputeWorkgroupSizeX: words[10], maxComputeWorkgroupSizeY: words[11], maxComputeWorkgroupStorageSize: capabilities?.limits.maxComputeWorkgroupStorageSize ?? 0
+    maxComputeWorkgroupSizeX: words[10], maxComputeWorkgroupSizeY: words[11],
+    maxComputeWorkgroupStorageSize: capabilities?.limits.maxComputeWorkgroupStorageSize ?? 0
   };
-  const device = capabilities === undefined
-    ? new RecordingDevice({ features: [], limits, adapterInfo: {} })
-    : new RecordingDevice({ features: capabilities.features, limits, adapterInfo: capabilities.adapterInfo });
+  const device = new RecordingDevice({
+    limits, features: capabilities?.features ?? [], adapterInfo: capabilities?.adapterInfo ?? {}
+  });
   const plan = planViewportFrame(model, layout, limits, {
     maxMemoryBytes: words[12] || undefined,
     tileSize: words[13] ? [words[13], words[14]] : undefined,
     dot: words[15] ? 'packed' : undefined,
-    shaderF16: device.features.has('shader-f16'),
-    matrix: selectSubgroupMatrixConfig(device)
+    ...viewportCapabilities(device)
   });
   const weights = new Map<string, ViewportBinding>();
   const workspace = new ViewportWorkspace(device, plan, new OIDNResourceTracker(), weights);

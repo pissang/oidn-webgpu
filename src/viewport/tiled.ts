@@ -85,7 +85,7 @@ interface LocalPatch {
 function spatialProducts(input: number, integer: boolean, patch?: LocalPatch) {
   if (patch) {
     const { depth, body } = patch;
-    const load = (i: number) => `bitcast<vec4h>(sums[plane * ${depth * rows}u + ${i * depth}u + k - offset])`;
+    const load = (i: number) => `unpackPatch(sums[plane * ${depth * rows}u + ${i * depth}u + k - offset])`;
     return /* wgsl */ `
   for (var offset = 0u; offset < ${input / 4}u; offset += ${depth}u) {
     ${body}

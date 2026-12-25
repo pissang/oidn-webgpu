@@ -1,4 +1,6 @@
 import { allocateActivationSlots, type ActivationInterval } from '../activationPlan.js';
+import type { OIDNGPUDevice } from '../gpuTypes.js';
+import { selectSubgroupMatrixConfig } from '../kernels/subgroupMatrix.js';
 import { uniformBufferBytes } from '../kernels/weights.js';
 import { roundUp } from '../kernels/common.js';
 import type { FrameLayout } from './frame.js';
@@ -43,8 +45,6 @@ export interface ViewportPlanOptions {
   dot?: ViewportDot;
   matrix?: NativeSubgroupMatrixConfig;
   shaderF16?: boolean;
-  /** Browser opt-in to exact tiled convolutions without matrix extensions. */
-  tiled?: boolean;
 }
 
 export interface ViewportMemory {
@@ -81,6 +81,10 @@ export interface ViewportPlan {
 
 type PanelKind = 'direct' | 'winograd' | 'winograd-i32';
 
+export function viewportCapabilities(device: OIDNGPUDevice) {
+  return { shaderF16: device.features.has('shader-f16'), matrix: selectSubgroupMatrixConfig(device) };
+}
+
 export function viewportWeights(model: ViewportModel, limits: ViewportLimits, options: ViewportPlanOptions) {
   const matrix = options.matrix && selectViewportMatrix(options.matrix, limits);
   const dot = options.dot ?? (matrix ? 'matrix' : 'unpack');
@@ -89,7 +93,7 @@ export function viewportWeights(model: ViewportModel, limits: ViewportLimits, op
   const kernels: ConvKernels = {
     dot: dot === 'matrix' ? 'packed' : dot,
     matrix: dot === 'matrix' ? matrix : undefined,
-    tiled: options.dot === undefined && !matrix && !!options.tiled && !!options.shaderF16 && supportsViewportTiles(limits),
+    tiled: options.dot === undefined && !matrix && !!options.shaderF16 && supportsViewportTiles(limits),
     shaderF16: options.shaderF16 ?? false,
     expansions: new Map<string, Expansion>(),
     panels: new Map<string, PanelKind>()
@@ -283,7 +287,7 @@ function graph(
     }
   });
   jobs.push(outputJob(layout));
-  const slots = scratchSlots(jobs, scratch, kernels.tiled);
+  const slots = scratchSlots(jobs, scratch, kernels.panels.size > 0);
   const uniforms = [...new Map(jobs.map(({ uniform }) => [uniform.name, uniform])).values()];
   const bytes = slotBytes(slots) + uniforms.reduce((n, u) => n + uniformBufferBytes(u.values.length), 0);
   const largest = slots.reduce((n, slot) => Math.max(n, slot.capacity), 0);
@@ -320,8 +324,24 @@ function scratchSlots(jobs: ShaderJob[], scratch: Map<string, number>, tryRevers
 
 export function planViewportFrame(
   model: ViewportModel, layout: FrameLayout, limits: ViewportLimits, options: ViewportPlanOptions = {},
-  prepared = viewportWeights(model, limits, options), warmVariants = false
+  prepared?: ReturnType<typeof viewportWeights>, warmVariants = false
 ): ViewportPlan {
+  const weights = prepared ?? viewportWeights(model, limits, options);
+  let plan = fitViewportFrame(model, layout, limits, options, weights, warmVariants);
+  // Only newly recorded weights can change layout. Cached weights are shared across frames.
+  const canRepack = !prepared && weights.dot === 'tiled' && options.maxMemoryBytes !== undefined;
+  if (canRepack && typeof plan === 'string') {
+    const integer = viewportWeights(model, limits, { ...options, dot: 'unpack' });
+    plan = fitViewportFrame(model, layout, limits, options, integer, false);
+  }
+  if (typeof plan === 'string') throw new Error(plan);
+  return plan;
+}
+
+function fitViewportFrame(
+  model: ViewportModel, layout: FrameLayout, limits: ViewportLimits, options: ViewportPlanOptions,
+  prepared: ReturnType<typeof viewportWeights>, warmVariants: boolean
+): ViewportPlan | string {
   const budget = options.maxMemoryBytes ?? Infinity;
   if (!(budget > 0)) throw new Error('Viewport memory budget must be positive');
   const { weights, kernels, dot } = prepared;
@@ -333,7 +353,7 @@ export function planViewportFrame(
   const fixedLargest = Math.max(persistent.reduce((n, item) => Math.max(n, item.bytes), 0),
     layout.roles.reduce((n, role) => Math.max(n, layout.pixels[role].bytes), 0));
   if (fixedLargest > bound || permanent > budget) {
-    throw new Error(`Viewport persistent resources need ${permanent} bytes and a ${fixedLargest}-byte binding (limits ${budget} and ${bound})`);
+    return `Viewport persistent resources need ${permanent} bytes and a ${fixedLargest}-byte binding (limits ${budget} and ${bound})`;
   }
   const minBindings = layout.kind === 'temporal' ? 8 : 4;
   if (limits.maxStorageBuffersPerShaderStage < minBindings || limits.maxComputeInvocationsPerWorkgroup < workgroupX * workgroupY ||
@@ -395,5 +415,5 @@ export function planViewportFrame(
       } };
     }
   }
-  throw new Error(`Viewport plan cannot fit available limits (smallest tried: ${smallest} bytes, ${smallestBinding}-byte binding)`);
+  return `Viewport plan cannot fit available limits (smallest tried: ${smallest} bytes, ${smallestBinding}-byte binding)`;
 }
